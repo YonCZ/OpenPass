@@ -212,7 +212,7 @@ impl VaultRecords {
         )?;
         record.url = metadata.url;
         record.username = metadata.username;
-        record.notes = metadata.notes;
+        record.set_notes(metadata.notes);
         let id = record.id;
         let mut staged = self.payload.clone();
         staged.records.push(record);
@@ -270,7 +270,7 @@ impl VaultRecords {
         if let Some(metadata) = metadata {
             record.url = metadata.url;
             record.username = metadata.username;
-            record.notes = metadata.notes;
+            record.set_notes(metadata.notes);
         }
         record.vclock = vclock;
         record.modified = now;

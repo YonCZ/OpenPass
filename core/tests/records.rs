@@ -232,7 +232,7 @@ fn metadata_create_and_update_include_notes_without_plaintext_debug_output() {
     let record = &records.payload().records[0];
     assert_eq!(record.url.as_deref(), Some("https://example.com/login"));
     assert_eq!(record.username.as_deref(), Some("first@example.com"));
-    assert_eq!(record.notes, "first notes");
+    assert_eq!(record.notes(), "first notes");
 
     records
         .update_with_metadata(
@@ -252,14 +252,14 @@ fn metadata_create_and_update_include_notes_without_plaintext_debug_output() {
     assert_eq!(record.value(), "second secret");
     assert_eq!(record.url.as_deref(), Some("https://other.example/login"));
     assert_eq!(record.username, None);
-    assert_eq!(record.notes, "second notes");
+    assert_eq!(record.notes(), "second notes");
 
     records
         .update(id, 2, "third secret".to_owned(), &policy(), 103)
         .unwrap();
     let record = &records.payload().records[0];
     assert_eq!(record.url.as_deref(), Some("https://other.example/login"));
-    assert_eq!(record.notes, "second notes");
+    assert_eq!(record.notes(), "second notes");
     let debug = format!("{record:?}");
     assert!(!debug.contains("third secret"));
 }
