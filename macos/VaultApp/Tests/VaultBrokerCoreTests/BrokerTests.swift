@@ -578,6 +578,54 @@ func serializedVaultCreatesUsesReloadsAndClosesRealCoresOnOneThread() throws {
     try vault.close()
 }
 
+@Test
+func nestedExecutorCallsRunInlineOnWorker() throws {
+    let executor = VaultCoreExecutor()
+    let result = try executor.sync { () throws -> Int in
+        #expect(executor.isWorkerThread)
+        let first = executor.sync { 20 }
+        let second = try executor.sync { () throws -> Int in
+            #expect(executor.isWorkerThread)
+            return first + 1
+        }
+        return try executor.sync { () throws -> Int in second + 1 }
+    }
+    #expect(result == 22)
+    executor.shutdown()
+    executor.shutdown()
+}
+
+private final class SerializedVaultReleaseBox: @unchecked Sendable {
+    var value: SerializedVault?
+    weak var weakValue: SerializedVault?
+}
+
+@Test
+func finalSerializedVaultReleaseOnWorkerCompletesDeinitAndThreadExit() {
+    let deinitialized = DispatchSemaphore(value: 0)
+    let exited = DispatchSemaphore(value: 0)
+    let box = SerializedVaultReleaseBox()
+    let executor: VaultCoreExecutor
+    do {
+        let vault = SerializedVault()
+        box.value = vault
+        box.weakValue = vault
+        executor = vault.executor
+    }
+    DispatchQueue.global().async {
+        executor.waitUntilFinished()
+        exited.signal()
+    }
+    #expect(executor.enqueue {
+        box.value = nil
+        deinitialized.signal()
+    })
+    #expect(deinitialized.wait(timeout: .now() + 2) == .success)
+    #expect(box.weakValue == nil)
+    #expect(exited.wait(timeout: .now() + 2) == .success)
+    executor.shutdown()
+}
+
 private final class FakeConnection: XPCConnectionManaging {
     var events: [String] = []
     var requirement: String?
