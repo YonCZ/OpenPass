@@ -1,0 +1,229 @@
+# Local Secret Vault — Implementation Plan (v1.0)
+
+**Target:** Portfolio-grade, hardware-backed, post-quantum local secret broker, coding-agent gateway, and browser autofill manager.  
+**Platforms:** macOS 26+ first (Apple Silicon Secure Enclave); portable Rust core designed for Windows 11 (TPM 2.0 + Windows Hello) in Phase 4.  
+**Constraints:** No cloud at rest. No localhost TCP listeners. No mandatory recovery key (multi-device sync + offline passphrase export).
+
+---
+
+## 1. System Architecture
+
+Split the repository into a **portable Rust core** and **thin OS-specific shells** from Day 1. Never leak macOS APIs into the vault format, crypto, merge logic, or policy engine.
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│                         macOS App Bundle (Swift)                     │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────┐  │
+│  │ Menu Bar UI  │  │  CLI Client  │  │  stdio MCP   │  │ Browser  │  │
+│  │ & Palette    │  │  (vault)     │  │ Agent Server │  │ Native   │  │
+│  │ (Cmd+Sh+Spc) │  │              │  │ (Secretless) │  │ Host     │  │
+│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘  └────┬─────┘  │
+│         │                 └────────┬────────┴───────────────┘        │
+│         │                    Mach XPC (XPCPeerRequirement)           │
+│         ▼                          ▼                                 │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │                  Policy Broker (Swift / macOS)                 │  │
+│  │  • Data Protection Keychain & Secure Enclave (ML-KEM + P-256)  │  │
+│  │  • Touch ID / LAContext session & fresh-auth pairing prompts   │  │
+│  │  • Idle / sleep / screen-lock lifecycle                        │  │
+│  └───────────────────────────────┬────────────────────────────────┘  │
+│                                  │ Static Lib (UniFFI / C ABI)       │
+│  ┌───────────────────────────────▼────────────────────────────────┐  │
+│  │                  vault-core (Portable Rust)                    │  │
+│  │  • Algorithm-agile vault.bin envelope & PQ KEM combiner        │  │
+│  │  • ChaCha20-Poly1305 AEAD & zeroize memory scrubbing           │  │
+│  │  • Deterministic CBOR schema, version vectors & merge engine   │  │
+│  │  • Project-scoped capability grants & secret-echo scrubber     │  │
+│  │  • Hash-chained audit log                                      │  │
+│  └───────────────────────────────┬────────────────────────────────┘  │
+└──────────────────────────────────┼───────────────────────────────────┘
+                                   ▼
+                     vault.bin (Single Encrypted File)
+                                   │
+                                   ▼
+               Syncthing over Tailscale (No global discovery/relays)
+```
+
+### Repository Layout
+```text
+local-vault/
+├── core/                      # Rust workspace (vault-core)
+│   ├── src/
+│   │   ├── crypto/            # PQ combiner, ChaCha20-Poly1305, Ed25519, zeroize
+│   │   ├── format/            # Fixed binary header + deterministic CBOR
+│   │   ├── merge/             # Per-record version vectors, tombstones, conflicts
+│   │   ├── policy/            # Project grants, MCP allowlists, secret scrubbing
+│   │   └── audit/             # Hash-chained audit log
+│   └── test-vectors/          # Published deterministic JSON/hex test vectors
+├── macos/                     # Swift / Xcode project (Developer ID signed)
+│   ├── VaultBroker/           # Menu bar app, XPC listener, CryptoKit SEP, Keychain
+│   ├── VaultCLI/              # Thin CLI binary talking over XPC
+│   ├── VaultMCP/              # Thin stdio MCP server talking over XPC
+│   └── VaultNativeHost/       # Browser Native Messaging Host (stdio -> XPC)
+├── extension/                 # Manifest V3 WebExtension (Chromium + Firefox)
+└── docs/
+    ├── FORMAT.md              # Binary & CBOR wire spec
+    └── THREAT_MODEL.md        # Honest security boundaries
+```
+
+---
+
+## 2. Non-Negotiable Security Invariants
+
+The coding agent **must** enforce these rules across every milestone. Violating any of them is a build-blocking bug:
+
+1. **No external crypto subprocesses:** Never shell out to `age` or `age-plugin-se` for daily unlock/save. All encryption/decryption runs in-process via `CryptoKit` + `vault-core`. (`age` v1.4 passphrase format is allowed *only* for `vault export` offline backups.)
+2. **No localhost TCP ports:** Zero HTTP/TCP listeners.
+   * CLI / MCP / Native Host -> Broker: **Mach XPC** with `XPCPeerRequirement` (macOS 26) or `NSXPCListener.setConnectionCodeSigningRequirement` (Team ID + hardened runtime). Never use Unix domain sockets.
+   * Coding Agent -> `VaultMCP`: **stdio** JSON-RPC.
+   * Browser Extension -> `VaultNativeHost`: **stdio** Native Messaging.
+3. **No secrets in `argv`:** `vault set <project> <key>` must read values exclusively from `stdin` (piped) or a no-echo TTY prompt (`termios` / `readpassphrase`). Never accept `<value>` as a CLI argument.
+4. **Strict project scoping:** Unlocking the GUI menu bar palette does **not** silently authorize `vault get`, `vault list`, or `vault run` across all projects. Non-GUI project access requires an explicit, project-scoped grant minted via a macOS GUI/Touch ID confirmation sheet naming the exact project and TTL.
+5. **Fresh-auth gate for pairing & export:** `vault device add` and `vault export` must ignore any active unlocked session, require a fresh hardware prompt (`touchIDAuthenticationAllowableReuseDuration = 0`), and display a 6-digit verification code in the broker GUI.
+6. **Hardware key isolation:** Store Secure Enclave `dataRepresentation` handles exclusively in the **macOS Data Protection Keychain** (`kSecUseDataProtectionKeychain: true`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, scoped `keychain-access-groups`). Requires a paid Apple Developer Program certificate + embedded provisioning profile.
+7. **Memory hygiene:** Keep the 32-byte Vault DEK and plaintext record values inside Rust `vault-core` using `zeroize::Zeroizing`. Disable core dumps (`setrlimit(RLIMIT_CORE, 0)`). Never log secret values (`os_log` with `%{private}`).
+
+---
+
+## 3. Cryptography & Vault File Format (`vault.bin`)
+
+### 3.1 Algorithm-Agile Envelope
+Every save writes a single atomic file (`vault.bin.tmp` -> `fsync` -> atomic rename, retaining rolling `.bak.1`..`.bak.10` locally outside the sync folder).
+
+**Outer Fixed Binary Header (unencrypted, authenticated as AEAD AAD and signed):**
+* `magic`: 4 bytes (`"LVLT"`)
+* `version`: `u16` (`1`)
+* `vault_id`: 16-byte UUID
+* `writer_device_id`: 16-byte UUID
+* `stanza_count`: `u16`
+* `stanzas[]`: Typed recipient wraps of the **same 32-byte Vault DEK**:
+  * `Type 0x01 — MacSepPqHybrid`: `SecureEnclave.MLKEM768` + `SecureEnclave.P256` (Touch ID).
+  * `Type 0x02 — WinTpmHelloPq` *(Phase 4)*: Windows TPM 2.0 CNG `NCrypt` (`MS_PLATFORM_CRYPTO_PROVIDER`) wrapping a device key + sealed `ML-KEM-768` key.
+  * `Type 0x03 — PassphraseArgon2id`: Offline disaster recovery / export.
+* `nonce`: 12 bytes (fresh CSPRNG per save)
+* `ciphertext_len`: `u64`
+* `ciphertext`: `ChaCha20-Poly1305(key=DEK, nonce, aad=header_bytes, plaintext=cbor_payload)`
+* `writer_signature`: 64-byte `Ed25519` signature over `SHA-256("LVLT-SIG-v1" || header_bytes || ciphertext)`
+
+**Verification Order (Mandatory before decryption):**
+1. Parse fixed header (bound all lengths before allocation).
+2. Look up `writer_device_id` in the local Data Protection Keychain's **trusted device allowlist**. Reject immediately if unknown or revoked.
+3. Verify `writer_signature` over header + ciphertext. (Prevents anyone holding your public recipient from forging a poisoned vault.)
+4. Unwrap the 32-byte DEK using the local device's matching stanza.
+5. Decrypt `ciphertext` with `ChaCha20-Poly1305` using `header_bytes` as AAD.
+
+### 3.2 Post-Quantum Hybrid Combiner (`MacSepPqHybrid`)
+Do not invent an ad-hoc KDF. Use the standardized hybrid KEM combiner construction (NIST SP 800-227 / C2SP style):
+```text
+KEK = SHA3-256(ss_mlkem768 || ss_p256 || ct_mlkem768 || ct_p256 || pk_mlkem768 || pk_p256 || "LVLT-HYBRID-MLKEM768-P256-v1")
+wrapped_dek = ChaCha20-Poly1305.seal(key=KEK, nonce=0x00..00, aad=stanza_header, plaintext=DEK)
+```
+* On macOS 26, instantiate **one** `LAContext`, call `evaluatePolicy(.deviceOwnerAuthentication, localizedReason:)` **once**, and pass that context to both `SecureEnclave.MLKEM768.PrivateKey` and `SecureEnclave.P256.KeyAgreement.PrivateKey` decapsulation so unlock is always **exactly one prompt**.
+* Default access control: `any-biometry-or-passcode` (`.userPresence`) so fingerprint re-enrollment never causes self-lockout.
+
+### 3.3 Inner Deterministic CBOR Payload (RFC 8949 §4.2)
+```json
+{
+  "vault_id": "uuid",
+  "records": [
+    {
+      "id": "uuid",
+      "project": "acme",
+      "name": "DATABASE_URL",
+      "kind": "env",              // "env" | "api_key" | "login" | "note"
+      "url": "https://...",       // optional, used for browser autofill
+      "username": "",             // optional
+      "value": "postgres://...",
+      "notes": "",
+      "deleted": false,           // tombstone flag (never hard-delete)
+      "vclock": { "devA": 4 },    // per-record version vector
+      "modified": 1765000000
+    }
+  ],
+  "conflicts": [                  // preserved incompatible concurrent edits
+    {
+      "record_id": "uuid",
+      "reason": "concurrent_edit | name_collision",
+      "competing_record": { ... }
+    }
+  ]
+}
+```
+
+---
+
+## 4. Platform Abstraction (Mac First, Windows Ready)
+
+Keep platform-specific code behind three small interfaces so Windows can be added in Phase 4 without touching `vault-core`:
+
+| Interface | macOS 26 (Phases 1–3) | Windows 11 (Phase 4) |
+| :--- | :--- | :--- |
+| **`KeyProvider`** | `CryptoKit` `SecureEnclave.MLKEM768` + `P256` stored in Data Protection Keychain. Touch ID / login password via `LAContext`. | CNG `NCrypt` (`MS_PLATFORM_CRYPTO_PROVIDER` TPM 2.0) + sealed `ML-KEM-768`. Unlock via **Windows Hello** (`UserConsentVerifier`: biometrics if present, local TPM PIN on desktops without sensors, or optional "Sign-in unlocks vault" mode when BitLocker is active). |
+| **`IpcTransport`** | Mach XPC (`XPCPeerRequirement` / `NSXPCListener.setConnectionCodeSigningRequirement`). | Named Pipes with strict per-user DACL + caller token/signature verification. |
+| **`UiAndAutofill`** | SwiftUI Menu Bar app (`Cmd+Shift+Space`) + WebExtension Native Messaging Host. | System tray app (`Ctrl+Shift+Space`) + same WebExtension Native Messaging Host. |
+
+---
+
+## 5. Implementation Milestones
+
+### Milestone 0 — Hardware, Keychain & FFI Gate (1 Week)
+**Goal:** Prove every risky OS boundary before writing product code.
+- [ ] Configure paid Apple Developer ID + provisioning profile with `keychain-access-groups` and Hardened Runtime (no `get-task-allow`, no DYLD env entitlement).
+- [ ] Verify `SecureEnclave.MLKEM768` + `SecureEnclave.P256` creation and persistence in Data Protection Keychain (`kSecUseDataProtectionKeychain: true`).
+- [ ] **Prompt-count test:** Verify 1 `LAContext` unwraps both SEP keys with **exactly 1** Touch ID/passcode prompt.
+- [ ] **Isolation test:** Verify an unsigned CLI binary gets `-25300` / `-34018` trying to read the Keychain item, and is rejected by the broker's XPC listener.
+- [ ] **FFI test:** Build `vault-core` in Rust, expose `seal_vault` / `open_vault` via UniFFI (or C ABI), and pass round-trip test vectors from Swift.
+
+### Milestone 1 — Single-Mac Vault, CLI & Palette (3–4 Weeks)
+- [ ] Implement `vault-core`: fixed binary header, PQ combiner + published test vectors, `ChaCha20-Poly1305`, `Ed25519` outer signing, deterministic CBOR, `zeroize` cleanup, and hash-chained audit log.
+- [ ] Implement `VaultBroker` (macOS menu bar app):
+  * Auto-start via `SMAppService.mainApp.register()`.
+  * Lock on sleep, screen lock, 15-minute idle, or manual `vault lock`.
+  * Local high-water-mark check in Keychain to detect file rollback.
+  * Global palette (`Cmd+Shift+Space`): search by project/name/URL, copy with `org.nspasteboard.ConcealedType`, auto-clear after 30s (checking `NSPasteboard.changeCount`).
+- [ ] Implement `VaultCLI`: `init`, `unlock`, `lock`, `set` (stdin/TTY only), `get`, `list`, `remove` (tombstone), `export` (`age` v1.4 passphrase or Argon2id archive), `import`.
+- [ ] Enforce **project-scoped grants**: `vault get`/`list` requires a GUI/Touch ID approval sheet bound to one project + TTL.
+
+### Milestone 2 — Secretless Agent Execution (2–3 Weeks)
+- [ ] Implement `vault run <project> -- <command>` for human local dev (explicit GUI/Touch ID approval naming project, key names, and TTL; honest disclosure that child processes can read `process.env`).
+- [ ] Implement **`VaultMCP` (stdio MCP server, zero TCP ports)**:
+  * Coding agents connect to `vault mcp-agent --project <name>` over stdio.
+  * Expose a typed, allowlisted HTTP tool: `http_request(service, method, path, body)`.
+  * Each service config in the vault defines: exact HTTPS origin, allowed HTTP methods, strict regex/prefix path allowlist, `redirects = disabled`, and which secret is injected into which header (e.g., `Authorization: Bearer <secret>`).
+  * `vault-core` executes the request, **scrubs any occurrence of the raw secret value from response bodies and error strings**, logs the structured action to the audit chain, and returns only sanitized output.
+  * Ship with a default template for **read-only GitHub API** (`GET /repos/{owner}/{repo}/issues/*`, `GET /repos/{owner}/{repo}/pulls/*`).
+
+### Milestone 3 — Browser Autofill (2–3 Weeks)
+- [ ] Build a minimal **Manifest V3 WebExtension** (compatible with Chromium and Firefox-based browsers).
+- [ ] Build **`VaultNativeHost`** (signed helper inside the app bundle; stdio Native Messaging -> Mach XPC -> `VaultBroker`).
+- [ ] Security rules for autofill:
+  * Require an explicit user gesture (click extension icon or hotkey) — **never** autofill silently on page load.
+  * Enforce **exact HTTPS origin matching** (scheme + host + port) against the record's `url` field.
+  * Block autofill into cross-origin `<iframe>` elements.
+  * Never expose the full vault list to the extension; `VaultNativeHost` queries the broker for `origin` and returns only matching `(id, name, username)` candidates, fetching the password only after the user selects one.
+
+### Milestone 4 — Multi-Device Sync (Tailscale + Syncthing) & Windows Prep (2 Weeks)
+- [ ] **No `vault.lock` file.** Sync `vault.bin` directly via **Syncthing over Tailscale** (global discovery OFF, relays OFF, static Tailscale IPs).
+- [ ] Implement `vault device add <pubkey-bundle>`:
+  * Requires fresh Touch ID (`touchIDAuthenticationAllowableReuseDuration = 0`) + GUI 6-digit verification code confirmation.
+  * Adds the new device's recipient stanza and `Ed25519` public key to the allowlist, re-wraps the DEK, and saves `vault.bin`.
+- [ ] Implement `vault device remove <device-id>`:
+  * Rotates the 32-byte Vault DEK, removes the device's stanza and `Ed25519` key from the allowlist, re-encrypts `vault.bin`, and calls Syncthing's local REST API (`DELETE /rest/config/devices/<id>`) to eject the peer.
+- [ ] Implement `vault merge <conflict-file>` (and automatic detection of `*.sync-conflict-*` files):
+  * Verify outer signature against allowlist, decrypt both files, and merge records using per-record `vclock` + `deleted` tombstones.
+  * Incomparable `vclock`s or duplicate `(project, name)` with different UUIDs -> preserve both in `conflicts[]` and resolve via `vault resolve`.
+- [ ] Document and stub the Phase 4 Windows `KeyProvider` (CNG TPM 2.0 + Windows Hello PIN).
+
+---
+
+## 6. Verification Checklist (Must Pass Before Real Secrets)
+
+1. **Test vectors:** `vault-core` passes deterministic unit tests for PQ combiner, AEAD, outer signature verification, and CBOR canonicalization.
+2. **Canary leak test:** Store a unique canary string, unlock, search, copy, run `vault set` via TTY, and run `vault mcp-agent`. Grep `~`, `~/.zsh_history`, `log show`, Spotlight, and clipboard (after 35s). Zero hits allowed.
+3. **Negative security tests:**
+   * Unsigned binary fails to read Data Protection Keychain and fails XPC connection.
+   * Unlocking the palette does **not** allow `vault get prod SECRET` without a project grant prompt.
+   * Forging `vault.bin` with a valid public recipient but an untrusted/missing signature is rejected before decryption.
+   * `VaultMCP` strips the secret value if an upstream server echoes request headers back in the response body.
+4. **Conflict & rollback tests:** Simulate offline edit-vs-delete (tombstone wins or flags conflict, never resurrects), same-name collision, and replayed older `vault.bin` (caught by Keychain high-water mark).
+5. **Disaster recovery drill:** Wipe a test macOS user account, restore exclusively from `vault export`, and verify all records recover intact.
