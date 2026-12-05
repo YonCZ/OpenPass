@@ -4,36 +4,37 @@ The `openpass_core::agent` module provides typed outbound HTTP execution for tru
 
 ## Execution model
 
-`AgentGateway::execute` accepts vault records, an immutable `ServiceSpec`, an operation name, typed arguments, an optional body, an `Authorization` policy and the current time. The gateway owns its transport and audit log.
+`AgentGateway::execute` accepts vault records, an immutable `ServiceSpec`, an operation name, typed arguments, an optional body, an `Authorization` policy and the current time. The gateway owns its transport and audit sink.
 
 Execution follows this order:
 
-1. Validate the service, route, typed arguments, body policy and sizes.
-2. Construct the target only from the configured origin and matched route template.
-3. Resolve the single project/record pair in the service's injection binding through `VaultRecords::get`, which requires an exact live grant.
-4. Validate the stored secret as header content, then add the fixed service headers and the injected header.
-5. Call `Transport` with an `AgentRequest`.
-6. Refuse invalid responses and every 3xx status.
-7. Scrub raw response bytes before lossy UTF-8 conversion.
-8. Append an `AgentRequest` audit event and return status plus sanitized body.
+1. Check audit readiness and capacity with an upper-bound event before secret access.
+2. Validate the service, route, typed arguments, body policy and sizes.
+3. Construct the target only from the configured origin and matched route template.
+4. Resolve the single project/record pair in the service's injection binding through `VaultRecords::get`, which requires an exact live grant.
+5. Validate the stored secret as header content, then add the fixed service headers and the injected header.
+6. Call `Transport` with an `AgentRequest`.
+7. Refuse invalid responses and every 3xx status.
+8. Scrub raw response bytes before lossy UTF-8 conversion.
+9. Append an `AgentRequest` audit event and return status plus sanitized body.
 
-A route, argument, body-policy, origin, grant or record failure occurs before transport and before vault record access. An operation is selected by exact name, not by a caller-supplied method or path. The public execution call has no origin, URL, method, or header parameters. Callers cannot add headers or override fixed headers.
+A route, argument, body-policy, origin or audit-preflight failure occurs before vault record access. A full or unavailable required sink permits no network call. Grant and record failures also prevent transport. An operation is selected by exact name, not by a caller-supplied method or path. The public execution call has no origin, URL, method, or header parameters. Callers cannot add headers or override fixed headers.
 
 `Transport` receives only the constructed request. `AgentRequest` debug output omits the URL and body and redacts every header value. `TransportError` debug and display output are static. Its private adapter error and source strings are zeroized on drop. The gateway never returns a raw request, response headers, adapter message, or adapter error source.
 
 ## Service validation
 
-A `ServiceSpec` has a bounded name, one exact HTTPS origin, bounded routes and one `SecretBinding`. Origins contain only `https://`, a lowercase DNS-style host and an optional nonzero port. Paths, trailing slashes, userinfo, queries, fragments, percent encoding, backslashes and uppercase hosts are rejected. There is no automatic origin rewriting or URL joining.
+A `ServiceSpec` has a bounded name, one exact HTTPS origin, bounded routes and one `SecretBinding`. Origins contain only `https://`, a lowercase DNS-style host and an optional nonzero port without leading zeroes. IPv4 literals, `localhost` and hosts under `.localhost` are rejected. Paths, trailing slashes, userinfo, queries, fragments, percent encoding, backslashes and uppercase hosts are rejected. There is no automatic origin rewriting or URL joining. DNS names remain allowed with custom ports, and DNS resolution can still select a private address.
 
 A `PathTemplate` contains literal, typed segment and numeric-id segments. Empty segments, repeated argument names, absolute URLs, `.` and `..`, encoded separators, slashes, backslashes, controls and unsupported characters are rejected. Typed arguments must exactly cover the template plus optionally supplied route-allowlisted query keys. Unknown or missing arguments fail closed. Query values are percent encoded by the gateway, with uppercase hexadecimal escapes.
 
-Header names must already be canonical lowercase HTTP token names. Fixed values and injection prefixes reject CR, LF, NUL, disallowed controls and excessive lengths. After the exact grant succeeds, the stored secret is validated with the same header-content rules, and prefix plus secret must fit the combined 1,024-byte header-value limit. Horizontal tab remains valid in fixed values, prefixes and secrets; all other controls are rejected. A fixed header cannot collide with the one injection binding. Duplicate operations, duplicate query keys and duplicate fixed headers are rejected. There is no regex route matching.
+Header names must already be canonical lowercase HTTP token names. Fixed values and injection prefixes accept only ASCII space through tilde, with the configured length limit. This preserves visible punctuation such as quotes and backslashes while rejecting tabs, all other controls and non-ASCII text. After the exact grant succeeds, the stored secret is validated with the same grammar, and prefix plus secret must fit the combined 1,024-byte header-value limit. Invalid stored content returns `AgentError::Denied` rather than blaming caller arguments. A fixed header cannot collide with the one injection binding. Duplicate operations, duplicate query keys and duplicate fixed headers are rejected. There is no regex route matching.
 
 `BodyPolicy::Forbidden` rejects every nonempty caller body. `BodyPolicy::Optional` permits a body only on that configured route. Request bodies are limited to 65,536 bytes. Request targets are limited to 8,192 bytes. Route, segment, argument, query-key and fixed-header counts and sizes also have explicit limits in `agent.rs`.
 
 ## C registration and execution
 
-`op_core_register_github(core, project, project_length, record, record_length)` builds the GitHub specification, a `UreqTransport` gateway and an independent `AuditLog` inside `CoreState`. Only the trusted host calls registration. It stores the project and record names used for later grant checks, not the record value. Registering the same service twice returns `OP_STATUS_INVALID_STATE`.
+`op_core_register_github(core, project, project_length, record, record_length)` builds the GitHub specification, a `UreqTransport` gateway and an independent in-memory `AuditLog` inside `CoreState`. Only the trusted host calls registration. It stores the project and record names used for later grant checks, not the record value. Registering the same service twice returns `OP_STATUS_INVALID_STATE`. The current C registration does not install a durable sink. Rust callers can use `AgentGateway::with_audit_sink`; `reject_unknown_service` is the denial and audit seam for an FFI dispatcher with its own sink.
 
 `op_core_agent_execute` accepts only a service name, operation name, an array of `OpAgentArgument` pairs and an optional bounded body. The array contains typed names and values, not methods, URLs, origins, projects, records or headers. Service and operation names are limited to 64 and 128 UTF-8 bytes. There are at most 32 arguments. Argument names and values are limited to 1,024 bytes each, and bodies are limited to 65,536 bytes. The ABI checks every length before allocating decoded strings. Invalid UTF-8, duplicate pairs, null pointers and limit failures return no response body.
 
@@ -55,19 +56,25 @@ A transport result contains only a status and raw body. Statuses outside 100 thr
 
 For a nonempty record value, the gateway scrubs both the raw secret and the complete injected header value. The longer complete header wins overlapping matches. Scrubbing runs directly on raw bytes, including bodies containing invalid UTF-8, and its output remains within the response limit. Conversion to a public `String` happens afterward with replacement characters for malformed UTF-8. Empty secrets do not trigger scrubbing, matching the existing policy behavior.
 
-The scrubber handles exact raw byte occurrences. It does not recognize encoded, encrypted, transformed or split representations of a secret. Gateway-owned injected header buffers, request bodies, request URLs, raw transport responses and raw transport errors use zeroizing storage. Buffers allocated inside ureq, rustls, DNS resolvers and the operating system are outside that guarantee.
+The scrubber recognizes raw bytes, percent escapes and standard JSON string escapes for each secret byte. Percent escapes accept either hexadecimal case and can mix with raw bytes. JSON matching accepts short escapes such as `\"`, `\\`, `\/`, `\t` and `\u00XX` with either hexadecimal case, also mixed with raw bytes. This matching does not require a valid JSON document or valid UTF-8 response. Stored secrets cannot contain tabs or other controls, so those credentials fail before transport instead of relying on control-escape scrubbing.
+
+Base64, HTML entities, compression, encryption and representations interrupted by unrelated bytes are not decoded. Multi-code-point Unicode spellings are irrelevant to accepted header secrets because non-ASCII credentials are rejected. Gateway-owned injected header buffers, request bodies, request URLs, raw transport responses and raw transport errors use zeroizing storage. Buffers allocated inside ureq, rustls, DNS resolvers and the operating system are outside that guarantee.
 
 Response headers are never returned. The real adapter configures ureq with a 16,384-byte response-header limit. Response bodies are read through a 65,537-byte bounded reader so oversize data is detected rather than retained without limit. Sanitized text, redaction-marker expansion and UTF-8 replacement are also bounded.
 
 ## Audit events
 
-Every execution completion attempts to append `AuditKind::AgentRequest` with the gateway's fixed actor and caller-supplied timestamp. Detail contains only:
+Every checked execution completion attempts to append `AuditKind::AgentRequest` with the gateway's fixed actor and caller-supplied timestamp. Detail contains only:
 
 ```text
 service=<configured-name> operation=<matched-operation> method=<configured-method> outcome=<fixed-outcome> status=<status-or-fixed-marker>
 ```
 
-Unknown operations are represented as `UNKNOWN`. Denials have no status. Redirect refusals include the numeric 3xx status. Audit entries contain no origin, URL, path, typed argument, body, header, project, record id, secret, raw error or redirect location. Audit labels and details remain bounded, and normal hash-chain verification applies. An audit append failure returns `AgentError::AuditFailure` instead of returning response data.
+Unknown operations are represented as `UNKNOWN`. Invalid service labels become `INVALID`. Denials have no status. Redirect refusals include the numeric 3xx status. Audit entries contain no origin, URL, path, typed argument, body, header, project, record id, secret, raw error or redirect location. Audit labels and details remain bounded, and normal hash-chain verification applies.
+
+`AgentGateway::new` retains the bounded in-memory `AuditLog` for development and existing callers. It does not persist events. `PersistentAuditLog::open` is the durable Rust sink. It stores canonical CBOR in one file, verifies the chain when reopened and preserves sequence and hash links across recreation. Appends clone the bounded log, serialize the candidate, write and sync a same-directory temporary file, atomically rename it and sync the parent directory on Unix. The temporary file uses owner-only permissions on Unix. The parent directory must exist, and one writer must own a file. `AgentGateway::with_audit_sink` accepts this sink or another `AuditSink` implementation.
+
+Before transport, the gateway checks capacity with an event at least as large as the final event. The file sink also checks candidate serialization and confirms that the current file can be atomically replaced. These checks stop known full and unavailable sinks before secret access and HTTP. A later `append` can still fail after the external service receives the request. That failure returns `AgentError::AuditFailure` and withholds response data, but it cannot undo HTTP or make the request and audit append atomic. After a late external-sink failure, treat the sink state as uncertain and reconcile it before further use.
 
 ## GitHub template
 

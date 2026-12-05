@@ -4,10 +4,12 @@ use std::collections::BTreeSet;
 use openpass_core::agent::{
     AgentError, AgentGateway, AgentRequest, BodyPolicy, FixedHeader, Method, PathTemplate,
     RouteSpec, SecretBinding, ServiceSpec, Transport, TransportError, TransportResponse,
-    TypedArguments, UreqTransport, github_service,
+    TypedArguments, UreqTransport, github_service, reject_unknown_service,
 };
-use openpass_core::audit::{AuditKind, AuditLog};
-use openpass_core::error::Result;
+use openpass_core::audit::{
+    AuditEntry, AuditKind, AuditLog, AuditSink, MAX_EVENTS, PersistentAuditLog,
+};
+use openpass_core::error::{Error, Result};
 use openpass_core::model::SecretKind;
 use openpass_core::policy::Policy;
 use openpass_core::records::{Authorization, VaultRecords};
@@ -85,6 +87,30 @@ impl Authorization for CountingAuthorization<'_> {
     fn authorize(&self, project: &str, name: &str, now: u64) -> Result<()> {
         self.calls.set(self.calls.get() + 1);
         self.policy.authorize(project, name, now)
+    }
+}
+
+struct UnavailableAudit;
+
+impl AuditSink for UnavailableAudit {
+    fn check_ready(&mut self, _entry: &AuditEntry, _timestamp: u64) -> Result<()> {
+        Err(Error::CallbackFailed)
+    }
+
+    fn append(&mut self, _entry: AuditEntry, _timestamp: u64) -> Result<()> {
+        panic!("an unavailable sink cannot append")
+    }
+}
+
+struct LateFailureAudit;
+
+impl AuditSink for LateFailureAudit {
+    fn check_ready(&mut self, _entry: &AuditEntry, _timestamp: u64) -> Result<()> {
+        Ok(())
+    }
+
+    fn append(&mut self, _entry: AuditEntry, _timestamp: u64) -> Result<()> {
+        Err(Error::CallbackFailed)
     }
 }
 
@@ -600,6 +626,9 @@ fn invalid_stored_header_content_fails_before_transport_without_leaks() {
         "secret-with-cr\rsuffix".to_owned(),
         "secret-with-lf\nsuffix".to_owned(),
         "secret-with-nul\0suffix".to_owned(),
+        "secret-with-tab\tsuffix".to_owned(),
+        "secret-with-del\u{7f}suffix".to_owned(),
+        "sécret".to_owned(),
         "x".repeat(1_024),
         "x".repeat(1_025),
     ] {
@@ -617,7 +646,7 @@ fn invalid_stored_header_content_fails_before_transport_without_leaks() {
                 1,
             )
             .unwrap_err();
-        assert_eq!(error, AgentError::InvalidArguments);
+        assert_eq!(error, AgentError::Denied);
         assert_eq!(gateway.transport().calls, 0);
         assert_eq!(gateway.audit().events().len(), 1);
         let event = gateway.audit().events().last().unwrap();
@@ -636,11 +665,16 @@ fn invalid_stored_header_content_fails_before_transport_without_leaks() {
 }
 
 #[test]
-fn horizontal_tab_remains_valid_in_stored_header_content() {
-    let secret = "valid\tsecret";
+fn scrubs_json_and_percent_encoded_secrets_around_invalid_utf8() {
+    let secret = "quo\"te\\path";
     let (records, policy) = records_with_secret(secret);
     let service = custom_service(Method::Get, "Bearer ");
-    let mut gateway = make_gateway(FakeTransport::responding(200, secret));
+    let mut body = vec![0xff];
+    body.extend_from_slice(
+        br#"{"json":"Bearer quo\"te\\path","unicode":"Bearer quo\u0022te\u005Cpath","percent":"Bear%65r%20quo%22te%5c%70ath"}"#,
+    );
+    body.push(0xfe);
+    let mut gateway = make_gateway(FakeTransport::responding(200, body));
     let response = gateway
         .execute(
             &records,
@@ -652,11 +686,14 @@ fn horizontal_tab_remains_valid_in_stored_header_content() {
             1,
         )
         .unwrap();
-    assert_eq!(response.body(), "[REDACTED]");
+    assert_eq!(
+        response.body(),
+        "�{\"json\":\"[REDACTED]\",\"unicode\":\"[REDACTED]\",\"percent\":\"[REDACTED]\"}�"
+    );
     assert_eq!(gateway.transport().calls, 1);
     assert_eq!(
         gateway.transport().observations[0].authorization.as_deref(),
-        Some("Bearer valid\tsecret")
+        Some("Bearer quo\"te\\path")
     );
 }
 
@@ -730,6 +767,137 @@ fn denied_audit_entries_do_not_echo_unknown_operations() {
 }
 
 #[test]
+fn audit_capacity_and_availability_fail_before_secret_access_and_transport() {
+    let (records, policy) = records_with_secret(SECRET);
+    let authorization = CountingAuthorization {
+        policy: &policy,
+        calls: Cell::new(0),
+    };
+    let service = github_service("acme", "GITHUB_TOKEN").unwrap();
+    let mut unavailable =
+        AgentGateway::with_audit_sink(FakeTransport::default(), actor(), UnavailableAudit);
+    assert_eq!(
+        unavailable.execute(
+            &records,
+            &service,
+            "issues.list",
+            &repo_arguments(),
+            None,
+            &authorization,
+            1,
+        ),
+        Err(AgentError::AuditFailure)
+    );
+    assert_eq!(unavailable.transport().calls, 0);
+    let mut full = AuditLog::new();
+    for timestamp in 0..MAX_EVENTS {
+        full.append(
+            AuditEntry::new(AuditKind::AgentRequest, actor()),
+            timestamp as u64,
+        )
+        .unwrap();
+    }
+    let mut gateway = AgentGateway::new(FakeTransport::default(), actor(), full);
+    assert_eq!(
+        gateway.execute(
+            &records,
+            &service,
+            "issues.list",
+            &repo_arguments(),
+            None,
+            &authorization,
+            1,
+        ),
+        Err(AgentError::AuditFailure)
+    );
+    assert_eq!(gateway.transport().calls, 0);
+    assert_eq!(gateway.audit().events().len(), MAX_EVENTS);
+    assert_eq!(authorization.calls.get(), 0);
+}
+
+#[test]
+fn late_audit_failure_withholds_the_http_response() {
+    let (records, policy) = records_with_secret(SECRET);
+    let mut gateway = AgentGateway::with_audit_sink(
+        FakeTransport::responding(200, SECRET.as_bytes().to_vec()),
+        actor(),
+        LateFailureAudit,
+    );
+    let error = gateway
+        .execute(
+            &records,
+            &github_service("acme", "GITHUB_TOKEN").unwrap(),
+            "issues.list",
+            &repo_arguments(),
+            None,
+            &policy,
+            1,
+        )
+        .unwrap_err();
+    assert_eq!(error, AgentError::AuditFailure);
+    assert_eq!(gateway.transport().calls, 1);
+    assert!(!error.to_string().contains(SECRET));
+}
+
+#[test]
+fn persistent_agent_audit_survives_gateway_recreation() {
+    let directory = std::env::temp_dir().join(format!("openpass-agent-audit-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("audit.cbor");
+    let (records, policy) = records_with_secret(SECRET);
+    {
+        let sink = PersistentAuditLog::open(&path).unwrap();
+        let mut gateway = AgentGateway::with_audit_sink(
+            FakeTransport::responding(200, SECRET.as_bytes().to_vec()),
+            actor(),
+            sink,
+        );
+        let response = gateway
+            .execute(
+                &records,
+                &github_service("acme", "GITHUB_TOKEN").unwrap(),
+                "issues.list",
+                &repo_arguments(),
+                None,
+                &policy,
+                1,
+            )
+            .unwrap();
+        assert_eq!(response.body(), "[REDACTED]");
+    }
+    let sink = PersistentAuditLog::open(&path).unwrap();
+    assert_eq!(sink.events().len(), 1);
+    assert_eq!(
+        sink.events()[0].detail(),
+        "service=github operation=issues.list method=GET outcome=success status=200"
+    );
+    assert!(!sink.events()[0].detail().contains(SECRET));
+    sink.log().verify().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn unknown_service_rejection_uses_bounded_audit_labels() {
+    let mut audit = AuditLog::new();
+    assert_eq!(
+        reject_unknown_service(&mut audit, actor(), "../../secret\nvalue", 1),
+        AgentError::Denied
+    );
+    assert_eq!(
+        reject_unknown_service(&mut audit, actor(), "missing", 2),
+        AgentError::Denied
+    );
+    assert_eq!(
+        audit.events()[0].detail(),
+        "service=INVALID operation=UNKNOWN method=UNKNOWN outcome=denied status=none"
+    );
+    assert_eq!(
+        audit.events()[1].detail(),
+        "service=missing operation=UNKNOWN method=UNKNOWN outcome=denied status=none"
+    );
+}
+
+#[test]
 fn rejects_unsafe_service_configuration() {
     for origin in [
         "http://api.example.com",
@@ -740,7 +908,17 @@ fn rejects_unsafe_service_configuration() {
         "https://api.example.com?query=x",
         "https://api.example.com/%2f",
         "https://API.EXAMPLE.COM",
+        "https://127.0.0.1",
+        "https://127.0.0.1:8443",
+        "https://127.1",
+        "https://0x7f000001",
+        "https://0177.0.0.1",
+        "https://2130706433",
+        "https://169.254.169.254",
+        "https://localhost",
+        "https://service.localhost:8443",
         "https://api.example.com:0",
+        "https://api.example.com:0443",
         "https://api.example.com:65536",
         "https://api.example.com:443:8443",
         "https://",
@@ -785,9 +963,49 @@ fn rejects_unsafe_service_configuration() {
     for header in ["Authorization", "bad header", "bad\rheader", "", "é"] {
         assert!(FixedHeader::new(header, "safe").is_err());
     }
-    for value in ["bad\rvalue", "bad\nvalue", "bad\0value"] {
+    for value in [
+        "bad\rvalue",
+        "bad\nvalue",
+        "bad\0value",
+        "bad\tvalue",
+        "bad\u{7f}value",
+        "sécret",
+    ] {
         assert!(FixedHeader::new("accept", value).is_err());
         assert!(SecretBinding::new("acme", "GITHUB_TOKEN", "authorization", value).is_err());
+    }
+    assert!(FixedHeader::new("accept", "application/json; profile=\"a\\b\"").is_ok());
+    assert!(SecretBinding::new("acme", "GITHUB_TOKEN", "authorization", "Token \"\\").is_ok());
+}
+
+#[test]
+fn accepts_valid_dns_origins_and_unpadded_custom_ports() {
+    for origin in [
+        "https://api.example.com",
+        "https://api.example.com:443",
+        "https://api.example.com:8443",
+        "https://127.0.0.1.example:65535",
+    ] {
+        assert!(
+            ServiceSpec::new(
+                "test",
+                origin,
+                vec![
+                    RouteSpec::new(
+                        "test.read",
+                        Method::Get,
+                        PathTemplate::parse("/items").unwrap(),
+                        Vec::new(),
+                        Vec::new(),
+                        BodyPolicy::Forbidden,
+                    )
+                    .unwrap()
+                ],
+                SecretBinding::new("acme", "GITHUB_TOKEN", "authorization", "Bearer ").unwrap(),
+            )
+            .is_ok(),
+            "{origin}"
+        );
     }
 }
 
