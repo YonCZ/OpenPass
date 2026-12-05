@@ -31,6 +31,7 @@ pub enum AuditKind {
     ExportPerformed,
     ImportPerformed,
     SecretScrubbed,
+    AgentRequest,
 }
 
 impl AuditKind {
@@ -50,6 +51,7 @@ impl AuditKind {
             Self::ExportPerformed => "export_performed",
             Self::ImportPerformed => "import_performed",
             Self::SecretScrubbed => "secret_scrubbed",
+            Self::AgentRequest => "agent_request",
         }
     }
 
@@ -69,6 +71,7 @@ impl AuditKind {
             "export_performed" => Ok(Self::ExportPerformed),
             "import_performed" => Ok(Self::ImportPerformed),
             "secret_scrubbed" => Ok(Self::SecretScrubbed),
+            "agent_request" => Ok(Self::AgentRequest),
             _ => Err(Error::Malformed),
         }
     }

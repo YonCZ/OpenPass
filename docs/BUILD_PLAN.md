@@ -186,12 +186,13 @@ Keep platform-specific code behind three small interfaces so Windows can be adde
 
 ### Milestone 2 — Secretless Agent Execution (2–3 Weeks)
 - [ ] Implement `vault run <project> -- <command>` for human local dev (explicit GUI/Touch ID approval naming project, key names, and TTL; honest disclosure that child processes can read `process.env`).
-- [ ] Implement **`VaultMCP` (stdio MCP server, zero TCP ports)**:
-  * Coding agents connect to `vault mcp-agent --project <name>` over stdio.
-  * Expose a typed, allowlisted HTTP tool: `http_request(service, method, path, body)`.
-  * Each service config in the vault defines: exact HTTPS origin, allowed HTTP methods, strict regex/prefix path allowlist, `redirects = disabled`, and which secret is injected into which header (e.g., `Authorization: Bearer <secret>`).
-  * `vault-core` executes the request, **scrubs any occurrence of the raw secret value from response bodies and error strings**, logs the structured action to the audit chain, and returns only sanitized output.
-  * Ship with a default template for **read-only GitHub API** (`GET /repos/{owner}/{repo}/issues/*`, `GET /repos/{owner}/{repo}/pulls/*`).
+- [ ] Implement **`VaultMCP` (stdio MCP server, zero TCP ports)**. No MCP server or public IPC execution entry point exists in the current slice.
+  * Coding agents are planned to connect to `vault mcp-agent --project <name>` over stdio after broker and prompt integration exists.
+- [x] Implement the portable typed HTTP core used by a future host:
+  * `AgentGateway::execute(records, service, operation, typed_args, body, policy, now)` selects an operation from an immutable service specification; it does not accept caller origins, methods, arbitrary paths or headers.
+  * Each service defines an exact HTTPS origin, typed path templates, per-route methods, allowlisted query keys, fixed nonsecret headers and one secret injection binding. Redirects are always disabled and every 3xx status is rejected.
+  * The core enforces exact live record grants, bounded requests and responses, raw-byte secret scrubbing before UTF-8 conversion, sanitized public errors and structured audit events without request paths or arguments.
+  * The built-in **read-only GitHub API** template covers only issue and pull list, detail and comments GET routes beneath `/repos/{owner}/{repo}`. A ureq/rustls adapter is compiled, but live-network interoperability and production TLS policy are not established. See `AGENT_HTTP.md`.
 
 ### Milestone 3 — Browser Autofill (2–3 Weeks)
 - [ ] Build a minimal **Manifest V3 WebExtension** (compatible with Chromium and Firefox-based browsers).

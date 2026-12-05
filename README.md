@@ -15,6 +15,7 @@ Implemented in `core`:
 - Offline `LVRC` v1 recovery archives with Argon2id passphrase wrapping, a one-writer HMAC-authenticated manifest, bounded import and atomic owner-only export. Recovery defaults and KDF ceilings are 65,536 KiB memory, three iterations and one lane; archives are limited to 8,454,668 bytes.
 - Hash-chained audit events with chain verification and tamper detection.
 - Exact project/key/TTL grants and secret scrubbing.
+- Grant-authorized typed outbound HTTPS with immutable service routes, strict origin validation, zero redirects, bounded responses, sanitized errors and structured agent audit events. A read-only GitHub template and a ureq/rustls adapter are included; public execution is not exposed through the C ABI, XPC or an MCP server.
 - `zeroize`-backed secret values, redacted record debug output and a macOS core-dump limit helper.
 - Opaque C handles with a fixed broker device identity, trusted authorization, clock, signing and revision callbacks.
 - Authorized record creation, base-revision updates, tombstones, conflict resolution, metadata reads and borrowed secret callbacks. The C ABI has no DEK, CBOR, signing-seed or persistent plaintext getter.
@@ -33,10 +34,10 @@ The software key providers in the test suites exist only to exercise the portabl
 
 ```text
 core/                  portable Rust crate
-core/src/              model, envelope, crypto, storage, merge, audit, policy, C ABI
+core/src/              model, envelope, crypto, storage, merge, audit, policy, agent HTTP, C ABI
 core/include/          public C header
 core/test-vectors/     deterministic JSON vectors and expected hex
-core/tests/            integration tests for vectors, CBOR, envelope and C ABI
+core/tests/            integration tests for vectors, CBOR, envelope, agent HTTP and C ABI
 macos/VaultCoreFFI/    SwiftPM wrapper, test doubles and fixture tests
 macos/VaultApp/        XPC protocol, broker core, thin vault CLI and tests
 docs/BUILD_PLAN.md     full project plan
@@ -45,6 +46,7 @@ docs/FFI.md            C ABI, callbacks, ownership and build commands
 docs/RECOVERY.md       offline recovery format usage and restore requirements
 docs/MACOS_KEYCHAIN.md Keychain adapters and signed-host limits
 docs/MACOS_XPC_CLI.md  transport, CLI boundaries and signed-host limitations
+docs/AGENT_HTTP.md     typed HTTP execution, validation, scrubbing and adapter limits
 docs/THREAT_MODEL.md   implemented guarantees and boundaries
 ```
 
