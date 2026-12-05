@@ -1,0 +1,1174 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::time::Duration;
+
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::audit::{AuditEntry, AuditKind, AuditLog};
+use crate::policy::REDACTED;
+use crate::records::{Authorization, VaultRecords};
+
+pub const MAX_SERVICE_NAME_BYTES: usize = 64;
+pub const MAX_ORIGIN_BYTES: usize = 255;
+pub const MAX_ROUTES: usize = 32;
+pub const MAX_OPERATION_BYTES: usize = 128;
+pub const MAX_PATH_TEMPLATE_BYTES: usize = 1_024;
+pub const MAX_PATH_SEGMENTS: usize = 32;
+pub const MAX_ARGUMENT_BYTES: usize = 1_024;
+pub const MAX_ARGUMENTS: usize = 32;
+pub const MAX_QUERY_KEYS: usize = 16;
+pub const MAX_HEADERS: usize = 16;
+pub const MAX_HEADER_NAME_BYTES: usize = 64;
+pub const MAX_HEADER_VALUE_BYTES: usize = 1_024;
+pub const MAX_HEADER_PREFIX_BYTES: usize = 128;
+pub const MAX_REQUEST_TARGET_BYTES: usize = 8 * 1024;
+pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const GLOBAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArgumentKind {
+    Segment,
+    NumericId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PathSegment {
+    Literal(String),
+    Argument { name: String, kind: ArgumentKind },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PathTemplate {
+    segments: Vec<PathSegment>,
+}
+
+impl PathTemplate {
+    pub fn new(segments: Vec<PathSegment>) -> AgentResult<Self> {
+        let template = Self { segments };
+        template.validate()?;
+        Ok(template)
+    }
+
+    pub fn parse(value: &str) -> AgentResult<Self> {
+        if value.len() > MAX_PATH_TEMPLATE_BYTES || !value.starts_with('/') {
+            return Err(AgentError::InvalidService);
+        }
+        let mut segments = Vec::new();
+        for segment in value[1..].split('/') {
+            if let Some(argument) = segment
+                .strip_prefix('{')
+                .and_then(|segment| segment.strip_suffix('}'))
+            {
+                let kind = argument
+                    .strip_suffix(":id")
+                    .map_or(ArgumentKind::Segment, |_| ArgumentKind::NumericId);
+                let name = argument.strip_suffix(":id").unwrap_or(argument);
+                segments.push(PathSegment::Argument {
+                    name: name.to_owned(),
+                    kind,
+                });
+            } else {
+                segments.push(PathSegment::Literal(segment.to_owned()));
+            }
+        }
+        Self::new(segments)
+    }
+
+    pub fn segments(&self) -> &[PathSegment] {
+        &self.segments
+    }
+
+    fn validate(&self) -> AgentResult<()> {
+        if self.segments.is_empty() || self.segments.len() > MAX_PATH_SEGMENTS {
+            return Err(AgentError::InvalidService);
+        }
+        let rendered = self
+            .segments
+            .iter()
+            .map(|segment| match segment {
+                PathSegment::Literal(value) => value.len() + 1,
+                PathSegment::Argument { name, .. } => name.len() + 4,
+            })
+            .sum::<usize>();
+        if rendered > MAX_PATH_TEMPLATE_BYTES {
+            return Err(AgentError::InvalidService);
+        }
+        let mut names = BTreeSet::new();
+        for segment in &self.segments {
+            match segment {
+                PathSegment::Literal(value) => validate_literal_segment(value)?,
+                PathSegment::Argument { name, .. } => {
+                    validate_identifier(name)?;
+                    if !names.insert(name.as_str()) {
+                        return Err(AgentError::InvalidService);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FixedHeader {
+    name: String,
+    value: String,
+}
+
+impl FixedHeader {
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> AgentResult<Self> {
+        let header = Self {
+            name: name.into(),
+            value: value.into(),
+        };
+        validate_header_name(&header.name)?;
+        validate_header_value(&header.value, MAX_HEADER_VALUE_BYTES)?;
+        Ok(header)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BodyPolicy {
+    Forbidden,
+    Optional,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteSpec {
+    operation: String,
+    method: Method,
+    path: PathTemplate,
+    query_keys: Vec<String>,
+    fixed_headers: Vec<FixedHeader>,
+    body_policy: BodyPolicy,
+}
+
+impl RouteSpec {
+    pub fn new(
+        operation: impl Into<String>,
+        method: Method,
+        path: PathTemplate,
+        query_keys: Vec<String>,
+        fixed_headers: Vec<FixedHeader>,
+        body_policy: BodyPolicy,
+    ) -> AgentResult<Self> {
+        let route = Self {
+            operation: operation.into(),
+            method,
+            path,
+            query_keys,
+            fixed_headers,
+            body_policy,
+        };
+        route.validate()?;
+        Ok(route)
+    }
+
+    pub fn operation(&self) -> &str {
+        &self.operation
+    }
+
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    pub fn path(&self) -> &PathTemplate {
+        &self.path
+    }
+
+    fn validate(&self) -> AgentResult<()> {
+        validate_operation(&self.operation)?;
+        self.path.validate()?;
+        if self.query_keys.len() > MAX_QUERY_KEYS || self.fixed_headers.len() >= MAX_HEADERS {
+            return Err(AgentError::InvalidService);
+        }
+        let path_arguments = self
+            .path
+            .segments
+            .iter()
+            .filter_map(|segment| match segment {
+                PathSegment::Argument { name, .. } => Some(name.as_str()),
+                PathSegment::Literal(_) => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let mut query_keys = BTreeSet::new();
+        for key in &self.query_keys {
+            validate_query_key(key)?;
+            if path_arguments.contains(key.as_str()) || !query_keys.insert(key.as_str()) {
+                return Err(AgentError::InvalidService);
+            }
+        }
+        let mut header_names = BTreeSet::new();
+        for header in &self.fixed_headers {
+            validate_header_name(&header.name)?;
+            validate_header_value(&header.value, MAX_HEADER_VALUE_BYTES)?;
+            if !header_names.insert(header.name.as_str()) {
+                return Err(AgentError::InvalidService);
+            }
+        }
+        if self.body_policy == BodyPolicy::Forbidden
+            && matches!(self.method, Method::Post | Method::Put | Method::Patch)
+        {
+            return Err(AgentError::InvalidService);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SecretBinding {
+    project: String,
+    record: String,
+    header: String,
+    prefix: String,
+}
+
+impl SecretBinding {
+    pub fn new(
+        project: impl Into<String>,
+        record: impl Into<String>,
+        header: impl Into<String>,
+        prefix: impl Into<String>,
+    ) -> AgentResult<Self> {
+        let binding = Self {
+            project: project.into(),
+            record: record.into(),
+            header: header.into(),
+            prefix: prefix.into(),
+        };
+        if binding.project.is_empty()
+            || binding.record.is_empty()
+            || binding.project.len() > 256
+            || binding.record.len() > 256
+            || binding.prefix.len() > MAX_HEADER_PREFIX_BYTES
+        {
+            return Err(AgentError::InvalidService);
+        }
+        validate_header_name(&binding.header)?;
+        validate_header_value(&binding.prefix, MAX_HEADER_PREFIX_BYTES)?;
+        Ok(binding)
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    pub fn record(&self) -> &str {
+        &self.record
+    }
+
+    pub fn header(&self) -> &str {
+        &self.header
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceSpec {
+    name: String,
+    origin: String,
+    routes: Vec<RouteSpec>,
+    binding: SecretBinding,
+}
+
+impl ServiceSpec {
+    pub fn new(
+        name: impl Into<String>,
+        origin: impl Into<String>,
+        routes: Vec<RouteSpec>,
+        binding: SecretBinding,
+    ) -> AgentResult<Self> {
+        let service = Self {
+            name: name.into(),
+            origin: origin.into(),
+            routes,
+            binding,
+        };
+        service.validate()?;
+        Ok(service)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn routes(&self) -> &[RouteSpec] {
+        &self.routes
+    }
+
+    pub fn binding(&self) -> &SecretBinding {
+        &self.binding
+    }
+
+    fn validate(&self) -> AgentResult<()> {
+        validate_operation_name(&self.name, MAX_SERVICE_NAME_BYTES)?;
+        validate_origin(&self.origin)?;
+        if self.routes.is_empty() || self.routes.len() > MAX_ROUTES {
+            return Err(AgentError::InvalidService);
+        }
+        let mut operations = BTreeSet::new();
+        for route in &self.routes {
+            route.validate()?;
+            if !operations.insert(route.operation.as_str()) {
+                return Err(AgentError::InvalidService);
+            }
+            if route
+                .fixed_headers
+                .iter()
+                .any(|header| header.name == self.binding.header)
+            {
+                return Err(AgentError::InvalidService);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub type TypedArguments = BTreeMap<String, String>;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
+pub enum AgentError {
+    #[error("invalid agent service specification")]
+    InvalidService,
+    #[error("agent operation denied")]
+    Denied,
+    #[error("invalid typed arguments or request body")]
+    InvalidArguments,
+    #[error("agent transport failure")]
+    TransportFailure,
+    #[error("agent redirect refused")]
+    RedirectRefused(u16),
+    #[error("invalid or oversized agent response")]
+    InvalidResponse,
+    #[error("agent audit failure")]
+    AuditFailure,
+}
+
+pub type AgentResult<T> = Result<T, AgentError>;
+
+pub struct RequestHeader {
+    name: String,
+    value: Zeroizing<String>,
+}
+
+impl RequestHeader {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+}
+
+impl fmt::Debug for RequestHeader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RequestHeader")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+pub struct AgentRequest {
+    origin: String,
+    url: Zeroizing<String>,
+    method: Method,
+    headers: Vec<RequestHeader>,
+    body: Zeroizing<Vec<u8>>,
+}
+
+impl AgentRequest {
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    pub fn headers(&self) -> &[RequestHeader] {
+        &self.headers
+    }
+
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+}
+
+impl fmt::Debug for AgentRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentRequest")
+            .field("origin", &self.origin)
+            .field("method", &self.method)
+            .field("headers", &self.headers)
+            .field("body_length", &self.body.len())
+            .finish()
+    }
+}
+
+pub struct TransportResponse {
+    status: u16,
+    body: Zeroizing<Vec<u8>>,
+}
+
+impl TransportResponse {
+    pub fn new(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            body: Zeroizing::new(body),
+        }
+    }
+
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+}
+
+impl fmt::Debug for TransportResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TransportResponse")
+            .field("status", &self.status)
+            .field("body_length", &self.body.len())
+            .finish()
+    }
+}
+
+pub struct TransportError {
+    message: Zeroizing<String>,
+    sources: Zeroizing<String>,
+}
+
+impl TransportError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: Zeroizing::new(message.into()),
+            sources: Zeroizing::new(String::new()),
+        }
+    }
+
+    fn with_sources(message: String, sources: String) -> Self {
+        Self {
+            message: Zeroizing::new(message),
+            sources: Zeroizing::new(sources),
+        }
+    }
+}
+
+impl fmt::Debug for TransportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("TransportError(<redacted>)")
+    }
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("agent transport failure")
+    }
+}
+
+impl Drop for TransportError {
+    fn drop(&mut self) {
+        self.message.zeroize();
+        self.sources.zeroize();
+    }
+}
+
+pub trait Transport {
+    fn execute(&mut self, request: AgentRequest) -> Result<TransportResponse, TransportError>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentResponse {
+    status: u16,
+    body: String,
+}
+
+impl AgentResponse {
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+}
+
+pub struct AgentGateway<T> {
+    transport: T,
+    actor: Uuid,
+    audit: AuditLog,
+}
+
+impl<T: Transport> AgentGateway<T> {
+    pub fn new(transport: T, actor: Uuid, audit: AuditLog) -> Self {
+        Self {
+            transport,
+            actor,
+            audit,
+        }
+    }
+
+    pub fn audit(&self) -> &AuditLog {
+        &self.audit
+    }
+
+    pub fn audit_mut(&mut self) -> &mut AuditLog {
+        &mut self.audit
+    }
+
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute(
+        &mut self,
+        records: &VaultRecords,
+        service: &ServiceSpec,
+        operation: &str,
+        typed_args: &TypedArguments,
+        body: Option<&[u8]>,
+        policy: &dyn Authorization,
+        now: u64,
+    ) -> AgentResult<AgentResponse> {
+        let route = service
+            .routes
+            .iter()
+            .find(|route| route.operation == operation);
+        let audit_method = route.map_or("UNKNOWN", |route| route.method.as_str());
+        let audit_operation = route.map_or("UNKNOWN", |route| route.operation.as_str());
+        let result = self.execute_inner(records, service, route, typed_args, body, policy, now);
+        self.finish(&service.name, audit_operation, audit_method, result, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_inner(
+        &mut self,
+        records: &VaultRecords,
+        service: &ServiceSpec,
+        route: Option<&RouteSpec>,
+        typed_args: &TypedArguments,
+        body: Option<&[u8]>,
+        policy: &dyn Authorization,
+        now: u64,
+    ) -> AgentResult<AgentResponse> {
+        service.validate()?;
+        let route = route.ok_or(AgentError::Denied)?;
+        let mut request = build_request(service, route, typed_args, body)?;
+        let record = records
+            .get(
+                &service.binding.project,
+                &service.binding.record,
+                policy,
+                now,
+            )
+            .map_err(|_| AgentError::Denied)?;
+        let secret = record.value();
+        if service
+            .binding
+            .prefix
+            .len()
+            .checked_add(secret.len())
+            .is_none_or(|length| length > MAX_HEADER_VALUE_BYTES)
+        {
+            return Err(AgentError::InvalidArguments);
+        }
+        let mut injected = Zeroizing::new(String::with_capacity(
+            service.binding.prefix.len() + secret.len(),
+        ));
+        injected.push_str(&service.binding.prefix);
+        injected.push_str(secret);
+        request.headers.push(RequestHeader {
+            name: service.binding.header.clone(),
+            value: injected.clone(),
+        });
+        let scrub_values = if secret.is_empty() {
+            Vec::new()
+        } else {
+            vec![injected.as_bytes(), secret.as_bytes()]
+        };
+        let response = self
+            .transport
+            .execute(request)
+            .map_err(|_| AgentError::TransportFailure)?;
+        if !(100..=599).contains(&response.status) || response.body.len() > MAX_RESPONSE_BODY_BYTES
+        {
+            return Err(AgentError::InvalidResponse);
+        }
+        if (300..400).contains(&response.status) {
+            return Err(AgentError::RedirectRefused(response.status));
+        }
+        let sanitized = scrub_bytes(&response.body, &scrub_values, MAX_RESPONSE_BODY_BYTES);
+        Ok(AgentResponse {
+            status: response.status,
+            body: String::from_utf8_lossy(&sanitized).into_owned(),
+        })
+    }
+
+    fn finish(
+        &mut self,
+        service: &str,
+        operation: &str,
+        method: &str,
+        result: AgentResult<AgentResponse>,
+        now: u64,
+    ) -> AgentResult<AgentResponse> {
+        let outcome = match &result {
+            Ok(_) => "success",
+            Err(AgentError::RedirectRefused(_)) => "redirect_refused",
+            Err(AgentError::TransportFailure) => "transport_failure",
+            Err(AgentError::InvalidResponse) => "invalid_response",
+            Err(_) => "denied",
+        };
+        let status = match &result {
+            Ok(response) => response.status.to_string(),
+            Err(AgentError::RedirectRefused(status)) => status.to_string(),
+            Err(AgentError::InvalidResponse) => "invalid".to_owned(),
+            Err(_) => "none".to_owned(),
+        };
+        let detail = format!(
+            "service={service} operation={operation} method={method} outcome={outcome} status={status}"
+        );
+        self.audit
+            .append(
+                AuditEntry::new(AuditKind::AgentRequest, self.actor).with_detail(detail),
+                now,
+            )
+            .map_err(|_| AgentError::AuditFailure)?;
+        result
+    }
+}
+
+fn build_request(
+    service: &ServiceSpec,
+    route: &RouteSpec,
+    typed_args: &TypedArguments,
+    body: Option<&[u8]>,
+) -> AgentResult<AgentRequest> {
+    if typed_args.len() > MAX_ARGUMENTS {
+        return Err(AgentError::InvalidArguments);
+    }
+    match route.body_policy {
+        BodyPolicy::Forbidden if body.is_some_and(|body| !body.is_empty()) => {
+            return Err(AgentError::InvalidArguments);
+        }
+        _ => {}
+    }
+    let body = body.unwrap_or_default();
+    if body.len() > MAX_REQUEST_BODY_BYTES {
+        return Err(AgentError::InvalidArguments);
+    }
+    let mut allowed = route
+        .path
+        .segments
+        .iter()
+        .filter_map(|segment| match segment {
+            PathSegment::Argument { name, .. } => Some(name.as_str()),
+            PathSegment::Literal(_) => None,
+        })
+        .collect::<BTreeSet<_>>();
+    allowed.extend(route.query_keys.iter().map(String::as_str));
+    if typed_args.keys().any(|key| !allowed.contains(key.as_str())) {
+        return Err(AgentError::InvalidArguments);
+    }
+    let mut target = String::new();
+    for segment in &route.path.segments {
+        target.push('/');
+        match segment {
+            PathSegment::Literal(value) => target.push_str(value),
+            PathSegment::Argument { name, kind } => {
+                let value = typed_args.get(name).ok_or(AgentError::InvalidArguments)?;
+                validate_path_argument(value, *kind)?;
+                target.push_str(value);
+            }
+        }
+    }
+    let query_keys = route
+        .query_keys
+        .iter()
+        .filter(|key| typed_args.contains_key(*key))
+        .collect::<Vec<_>>();
+    for (index, key) in query_keys.iter().enumerate() {
+        let value = &typed_args[*key];
+        validate_query_value(value)?;
+        target.push(if index == 0 { '?' } else { '&' });
+        target.push_str(key);
+        target.push('=');
+        percent_encode(value, &mut target)?;
+    }
+    if target.len() > MAX_REQUEST_TARGET_BYTES {
+        return Err(AgentError::InvalidArguments);
+    }
+    let mut headers = route
+        .fixed_headers
+        .iter()
+        .map(|header| RequestHeader {
+            name: header.name.clone(),
+            value: Zeroizing::new(header.value.clone()),
+        })
+        .collect::<Vec<_>>();
+    headers.reserve(1);
+    let url = format!("{}{}", service.origin, target);
+    Ok(AgentRequest {
+        origin: service.origin.clone(),
+        url: Zeroizing::new(url),
+        method: route.method,
+        headers,
+        body: Zeroizing::new(body.to_vec()),
+    })
+}
+
+fn validate_origin(origin: &str) -> AgentResult<()> {
+    let authority = origin
+        .strip_prefix("https://")
+        .ok_or(AgentError::InvalidService)?;
+    if origin.len() > MAX_ORIGIN_BYTES
+        || authority.is_empty()
+        || authority
+            .bytes()
+            .any(|byte| b"/\\@?#%".contains(&byte) || !byte.is_ascii())
+    {
+        return Err(AgentError::InvalidService);
+    }
+    let mut pieces = authority.split(':');
+    let host = pieces.next().unwrap_or_default();
+    let port = pieces.next();
+    if pieces.next().is_some()
+        || host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+    {
+        return Err(AgentError::InvalidService);
+    }
+    if let Some(port) = port {
+        if port.is_empty()
+            || port.len() > 5
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+            || port.parse::<u16>().ok().is_none_or(|port| port == 0)
+        {
+            return Err(AgentError::InvalidService);
+        }
+    }
+    Ok(())
+}
+
+fn validate_operation(operation: &str) -> AgentResult<()> {
+    validate_operation_name(operation, MAX_OPERATION_BYTES)
+}
+
+fn validate_operation_name(value: &str, maximum: usize) -> AgentResult<()> {
+    if value.is_empty()
+        || value.len() > maximum
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+    {
+        return Err(AgentError::InvalidService);
+    }
+    Ok(())
+}
+
+fn validate_identifier(value: &str) -> AgentResult<()> {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(AgentError::InvalidService);
+    }
+    Ok(())
+}
+
+fn validate_literal_segment(value: &str) -> AgentResult<()> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.len() > MAX_ARGUMENT_BYTES
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
+    {
+        return Err(AgentError::InvalidService);
+    }
+    Ok(())
+}
+
+fn validate_path_argument(value: &str, kind: ArgumentKind) -> AgentResult<()> {
+    if value.is_empty()
+        || value.len() > MAX_ARGUMENT_BYTES
+        || value == "."
+        || value == ".."
+        || value.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(AgentError::InvalidArguments);
+    }
+    let valid = match kind {
+        ArgumentKind::Segment => value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')),
+        ArgumentKind::NumericId => value.bytes().all(|byte| byte.is_ascii_digit()),
+    };
+    if !valid
+        || value
+            .bytes()
+            .any(|byte| matches!(byte, b'%' | b'/' | b'\\'))
+    {
+        return Err(AgentError::InvalidArguments);
+    }
+    Ok(())
+}
+
+fn validate_query_key(key: &str) -> AgentResult<()> {
+    if key.is_empty()
+        || key.len() > 64
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err(AgentError::InvalidService);
+    }
+    Ok(())
+}
+
+fn validate_query_value(value: &str) -> AgentResult<()> {
+    if value.len() > MAX_ARGUMENT_BYTES || value.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(AgentError::InvalidArguments);
+    }
+    Ok(())
+}
+
+fn validate_header_name(name: &str) -> AgentResult<()> {
+    if name.is_empty()
+        || name.len() > MAX_HEADER_NAME_BYTES
+        || !name.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+    {
+        return Err(AgentError::InvalidService);
+    }
+    Ok(())
+}
+
+fn validate_header_value(value: &str, maximum: usize) -> AgentResult<()> {
+    if value.len() > maximum
+        || value
+            .bytes()
+            .any(|byte| matches!(byte, b'\r' | b'\n') || (byte.is_ascii_control() && byte != b'\t'))
+    {
+        return Err(AgentError::InvalidService);
+    }
+    Ok(())
+}
+
+fn percent_encode(value: &str, output: &mut String) -> AgentResult<()> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in value.bytes() {
+        if output.len() + 3 > MAX_REQUEST_TARGET_BYTES {
+            return Err(AgentError::InvalidArguments);
+        }
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            output.push(char::from(byte));
+        } else {
+            output.push('%');
+            output.push(char::from(HEX[usize::from(byte >> 4)]));
+            output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    Ok(())
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn scrub_bytes(input: &[u8], secrets: &[&[u8]], maximum: usize) -> Vec<u8> {
+    let mut secrets = secrets
+        .iter()
+        .copied()
+        .filter(|secret| !secret.is_empty())
+        .collect::<Vec<_>>();
+    secrets.sort_by(|left, right| right.len().cmp(&left.len()).then(left.cmp(right)));
+    secrets.dedup();
+    let mut output = Vec::with_capacity(input.len().min(maximum));
+    let mut remaining = input;
+    while !remaining.is_empty() && output.len() < maximum {
+        let mut best: Option<(usize, usize)> = None;
+        for secret in &secrets {
+            let Some(index) = find_bytes(remaining, secret) else {
+                continue;
+            };
+            match best {
+                Some((best_index, best_length))
+                    if best_index < index
+                        || (best_index == index && best_length >= secret.len()) => {}
+                _ => best = Some((index, secret.len())),
+            }
+        }
+        let (index, length) = best.unwrap_or((remaining.len(), 0));
+        let prefix_length = index.min(maximum - output.len());
+        output.extend_from_slice(&remaining[..prefix_length]);
+        if output.len() == maximum {
+            break;
+        }
+        if length == 0 {
+            break;
+        }
+        output
+            .extend_from_slice(&REDACTED.as_bytes()[..REDACTED.len().min(maximum - output.len())]);
+        remaining = &remaining[index + length..];
+    }
+    output
+}
+
+pub fn github_service(project: &str, record: &str) -> AgentResult<ServiceSpec> {
+    let owner = PathSegment::Argument {
+        name: "owner".to_owned(),
+        kind: ArgumentKind::Segment,
+    };
+    let repo = PathSegment::Argument {
+        name: "repo".to_owned(),
+        kind: ArgumentKind::Segment,
+    };
+    let number = PathSegment::Argument {
+        name: "number".to_owned(),
+        kind: ArgumentKind::NumericId,
+    };
+    let base = vec![PathSegment::Literal("repos".to_owned()), owner, repo];
+    let headers = vec![
+        FixedHeader::new("accept", "application/vnd.github+json")?,
+        FixedHeader::new("x-github-api-version", "2022-11-28")?,
+        FixedHeader::new("user-agent", "openpass-agent")?,
+    ];
+    let list_query = ["page", "per_page"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let issues_query = [
+        "assignee",
+        "creator",
+        "direction",
+        "labels",
+        "mentioned",
+        "milestone",
+        "page",
+        "per_page",
+        "since",
+        "sort",
+        "state",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    let pulls_query = [
+        "base",
+        "direction",
+        "head",
+        "page",
+        "per_page",
+        "sort",
+        "state",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    let mut routes = Vec::new();
+    for (operation, resource, query) in [
+        ("issues.list", "issues", issues_query),
+        ("pulls.list", "pulls", pulls_query),
+    ] {
+        let mut segments = base.clone();
+        segments.push(PathSegment::Literal(resource.to_owned()));
+        routes.push(RouteSpec::new(
+            operation,
+            Method::Get,
+            PathTemplate::new(segments)?,
+            query,
+            headers.clone(),
+            BodyPolicy::Forbidden,
+        )?);
+    }
+    for (operation, resource) in [
+        ("issues.detail", "issues"),
+        ("issues.comments", "issues"),
+        ("pulls.detail", "pulls"),
+        ("pulls.comments", "pulls"),
+    ] {
+        let mut segments = base.clone();
+        segments.push(PathSegment::Literal(resource.to_owned()));
+        segments.push(number.clone());
+        if operation.ends_with(".comments") {
+            segments.push(PathSegment::Literal("comments".to_owned()));
+        }
+        routes.push(RouteSpec::new(
+            operation,
+            Method::Get,
+            PathTemplate::new(segments)?,
+            list_query.clone(),
+            headers.clone(),
+            BodyPolicy::Forbidden,
+        )?);
+    }
+    ServiceSpec::new(
+        "github",
+        "https://api.github.com",
+        routes,
+        SecretBinding::new(project, record, "authorization", "Bearer ")?,
+    )
+}
+
+pub struct UreqTransport {
+    agent: ureq::Agent,
+}
+
+impl UreqTransport {
+    pub fn new() -> Self {
+        let config = ureq::Agent::config_builder()
+            .https_only(true)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .proxy(None)
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_global(Some(GLOBAL_TIMEOUT))
+            .max_response_header_size(MAX_RESPONSE_HEADER_BYTES)
+            .build();
+        Self {
+            agent: ureq::Agent::new_with_config(config),
+        }
+    }
+}
+
+impl Default for UreqTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Transport for UreqTransport {
+    fn execute(&mut self, request: AgentRequest) -> Result<TransportResponse, TransportError> {
+        use std::io::Read;
+
+        let mut builder = ureq::http::Request::builder()
+            .method(request.method.as_str())
+            .uri(request.url());
+        for header in request.headers() {
+            builder = builder.header(header.name(), header.value());
+        }
+        let wire_request = builder
+            .body(request.body().to_vec())
+            .map_err(|_| TransportError::new("request construction failed"))?;
+        let mut response = self.agent.run(wire_request).map_err(|error| {
+            let mut sources = String::new();
+            let mut source = std::error::Error::source(&error);
+            while let Some(error) = source {
+                if !sources.is_empty() {
+                    sources.push_str(": ");
+                }
+                if sources.len() < MAX_HEADER_VALUE_BYTES {
+                    let remaining = MAX_HEADER_VALUE_BYTES - sources.len();
+                    sources.extend(error.to_string().chars().take(remaining));
+                }
+                source = error.source();
+            }
+            TransportError::with_sources(error.to_string(), sources)
+        })?;
+        let status = response.status().as_u16();
+        if (300..400).contains(&status) {
+            return Ok(TransportResponse::new(status, Vec::new()));
+        }
+        let mut body = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take(MAX_RESPONSE_BODY_BYTES as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| TransportError::new("response read failed"))?;
+        Ok(TransportResponse::new(status, body))
+    }
+}

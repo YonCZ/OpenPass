@@ -4,7 +4,7 @@ This document describes what the current `openpass-core` slice does and does not
 
 ## Scope
 
-The repository contains a portable Rust crate, a development C ABI and a SwiftPM fixture package, plus deterministic test vectors and tests. It contains no macOS application, no Secure Enclave or Keychain integration, no CLI, no MCP server, no browser extension, no network listener and no sync transport.
+The repository contains a portable Rust crate, development C ABI, SwiftPM fixture and application packages, deterministic test vectors and tests. It includes a development broker and thin CLI but no signed macOS application host, Secure Enclave production integration, MCP server, browser extension, network listener or sync transport. Outbound typed HTTPS exists only as a Rust core API and is not exposed through the C ABI or XPC.
 
 The test software key providers and Swift callback doubles use deterministic fixture material and provide no hardware-backed security. The C ABI adapts host callbacks to the hybrid provider, but no production host provider exists. The passphrase provider is private to offline recovery and cannot unlock the daily vault through the C ABI or Swift.
 
@@ -94,6 +94,20 @@ The test software key providers and Swift callback doubles use deterministic fix
 - Scrubbing removes every occurrence of each non-empty supplied secret, choosing the longest match at the earliest position, and ignores empty secrets.
 - The redaction marker is `[REDACTED]`. A secret whose text is itself a substring of that marker is not a supported case.
 
+### Typed agent HTTP
+
+- `AgentGateway::execute` validates configured routes, typed arguments, query keys and body policy before record authorization. `VaultRecords::get` then enforces an exact live grant for the single project/record injection binding. Transport is not called unless all preceding checks pass.
+- Public execution cannot select an origin, arbitrary path, method or caller header. Requests are built only from an exact configured HTTPS origin, an immutable typed route and validated arguments. Literal and argument segments reject dot segments, encoded separators, slashes and backslashes. Query values are percent encoded and unexpected query keys fail closed.
+- Fixed headers have canonical lowercase names and validated values. Services have exactly one bound injection header whose name cannot collide with a fixed header. Request debug output omits URL and body content and redacts every header value.
+- `UreqTransport` uses ureq 3.1.0 with rustls, HTTPS-only mode, zero redirects, disabled environment proxy use, bounded response headers, a connect timeout and a global timeout. Every 3xx status is independently rejected by both adapter and gateway. Redirect locations and response headers never enter public responses or audit events.
+- Transport results have no response-header or raw-error field. Public transport errors are static variants; the private ureq error and source text are zeroized on drop. Invalid status codes and raw response bodies over 65,536 bytes fail closed. The adapter reads at most 65,537 raw body bytes before declaring an oversized body.
+- The gateway scrubs raw response bytes before lossy UTF-8 conversion. For nonempty secrets it removes exact occurrences of both the raw record value and the complete injected header value, preferring the longer overlapping match. Empty secrets do not trigger scrubbing. Scrubbed output remains bounded at 65,536 bytes. Transformed or encoded secret representations are not recognized.
+- Gateway-owned injected values, request bodies, URLs, raw response bodies and adapter error strings use zeroizing storage. ureq, rustls and OS buffers are outside this guarantee. No memory locking or guarantee against all transient copies is provided.
+- `AuditKind::AgentRequest` logs only configured service, matched operation, method, fixed outcome and status. Unknown operation strings become `UNKNOWN`. Agent audits never include origin, path, typed arguments, headers, body, project, record id, secret, redirect location or raw errors. Audit append failure does not release response data.
+- The GitHub template has six GET-only issue and pull list, detail and comments routes under `/repos/{owner}/{repo}`, fixed nonsecret GitHub headers and allowlisted query keys. It has no write method or arbitrary subpath.
+- Exact 65,536-byte request and response body limits and the 8,192-byte target limit bound core allocation but do not provide streaming parsers or denial-of-service immunity. TLS uses compiled WebPKI roots without pinning, application-specific revocation policy, DNS rebinding defense or private-address filtering. Live-network interoperability is not established by the network-free tests.
+- A secret grant is not a per-operation approval. Hosts must supply caller authentication, fresh user consent, operation-specific authorization, time source integrity, rate limiting and broker mediation. These are not implemented. Exact execution semantics and adapter limits are documented in `AGENT_HTTP.md`.
+
 ### Rollback checks
 
 - The C ABI delegates atomic revision validation and advancement to one trusted host callback. Open invokes it only after authenticated payload decoding and before state adoption. Seal invokes it only after encoding the complete envelope and before returning bytes.
@@ -114,7 +128,8 @@ The test software key providers and Swift callback doubles use deterministic fix
 - No durable rollback high-water mark. An older valid envelope can be replayed if the host does not track one, or if the host's validation and advancement are not atomic.
 - No protection against a compromised host, root attacker, malicious provider, debugger, memory scraper, cold-boot attack or side channel.
 - No memory locking, no swap encryption control and no guarantee that every transient copy outside `zeroize` is wiped.
-- No network listener, cloud sync, browser integration or agent gateway.
+- No network listener, cloud sync or browser integration. Agent HTTP has no stdio MCP, C ABI or XPC execution entry point.
+- No per-operation prompt grants, GUI consent flow for agent HTTP, certificate pinning, DNS rebinding defense or private-address filtering.
 - No Windows TPM or Windows Hello path.
 - No signed audit log. Anyone with write access can recompute the whole hash chain. Tamper evidence requires a trusted head hash stored and compared outside this crate.
 - No automatic secret scrubbing of audit details or arbitrary error paths. Callers must scrub before logging.
