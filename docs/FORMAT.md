@@ -48,7 +48,7 @@ Stanza payloads are opaque to the envelope. A `KeyProvider` supplies `kind`, `re
 "LVLT-STANZA-v1" || vault_id || kind || recipient_id
 ```
 
-The C ABI includes a callback-backed `MacSepPqHybrid` provider with a deterministic 2,462-byte payload. Its field layout is specified in [FFI.md](FFI.md). Host callbacks supply public key material and shared secrets, while Rust wraps the DEK. No production cryptographic provider ships for any stanza kind. The test suites use software providers and fixtures only.
+The C ABI includes a callback-backed `MacSepPqHybrid` provider with a deterministic 2,462-byte payload. Its field layout is specified in [FFI.md](FFI.md). Host callbacks supply public key material and shared secrets, while Rust wraps the DEK. `RecoveryBackup` privately implements kind `0x03` for offline archives only. No production daily-unlock provider ships for any stanza kind. The test suites use software providers and fixtures only.
 
 ### Limits and verification order
 
@@ -70,6 +70,59 @@ The C ABI includes a callback-backed `MacSepPqHybrid` provider with a determinis
 8. Decode the CBOR payload with bounds and require its `vault_id` to match.
 
 Steps 2 through 4 happen before any stanza unwrap or payload decryption. A bad signature or untrusted writer returns an error without calling the provider.
+
+## Recovery archive `LVRC` v1
+
+A recovery archive wraps one complete `LVLT` v1 envelope. All integers are fixed-width and big-endian. Archive encoding is fixed apart from random keys, salts, nonces, recipient ids and signatures.
+
+| Field | Width | Encoding |
+| :--- | ---: | :--- |
+| `magic` | 4 | ASCII `LVRC` |
+| `version` | 2 | `1` |
+| `writer_count` | 2 | exactly `1` |
+| `writer_device_id` | 16 | UUID |
+| `writer_public_key` | 32 | Ed25519 verifying key |
+| `envelope_len` | 8 | at most the `LVLT` envelope limit |
+| `envelope` | `envelope_len` | complete `LVLT` v1 envelope |
+| `archive_hmac` | 32 | HMAC-SHA-256 tag |
+
+The writer count and writer entry form the canonical public-key manifest. The parser rejects duplicate, unsorted, malformed and excess entries before allocating a manifest collection. This implementation requires the final manifest to contain exactly one writer. The archive prefix through the end of the envelope is 64 bytes plus `envelope_len`.
+
+The envelope must have exactly one stanza of kind `0x03`. Its 89-byte payload has this layout:
+
+| Field | Width | Encoding |
+| :--- | ---: | :--- |
+| `version` | 1 | `1` |
+| `memory_kib` | 4 | Argon2id memory cost in KiB |
+| `iterations` | 4 | Argon2id time cost |
+| `lanes` | 4 | Argon2id parallelism |
+| `salt` | 16 | fresh CSPRNG bytes |
+| `wrap_nonce` | 12 | fresh nonzero CSPRNG bytes |
+| `wrapped_dek` | 48 | 32-byte DEK encryption plus 16-byte tag |
+
+Argon2id version 1.3 derives 64 bytes from the passphrase and salt using the three parameters in the stanza. Bytes `0..32` are the wrapping key and bytes `32..64` are the archive HMAC key. The provider wraps the DEK with ChaCha20-Poly1305, the stanza nonce and the existing `LVLT-STANZA-v1` AAD.
+
+The archive tag is:
+
+```text
+HMAC-SHA-256(
+  key = derived[32..64],
+  message = "LVLT-RECOVERY-ARCHIVE-v1" || archive_bytes_before_archive_hmac
+)
+```
+
+The MAC covers the archive magic and version, the complete manifest, the envelope length and the complete signed envelope. Verification uses the HMAC crate's constant-time tag verification. A wrong passphrase or modified MAC fails before the manifest enters the trusted-writer callback.
+
+Recovery open uses this verification order:
+
+1. Check archive size, magic, version, manifest structure, declared envelope length, exact total length and trailing data.
+2. Parse the bounded `LVLT` envelope, require the expected vault UUID and require one fixed-width passphrase stanza. This step does not treat its public metadata as trusted.
+3. Reject zero, unsupported or excessive KDF parameters, memory below `8 * lanes`, and `memory_kib * iterations` or `memory_kib * lanes` overflow. These checks precede Argon2 memory allocation and derivation.
+4. Derive the two keys once, then verify the archive HMAC over the authenticated prefix.
+5. Call `format::open` with the now-authenticated manifest and a private provider holding only the derived wrapping key. `format::open` resolves the writer and verifies the signature before any stanza unwrap.
+6. Decrypt and decode the payload through the normal format path.
+
+The default parameters and maximum accepted KDF work are 65,536 KiB memory, three iterations and one lane. `RecoveryLimits` can lower these ceilings. Raising them increases local denial-of-service exposure. The archive limit is 8,454,668 bytes, and callers can lower it for both reads and parsing. The envelope retains its own 16-stanza and 4 KiB stanza limits even though recovery accepts only its one 89-byte stanza.
 
 ## Inner CBOR payload
 

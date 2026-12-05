@@ -6,7 +6,7 @@ This document describes what the current `openpass-core` slice does and does not
 
 The repository contains a portable Rust crate, a development C ABI and a SwiftPM fixture package, plus deterministic test vectors and tests. It contains no macOS application, no Secure Enclave or Keychain integration, no CLI, no MCP server, no browser extension, no network listener and no sync transport.
 
-The test software key providers and Swift callback doubles use deterministic fixture material and provide no hardware-backed security. The C ABI adapts host callbacks to the hybrid provider, but no production host provider exists. No passphrase unlock provider is implemented.
+The test software key providers and Swift callback doubles use deterministic fixture material and provide no hardware-backed security. The C ABI adapts host callbacks to the hybrid provider, but no production host provider exists. The passphrase provider is private to offline recovery and cannot unlock the daily vault through the C ABI or Swift.
 
 ## Assets
 
@@ -26,10 +26,22 @@ The test software key providers and Swift callback doubles use deterministic fix
 - Unknown stanza kinds, zero stanzas, unsupported versions, bad signatures, impossible lengths, truncated input and trailing bytes are rejected.
 - Header, stanza and ciphertext lengths are bounded before provider-controlled allocation.
 
+### Recovery archives
+
+- `LVRC` v1 derives one wrapping key and one HMAC key with Argon2id. The HMAC covers the archive version, public writer manifest and complete signed envelope.
+- The default KDF limits are 65,536 KiB, three iterations and one lane. Parameter checks and overflow checks run before Argon2 allocation or derivation.
+- The archive reader and parser enforce bounded sizes. Duplicate, malformed and excess manifest entries are rejected before manifest collection allocation.
+- Open verifies the archive HMAC before exposing the manifest to the normal trusted-writer callback. Signature verification still precedes stanza unwrap and payload decryption.
+- Recovery accepts one passphrase stanza and one writer. Original device private keys are not needed to restore, but a new device must wrap and sign the payload before normal use.
+- Recovery has no persistent high-water mark. Importing an older valid archive can roll back records unless the host applies its normal atomic revision check before adoption.
+- The manifest has no external trust anchor. A passphrase holder can create a self-consistent replacement archive with a different writer. Compare returned writer identities with separate trust storage when writer provenance must survive passphrase compromise.
+- Fresh interactive GUI authentication for recovery export and import is a release blocker. No GUI integration is implemented.
+
 ### Confidentiality
 
 - The CBOR payload is encrypted with ChaCha20-Poly1305 under a fresh 32-byte DEK and a fresh 12-byte nonce from the operating system CSPRNG on every seal.
-- A stanza wraps the same DEK for one recipient. The portable core does not implement any recipient provider.
+- A stanza wraps the same DEK for one recipient. Daily unlock has no production provider. Offline recovery implements a private passphrase provider whose wrapping key and derived output are held in zeroizing memory.
+- Recovery uses fresh salts and nonzero wrapping nonces, domain-separated HMAC-SHA-256 and fixed-width stanza encoding. Wrong passphrases and modified HMAC tags fail before trust resolution.
 - The `combine_hybrid_secrets` helper implements the documented SHA3-256 combiner and is covered by a published vector.
 - The C ABI combines callback-produced shared secrets, wraps the DEK in Rust and encodes a bounded hybrid stanza. Sealed envelopes cross the boundary without the DEK or CBOR payload. Metadata reads exclude values, notes and conflict bodies. Only the authorized synchronous secret callback exposes a plaintext value, as borrowed UTF-8 bytes that the host must not retain. The fixture host does not perform real ML-KEM or P-256 key agreement.
 
@@ -56,6 +68,8 @@ The test software key providers and Swift callback doubles use deterministic fix
 - The vault file is created with mode `0600` on Unix. Directory permissions are left to the host and umask.
 - Ten backups rotate in a separately configured directory that is rejected if it lies inside the sync directory, including through canonical paths at save time.
 - The store assumes one writer per sync directory. It does not take an inter-process lock.
+- Recovery export uses a unique temporary file in the destination directory, owner-only Unix permissions, file and directory `fsync`, and atomic rename. Failed writes remove the temporary file, and pre-rename failures preserve an existing backup.
+- Recovery reads enforce the configured archive limit through both metadata checks and a bounded read. Export and import are not connected to daily vault storage paths.
 
 ### Merge
 
@@ -96,7 +110,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 
 - No Secure Enclave, production ML-KEM-768 or P-256 provider, Data Protection Keychain, Touch ID, `LAContext`, XPC or code-signing boundary. The Swift P-256 probe uses a software key and checks only its X9.63 encoding width.
 - No macOS broker to connect applications to these record operations. Hardware attestation, broker authentication, grant issuance and lifetime management remain host responsibilities and are not established by this core API.
-- No production `KeyProvider`, hardware-backed writer signer, passphrase provider, recovery export, device allowlist persistence or DEK rotation.
+- No production daily-unlock `KeyProvider`, hardware-backed writer signer, persistent recovery writer allowlist or DEK rotation.
 - No durable rollback high-water mark. An older valid envelope can be replayed if the host does not track one, or if the host's validation and advancement are not atomic.
 - No protection against a compromised host, root attacker, malicious provider, debugger, memory scraper, cold-boot attack or side channel.
 - No memory locking, no swap encryption control and no guarantee that every transient copy outside `zeroize` is wiped.
@@ -109,8 +123,8 @@ The test software key providers and Swift callback doubles use deterministic fix
 
 ## Cryptographic assumptions
 
-The slice relies on the RustCrypto implementations of ChaCha20-Poly1305, Ed25519, SHA-256 and SHA3-256, and on the operating system CSPRNG exposed through `rand::rngs::OsRng`. It does not implement its own constant-time primitives or envelope signature comparisons.
+The slice relies on the RustCrypto implementations of ChaCha20-Poly1305, Ed25519, SHA-256 and SHA3-256, RustCrypto Argon2id and HMAC-SHA-256, and the operating system CSPRNG exposed through `rand::rngs::OsRng`. It does not implement its own constant-time primitives, envelope signature comparisons or HMAC tag comparisons.
 
 ## Development gate
 
-Do not store real credentials in a vault produced by this slice. The missing hardware boundary, production key provider, durable rollback storage, authenticated broker and audit anchoring are release blockers.
+Do not store real credentials in a vault produced by this slice. The missing hardware boundary, production daily-unlock provider, durable rollback storage, authenticated broker and audit anchoring are release blockers. Recovery also requires fresh interactive GUI authentication and an external writer provenance decision before production release.
