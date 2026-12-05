@@ -4,6 +4,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const os = require("node:os");
+const { prepareUnpackedDev } = require("../../native-messaging/prepare-unpacked-dev.js");
 const { event, fixture, port, candidates } = require("./helpers.js");
 
 async function settle(context) {
@@ -55,11 +57,20 @@ test("malformed native responses never leak values into popup errors", async () 
   await settle(context);
   assert.equal(popup.messages.at(-1).type, "error");
   assert.equal(JSON.stringify(popup.messages).includes("do-not-leak"), false);
+
+  popup.receive({ type: "candidates" });
+  await settle(context);
+  context.nativePorts[0].onMessage.emit({ ok: false, error: "limit_exceeded" });
+  await settle(context);
+  assert.equal(popup.messages.at(-1).type, "error");
+  assert.equal(popup.messages.at(-1).code, "unavailable");
 });
 
 test("manifest and source contain no broad host grants, page-load autofill, or secret persistence", () => {
   const root = path.resolve(__dirname, "..");
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
+  assert.equal(manifest.key, undefined, "the source extension has no fixed unpacked identity");
+  assert.equal(manifest.browser_specific_settings, undefined, "release signing owns the publisher identity");
   assert.deepEqual(manifest.permissions.sort(), ["activeTab", "nativeMessaging", "scripting"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
@@ -73,12 +84,37 @@ test("manifest and source contain no broad host grants, page-load autofill, or s
   assert.equal(/sendMessage|connectNative|runtime\.connect/.test(content), false, "content scripts cannot initiate vault work");
 });
 
-test("manifest samples allow one exact development identity", () => {
+test("production manifests deny access until actual signed publisher IDs are configured", () => {
   const root = path.resolve(__dirname, "../..");
   const chromium = JSON.parse(fs.readFileSync(path.join(root, "native-messaging/com.openpass.native.chromium.json"), "utf8"));
   const firefox = JSON.parse(fs.readFileSync(path.join(root, "native-messaging/com.openpass.native.firefox.json"), "utf8"));
-  assert.deepEqual(chromium.allowed_origins, ["chrome-extension://nfehmakjpkhjmiabfclmoimdkfbplfmd/"]);
-  assert.deepEqual(firefox.allowed_extensions, ["openpass-dev@openpass.local"]);
+  assert.deepEqual(chromium.allowed_origins, []);
+  assert.deepEqual(firefox.allowed_extensions, []);
   assert.equal(JSON.stringify(chromium).includes("*"), false);
   assert.equal(JSON.stringify(firefox).includes("*"), false);
+});
+
+test("unpacked development overrides are deterministic and keep private keys out of generated data", () => {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "openpass-unpacked-test-"));
+  const outputRoot = path.join(temporary, "generated");
+  const keyPath = path.join(temporary, "private", "chromium.pem");
+  const first = prepareUnpackedDev({ outputRoot, keyPath });
+  const privateKey = fs.readFileSync(keyPath);
+  const second = prepareUnpackedDev({ outputRoot, keyPath });
+  assert.equal(second.extensionID, first.extensionID);
+  assert.deepEqual(fs.readFileSync(keyPath), privateKey);
+  assert.equal(keyPath.startsWith(outputRoot + path.sep), false);
+  assert.match(first.extensionID, /^[a-p]{32}$/);
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(outputRoot, "extension/manifest.json"), "utf8"));
+  assert.equal(typeof manifest.key, "string");
+  assert.equal(manifest.browser_specific_settings.gecko.id, second.firefoxID);
+  const chromium = JSON.parse(fs.readFileSync(path.join(outputRoot, "com.openpass.native.chromium.json"), "utf8"));
+  const firefox = JSON.parse(fs.readFileSync(path.join(outputRoot, "com.openpass.native.firefox.json"), "utf8"));
+  assert.deepEqual(chromium.allowed_origins, ["chrome-extension://" + first.extensionID + "/"]);
+  assert.deepEqual(firefox.allowed_extensions, [second.firefoxID]);
+  assert.equal(JSON.stringify(manifest).includes("PRIVATE KEY"), false);
+  assert.equal(fs.readFileSync(path.resolve(__dirname, "../../.gitignore"), "utf8")
+    .includes("/native-messaging/.unpacked-dev/"), true);
+  fs.rmSync(temporary, { recursive: true, force: true });
 });

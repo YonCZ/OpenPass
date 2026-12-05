@@ -6,6 +6,18 @@ private func archive(_ value: some NSSecureCoding) throws -> Data {
     try NSKeyedArchiver.archivedData(withRootObject: value, requiringSecureCoding: true)
 }
 
+private func removingArchiveKeys(_ keys: Set<String>, from data: Data) throws -> Data {
+    var format = PropertyListSerialization.PropertyListFormat.binary
+    let propertyList = try PropertyListSerialization.propertyList(from: data, format: &format)
+    var archive = try #require(propertyList as? [String: Any])
+    var objects = try #require(archive["$objects"] as? [Any])
+    var root = try #require(objects[1] as? [String: Any])
+    for key in keys { root.removeValue(forKey: key) }
+    objects[1] = root
+    archive["$objects"] = objects
+    return try PropertyListSerialization.data(fromPropertyList: archive, format: .binary, options: 0)
+}
+
 @Test
 func requestsAndRepliesRoundTripWithSecureCoding() throws {
     let canary = "OPENPASS-CANARY-19bf73ac"
@@ -164,6 +176,15 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
         ofClass: VaultAgentReply.self,
         from: archive(largeReply)
     )?.validationFailure() == nil)
+    let excessiveReply = VaultAgentReply(
+        status: .ok,
+        httpStatus: 200,
+        body: String(repeating: "s", count: VaultWireLimits.agentBodyBytes + 1)
+    )
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultAgentReply.self,
+        from: archive(excessiveReply)
+    )) == nil)
     #expect(VaultAgentReply(status: .denied, httpStatus: 200, body: canary).validationFailure() == .invalidRequest)
     #expect(VaultAgentReply(status: .ok).validationFailure() == .invalidRequest)
     #expect(VaultAgentRequest(service: "", operation: "issues.list").validationFailure() == .invalidRequest)
@@ -194,6 +215,107 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
     )
     #expect(includesClass(replyClasses, VaultAgentReply.self))
     #expect(!includesClass(replyClasses, VaultReply.self))
+}
+
+@Test
+func agentDecoderRejectsOversizedContainersAndBodiesBeforeCopying() throws {
+    let arguments = Dictionary(uniqueKeysWithValues: (0...VaultWireLimits.agentArgumentCount).map {
+        ("key\($0)", "value")
+    })
+    let excessiveArguments = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: arguments
+    )
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultAgentRequest.self,
+        from: archive(excessiveArguments)
+    )) == nil)
+
+    let excessiveBody = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        body: Data(repeating: 1, count: VaultWireLimits.agentBodyBytes + 1)
+    )
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultAgentRequest.self,
+        from: archive(excessiveBody)
+    )) == nil)
+
+    let longName = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: [String(repeating: "n", count: VaultWireLimits.agentArgumentNameUTF8Bytes + 1): "value"]
+    )
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultAgentRequest.self,
+        from: archive(longName)
+    )) == nil)
+
+    let boundary = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: Dictionary(uniqueKeysWithValues: (0..<VaultWireLimits.agentArgumentCount).map {
+            ("key\($0)", "value")
+        }),
+        body: Data(repeating: 1, count: VaultWireLimits.agentBodyBytes)
+    )
+    let decoded = try #require(try NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultAgentRequest.self,
+        from: archive(boundary)
+    ))
+    #expect(decoded.arguments.count == VaultWireLimits.agentArgumentCount)
+    #expect(decoded.body?.count == VaultWireLimits.agentBodyBytes)
+}
+
+@Test
+func missingScalarKeysFailSecureUnarchivingInsteadOfDefaultingToZero() throws {
+    let agentReply = try archive(VaultAgentReply(status: .ok, httpStatus: 200, body: "ok"))
+    for key in ["status", "httpStatus"] {
+        let data = try removingArchiveKeys([key], from: agentReply)
+        #expect((try? NSKeyedUnarchiver.unarchivedObject(ofClass: VaultAgentReply.self, from: data)) == nil)
+    }
+
+    let set = try removingArchiveKeys(["kind"], from: archive(VaultSetRequest(
+        project: "acme",
+        key: "TOKEN",
+        kind: .apiKey,
+        value: Data("secret".utf8)
+    )))
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(ofClass: VaultSetRequest.self, from: set)) == nil)
+
+    let mutation = try removingArchiveKeys(["revision"], from: archive(VaultMutation(id: UUID(), revision: 1)))
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(ofClass: VaultMutation.self, from: mutation)) == nil)
+
+    let metadata = try archive(VaultMetadata(
+        id: UUID(),
+        project: "acme",
+        key: "TOKEN",
+        kind: .apiKey,
+        url: nil,
+        username: nil,
+        modified: 1,
+        revision: 1
+    ))
+    for key in ["kind", "modified", "revision"] {
+        let data = try removingArchiveKeys([key], from: metadata)
+        #expect((try? NSKeyedUnarchiver.unarchivedObject(ofClass: VaultMetadata.self, from: data)) == nil)
+    }
+
+    let reply = try removingArchiveKeys(["status"], from: archive(VaultReply(status: .locked)))
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(ofClass: VaultReply.self, from: reply)) == nil)
+
+    let candidates = try removingArchiveKeys(["status"], from: archive(VaultCandidatesReply(status: .locked)))
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultCandidatesReply.self,
+        from: candidates
+    )) == nil)
+
+    let selected = try removingArchiveKeys(["status"], from: archive(VaultSelectedLoginReply(status: .locked)))
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultSelectedLoginReply.self,
+        from: selected
+    )) == nil)
 }
 
 @Test

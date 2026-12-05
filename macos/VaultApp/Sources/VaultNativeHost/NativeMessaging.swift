@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import VaultProtocol
 
@@ -72,7 +73,40 @@ final class NativeFrameDecoder {
     }
 }
 
+func writeAll(
+    _ data: Data,
+    operation: (UnsafeRawPointer, Int) -> Int
+) -> Bool {
+    data.withUnsafeBytes { bytes in
+        var written = 0
+        while written < bytes.count {
+            let remaining = bytes.count - written
+            let result = operation(bytes.baseAddress!.advanced(by: written), remaining)
+            if result > 0, result <= remaining {
+                written += result
+            } else if result == -EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+func writeAll(_ fileDescriptor: Int32, _ data: Data) -> Bool {
+    writeAll(data) { buffer, count in
+        let result = Darwin.write(fileDescriptor, buffer, count)
+        return result >= 0 ? result : Int(-errno)
+    }
+}
+
 struct NativeHostProcessor {
+    static let maximumFrameBytes = 1_048_576
+    static let maximumPayloadBytes = maximumFrameBytes - 4
+    private static let limitExceededError = Data(#"{"error":"limit_exceeded","ok":false}"#.utf8)
+    private static let unavailableError = Data(#"{"error":"unavailable","ok":false}"#.utf8)
+
     private let client: any VaultNativeRemote
 
     init(client: any VaultNativeRemote) {
@@ -130,10 +164,11 @@ struct NativeHostProcessor {
     }
 
     static func frame(_ payload: Data) -> Data {
-        var output = Data()
-        var length = UInt32(payload.count).littleEndian
+        let boundedPayload = payload.count <= maximumPayloadBytes ? payload : limitExceededError
+        var output = Data(capacity: 4 + boundedPayload.count)
+        var length = UInt32(boundedPayload.count).littleEndian
         withUnsafeBytes(of: &length) { output.append(contentsOf: $0) }
-        output.append(payload)
+        output.append(boundedPayload)
         return output
     }
 
@@ -150,8 +185,8 @@ struct NativeHostProcessor {
     private static func encode(_ object: [String: Any]) -> Data {
         guard JSONSerialization.isValidJSONObject(object),
               let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
-            return Data(#"{"error":"unavailable","ok":false}"#.utf8)
+            return unavailableError
         }
-        return data
+        return data.count <= maximumPayloadBytes ? data : limitExceededError
     }
 }

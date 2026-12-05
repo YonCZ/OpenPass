@@ -1,9 +1,7 @@
 {
   "name": "com.openpass.native",
-  "description": "OpenPass development Native Messaging host",
+  "description": "OpenPass Native Messaging host",
   "path": "/Applications/OpenPass.app/Contents/MacOS/VaultNativeHost",
   "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://nfehmakjpkhjmiabfclmoimdkfbplfmd/"
-  ]
+  "allowed_origins": []
 }
