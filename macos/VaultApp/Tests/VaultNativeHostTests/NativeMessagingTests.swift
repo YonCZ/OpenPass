@@ -8,6 +8,7 @@ private final class NativeRemote: VaultNativeRemote {
     let ticket = UUID()
     var candidateRequests = 0
     var fetchRequests = 0
+    var password = "fixture-password"
 
     func candidates(origin: String) -> VaultCandidatesReply {
         candidateRequests += 1
@@ -20,7 +21,7 @@ private final class NativeRemote: VaultNativeRemote {
     func selectedLogin(ticket: UUID, id: UUID) -> VaultSelectedLoginReply {
         fetchRequests += 1
         guard ticket == self.ticket, id == self.id else { return VaultSelectedLoginReply(status: .denied) }
-        return VaultSelectedLoginReply(status: .ok, password: Data("fixture-password".utf8))
+        return VaultSelectedLoginReply(status: .ok, password: Data(password.utf8))
     }
 }
 
@@ -53,6 +54,15 @@ func decoderRejectsZeroShortTruncatedAndOversizedWithoutAllocatingDeclaredBodies
     #expect(huge.push(lengthPrefix(UInt32.max)) == [.tooLarge])
     #expect(huge.push(Data(repeating: 1, count: 8_192)).isEmpty)
     #expect(huge.finish() == .truncated)
+
+    let boundary = NativeFrameDecoder()
+    let maximumBody = Data(repeating: 1, count: NativeFrameDecoder.maximumBytes)
+    #expect(boundary.push(lengthPrefix(UInt32(NativeFrameDecoder.maximumBytes)) + maximumBody) == [.frame(maximumBody)])
+    #expect(boundary.finish() == nil)
+
+    let declaredOversize = NativeFrameDecoder()
+    #expect(declaredOversize.push(lengthPrefix(UInt32(NativeFrameDecoder.maximumBytes + 1))) == [.tooLarge])
+    #expect(declaredOversize.finish() == .truncated)
 }
 
 @Test
@@ -112,4 +122,53 @@ func malformedJSONUTF8AndHostFailuresHaveFixedNonsecretErrors() throws {
         #"{"method":"candidates","origin":"https://wrong.example"}"#.utf8
     )) == Data(#"{"error":"denied","ok":false}"#.utf8))
     #expect(!String(decoding: processor.process(Data([0xff])), as: UTF8.self).contains("fixture-password"))
+}
+
+@Test
+func outboundFramesStopAtOneMiBAfterJSONEscaping() throws {
+    let remote = NativeRemote()
+    remote.password = ""
+    let processor = NativeHostProcessor(client: remote)
+    let request = Data(
+        #"{"method":"fetch","ticket":"\#(remote.ticket.uuidString)","id":"\#(remote.id.uuidString)"}"#.utf8
+    )
+    let emptyReply = processor.process(request)
+    let padding = NativeHostProcessor.maximumPayloadBytes - emptyReply.count
+
+    remote.password = String(repeating: "p", count: padding)
+    let exactReply = processor.process(request)
+    #expect(exactReply.count == NativeHostProcessor.maximumPayloadBytes)
+    #expect(try json(exactReply)["password"] as? String == remote.password)
+    let exactFrame = NativeHostProcessor.frame(exactReply)
+    #expect(exactFrame.count == NativeHostProcessor.maximumFrameBytes)
+    #expect(exactFrame.prefix(4) == lengthPrefix(UInt32(NativeHostProcessor.maximumPayloadBytes)))
+
+    remote.password += "x"
+    let limitError = Data(#"{"error":"limit_exceeded","ok":false}"#.utf8)
+    #expect(processor.process(request) == limitError)
+    #expect(NativeHostProcessor.frame(Data(repeating: 88, count: NativeHostProcessor.maximumPayloadBytes + 1)) == NativeHostProcessor.frame(limitError))
+    #expect(NativeHostProcessor.frame(Data(repeating: 88, count: NativeHostProcessor.maximumPayloadBytes)).count == NativeHostProcessor.maximumFrameBytes)
+
+    remote.password = String(repeating: "\"", count: padding)
+    let escapedReply = processor.process(request)
+    #expect(escapedReply == limitError)
+    #expect(!String(decoding: escapedReply, as: UTF8.self).contains(remote.password))
+}
+
+@Test
+func completeWritesRetryInterruptionsAndRejectFailedWrites() {
+    let source = Data("complete-frame-without-truncation".utf8)
+    var output = Data()
+    var calls = 0
+    #expect(writeAll(source) { buffer, count in
+        calls += 1
+        if calls == 1 { return Int(-EINTR) }
+        let count = min(3, count)
+        output.append(Data(bytes: buffer, count: count))
+        return count
+    })
+    #expect(output == source)
+    #expect(calls > 2)
+    #expect(!writeAll(source) { _, _ in 0 })
+    #expect(!writeAll(source) { _, _ in Int(-EIO) })
 }

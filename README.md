@@ -51,7 +51,7 @@ docs/MACOS_KEYCHAIN.md Keychain adapters and signed-host limits
 docs/MACOS_XPC_CLI.md  role-specific transport and signed-host limitations
 docs/NATIVE_BROWSER.md  browser message rules and signed installation requirements
 extension/             dependency-free MV3 browser extension and static visual fixture
-native-messaging/      exact-identity Chromium and Firefox sample manifests
+native-messaging/      deny-by-default host manifests and unpacked development overrides
 docs/AGENT_HTTP.md     typed HTTP execution, validation, scrubbing and adapter limits
 docs/THREAT_MODEL.md   implemented guarantees and boundaries
 ```

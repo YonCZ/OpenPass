@@ -153,7 +153,9 @@ public final class VaultSetRequest: NSObject, NSSecureCoding, @unchecked Sendabl
     public required init?(coder: NSCoder) {
         guard let project = VaultKeyRequest.decodeText(coder, key: "project"),
               let key = VaultKeyRequest.decodeText(coder, key: "key"),
-              let rawValue = coder.decodeObject(of: NSData.self, forKey: "value")
+              coder.containsValue(forKey: "kind"),
+              let rawValue = coder.decodeObject(of: NSData.self, forKey: "value"),
+              rawValue.length <= VaultWireLimits.secretBytes
         else { return nil }
         self.project = project
         self.key = key
@@ -192,7 +194,9 @@ public final class VaultMutation: NSObject, NSSecureCoding, @unchecked Sendable 
     }
 
     public required init?(coder: NSCoder) {
-        guard let value = coder.decodeObject(of: NSUUID.self, forKey: "id") else { return nil }
+        guard let value = coder.decodeObject(of: NSUUID.self, forKey: "id"),
+              coder.containsValue(forKey: "revision")
+        else { return nil }
         id = value as UUID
         revision = UInt64(bitPattern: coder.decodeInt64(forKey: "revision"))
     }
@@ -262,7 +266,10 @@ public final class VaultMetadata: NSObject, NSSecureCoding, @unchecked Sendable 
     public required init?(coder: NSCoder) {
         guard let rawID = coder.decodeObject(of: NSUUID.self, forKey: "id"),
               let project = VaultKeyRequest.decodeText(coder, key: "project"),
-              let key = VaultKeyRequest.decodeText(coder, key: "key")
+              let key = VaultKeyRequest.decodeText(coder, key: "key"),
+              coder.containsValue(forKey: "kind"),
+              coder.containsValue(forKey: "modified"),
+              coder.containsValue(forKey: "revision")
         else { return nil }
         id = rawID as UUID
         self.project = project
@@ -340,6 +347,7 @@ public final class VaultReply: NSObject, NSSecureCoding, @unchecked Sendable {
     private let substitutedMetadata: NSArray?
 
     public required init?(coder: NSCoder) {
+        guard coder.containsValue(forKey: "status") else { return nil }
         statusRaw = coder.decodeInt32(forKey: "status")
         mutation = coder.decodeObject(of: VaultMutation.self, forKey: "mutation")
         if coder.containsValue(forKey: "mutation"), mutation == nil { return nil }
@@ -347,7 +355,9 @@ public final class VaultReply: NSObject, NSSecureCoding, @unchecked Sendable {
             of: [NSArray.self, VaultMetadata.self],
             forKey: "metadata"
         ) as? NSArray else { return nil }
-        guard !(rawMetadata is NSMutableArray) else { return nil }
+        guard !(rawMetadata is NSMutableArray), rawMetadata.count <= VaultWireLimits.metadataCount else {
+            return nil
+        }
         var decoded: [VaultMetadata] = []
         for case let item as VaultMetadata in rawMetadata {
             decoded.append(item)
@@ -356,6 +366,7 @@ public final class VaultReply: NSObject, NSSecureCoding, @unchecked Sendable {
         metadata = decoded
         substitutedMetadata = rawMetadata
         if let rawSecret = coder.decodeObject(of: NSData.self, forKey: "secret") {
+            guard rawSecret.length <= VaultWireLimits.secretBytes else { return nil }
             secret = Data(bytes: rawSecret.bytes, count: rawSecret.length)
         } else {
             if coder.containsValue(forKey: "secret") { return nil }
@@ -427,18 +438,24 @@ public final class VaultAgentRequest: NSObject, NSSecureCoding, @unchecked Senda
     public required init?(coder: NSCoder) {
         guard let service = VaultKeyRequest.decodeText(coder, key: "service"),
               let operation = VaultKeyRequest.decodeText(coder, key: "operation"),
+              service.utf8.count <= VaultWireLimits.agentServiceUTF8Bytes,
+              operation.utf8.count <= VaultWireLimits.agentOperationUTF8Bytes,
               let rawArguments = coder.decodeObject(
                   of: [NSDictionary.self, NSString.self],
                   forKey: "arguments"
               ) as? NSDictionary,
-              !(rawArguments is NSMutableDictionary)
+              !(rawArguments is NSMutableDictionary),
+              rawArguments.count <= VaultWireLimits.agentArgumentCount
         else { return nil }
         var arguments: [String: String] = [:]
         for (rawName, rawValue) in rawArguments {
             guard let rawName = rawName as? NSString,
                   let rawValue = rawValue as? NSString,
+                  rawName.lengthOfBytes(using: String.Encoding.utf8.rawValue) <= VaultWireLimits.agentArgumentNameUTF8Bytes,
+                  rawValue.lengthOfBytes(using: String.Encoding.utf8.rawValue) <= VaultWireLimits.agentArgumentValueUTF8Bytes,
                   let name = VaultKeyRequest.decodeTextValue(rawName),
-                  let value = VaultKeyRequest.decodeTextValue(rawValue)
+                  let value = VaultKeyRequest.decodeTextValue(rawValue),
+                  !name.isEmpty
             else { return nil }
             arguments[name] = value
         }
@@ -446,6 +463,7 @@ public final class VaultAgentRequest: NSObject, NSSecureCoding, @unchecked Senda
         self.operation = operation
         self.arguments = arguments
         if let rawBody = coder.decodeObject(of: NSData.self, forKey: "body") {
+            guard rawBody.length <= VaultWireLimits.agentBodyBytes else { return nil }
             body = Data(bytes: rawBody.bytes, count: rawBody.length)
         } else {
             if coder.containsValue(forKey: "body") { return nil }
@@ -501,10 +519,14 @@ public final class VaultAgentReply: NSObject, NSSecureCoding, @unchecked Sendabl
     }
 
     public required init?(coder: NSCoder) {
+        guard coder.containsValue(forKey: "status"),
+              coder.containsValue(forKey: "httpStatus")
+        else { return nil }
         statusRaw = coder.decodeInt32(forKey: "status")
         let status = coder.decodeInt32(forKey: "httpStatus")
         guard status >= 0, status <= Int32(UInt16.max),
               let rawBody = coder.decodeObject(of: NSString.self, forKey: "body"),
+              rawBody.lengthOfBytes(using: String.Encoding.utf8.rawValue) <= VaultWireLimits.agentBodyBytes,
               let body = VaultKeyRequest.decodeTextValue(rawBody)
         else { return nil }
         httpStatus = UInt16(status)
@@ -639,11 +661,14 @@ public final class VaultCandidatesReply: NSObject, NSSecureCoding, @unchecked Se
     }
 
     public required init?(coder: NSCoder) {
+        guard coder.containsValue(forKey: "status") else { return nil }
         statusRaw = coder.decodeInt32(forKey: "status")
         guard let rawCandidates = coder.decodeObject(
             of: [NSArray.self, VaultBrowserCandidate.self, NSUUID.self, NSString.self],
             forKey: "candidates"
-        ) as? NSArray, !(rawCandidates is NSMutableArray) else { return nil }
+        ) as? NSArray, !(rawCandidates is NSMutableArray),
+            rawCandidates.count <= VaultWireLimits.browserCandidateCount
+        else { return nil }
         var decoded: [VaultBrowserCandidate] = []
         for case let item as VaultBrowserCandidate in rawCandidates {
             decoded.append(item)
@@ -721,8 +746,10 @@ public final class VaultSelectedLoginReply: NSObject, NSSecureCoding, @unchecked
     }
 
     public required init?(coder: NSCoder) {
+        guard coder.containsValue(forKey: "status") else { return nil }
         statusRaw = coder.decodeInt32(forKey: "status")
         if let value = coder.decodeObject(of: NSData.self, forKey: "password") {
+            guard value.length <= VaultWireLimits.secretBytes else { return nil }
             password = Data(bytes: value.bytes, count: value.length)
         } else {
             if coder.containsValue(forKey: "password") { return nil }
