@@ -9,6 +9,7 @@ pub mod merge;
 pub mod model;
 pub mod policy;
 pub mod records;
+pub mod recovery;
 pub mod storage;
 
 #[cfg(target_os = "macos")]

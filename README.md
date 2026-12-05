@@ -12,6 +12,7 @@ Implemented in `core`:
 - `LVLT` v1 signed envelope with bounded parsing, recipient stanzas, provider traits, trusted-writer checks and signature verification before unwrap or decryption.
 - ChaCha20-Poly1305 payload encryption and the documented hybrid KEK combiner helper with published test vectors.
 - Atomic `vault.bin` storage with `fsync`, atomic rename and ten rotating backups outside the sync directory.
+- Offline `LVRC` v1 recovery archives with Argon2id passphrase wrapping, a one-writer HMAC-authenticated manifest, bounded import and atomic owner-only export. Recovery defaults and KDF ceilings are 65,536 KiB memory, three iterations and one lane; archives are limited to 8,454,668 bytes.
 - Hash-chained audit events with chain verification and tamper detection.
 - Exact project/key/TTL grants and secret scrubbing.
 - `zeroize`-backed secret values, redacted record debug output and a macOS core-dump limit helper.
@@ -21,9 +22,9 @@ Implemented in `core`:
 
 Not implemented in this slice:
 
-- Secure Enclave, ML-KEM, production P-256 key agreement, Keychain, Touch ID, XPC, a production `KeyProvider`, a passphrase provider or hardware-backed OS integration.
+- Secure Enclave, ML-KEM, production P-256 key agreement, Keychain, Touch ID, XPC, a production daily-unlock `KeyProvider` or hardware-backed OS integration.
 - CLI, menu bar app, MCP server, browser extension, native messaging host, network transport or cloud sync.
-- Durable rollback high-water storage, device allowlist persistence, audit anchor storage, recovery export or Windows TPM support.
+- Durable rollback high-water storage, device allowlist persistence, audit anchor storage or Windows TPM support. GUI recovery remains blocked until export and import require fresh interactive authentication.
 
 The software key providers in the test suites exist only to exercise the portable traits. They are not secure storage.
 
@@ -39,6 +40,7 @@ macos/VaultCoreFFI/    SwiftPM wrapper, test doubles and fixture tests
 docs/BUILD_PLAN.md     full project plan
 docs/FORMAT.md         implemented wire format
 docs/FFI.md            C ABI, callbacks, ownership and build commands
+docs/RECOVERY.md       offline recovery format usage and restore requirements
 docs/THREAT_MODEL.md   implemented guarantees and boundaries
 ```
 
