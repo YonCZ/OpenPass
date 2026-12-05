@@ -1,3 +1,5 @@
+mod cbor;
+
 pub mod audit;
 pub mod crypto;
 pub mod error;
@@ -5,6 +7,7 @@ pub mod format;
 pub mod merge;
 pub mod model;
 pub mod policy;
+pub mod storage;
 
 #[cfg(target_os = "macos")]
 pub fn disable_core_dumps() -> std::io::Result<()> {
@@ -24,4 +27,29 @@ pub fn disable_core_dumps() -> std::io::Result<()> {
 #[cfg(not(target_os = "macos"))]
 pub fn disable_core_dumps() -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(all(target_os = "macos", test))]
+fn core_dump_limit() -> std::io::Result<(u64, u64)> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_CORE, &mut limit) == 0 {
+            Ok((limit.rlim_cur, limit.rlim_max))
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disables_core_dumps() {
+        super::disable_core_dumps().unwrap();
+        assert_eq!(super::core_dump_limit().unwrap(), (0, 0));
+    }
 }

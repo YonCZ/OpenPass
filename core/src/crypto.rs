@@ -49,22 +49,20 @@ pub fn unwrap_dek_hybrid(
 ) -> Result<Zeroizing<[u8; 32]>> {
     let kek = combine_hybrid_secrets(material);
     let plaintext = decrypt(wrapped_dek, stanza_aad, &kek, &[0; 12])?;
-    let dek: [u8; 32] = plaintext.as_slice().try_into().map_err(|_| Error::InvalidStanza)?;
+    let dek: [u8; 32] = plaintext
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::InvalidStanza)?;
     Ok(Zeroizing::new(dek))
 }
 
-pub fn encrypt(
-    plaintext: &[u8],
-    aad: &[u8],
-    key: &[u8; 32],
-    nonce: &[u8; 12],
-) -> Result<Vec<u8>> {
+pub fn encrypt(plaintext: &[u8], aad: &[u8], key: &[u8; 32], nonce: &[u8; 12]) -> Result<Vec<u8>> {
     let cipher = ChaCha20Poly1305::new(GenericArray::from_slice(key));
-    let mut buffer = plaintext.to_vec();
+    let mut buffer = Zeroizing::new(plaintext.to_vec());
     cipher
-        .encrypt_in_place(Nonce::from_slice(nonce), aad, &mut buffer)
+        .encrypt_in_place(Nonce::from_slice(nonce), aad, &mut *buffer)
         .map_err(|_| Error::EncryptionFailed)?;
-    Ok(buffer)
+    Ok(std::mem::take(&mut *buffer))
 }
 
 pub fn decrypt(
@@ -82,7 +80,9 @@ pub fn decrypt(
 }
 
 pub fn sign(header: &[u8], ciphertext: &[u8], signing_key: &SigningKey) -> [u8; 64] {
-    signing_key.sign(&signature_digest(header, ciphertext)).to_bytes()
+    signing_key
+        .sign(&signature_digest(header, ciphertext))
+        .to_bytes()
 }
 
 pub fn verify(
@@ -92,7 +92,10 @@ pub fn verify(
     verifying_key: &VerifyingKey,
 ) -> Result<()> {
     verifying_key
-        .verify(&signature_digest(header, ciphertext), &Signature::from_bytes(signature))
+        .verify(
+            &signature_digest(header, ciphertext),
+            &Signature::from_bytes(signature),
+        )
         .map_err(|_| Error::InvalidSignature)
 }
 
@@ -120,7 +123,10 @@ mod tests {
         };
         let dek = [9; 32];
         let wrapped = wrap_dek_hybrid(&dek, &material, b"stanza").unwrap();
-        assert_eq!(*unwrap_dek_hybrid(&wrapped, &material, b"stanza").unwrap(), dek);
+        assert_eq!(
+            *unwrap_dek_hybrid(&wrapped, &material, b"stanza").unwrap(),
+            dek
+        );
         assert!(unwrap_dek_hybrid(&wrapped, &material, b"other").is_err());
     }
 
@@ -128,8 +134,30 @@ mod tests {
     fn signature_binds_header_and_ciphertext() {
         let signing_key = SigningKey::from_bytes(&[7; 32]);
         let signature = sign(b"header", b"ciphertext", &signing_key);
-        verify(b"header", b"ciphertext", &signature, &signing_key.verifying_key()).unwrap();
-        assert!(verify(b"other", b"ciphertext", &signature, &signing_key.verifying_key()).is_err());
-        assert!(verify(b"header", b"other", &signature, &signing_key.verifying_key()).is_err());
+        verify(
+            b"header",
+            b"ciphertext",
+            &signature,
+            &signing_key.verifying_key(),
+        )
+        .unwrap();
+        assert!(
+            verify(
+                b"other",
+                b"ciphertext",
+                &signature,
+                &signing_key.verifying_key()
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                b"header",
+                b"other",
+                &signature,
+                &signing_key.verifying_key()
+            )
+            .is_err()
+        );
     }
 }
