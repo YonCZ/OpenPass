@@ -1,0 +1,12 @@
+{
+  "vaultID": "11111111-1111-1111-1111-111111111111",
+  "writerDeviceID": "22222222-2222-2222-2222-222222222222",
+  "recipientID": "33333333-3333-3333-3333-333333333333",
+  "writerSigningKeyByte": 7,
+  "mlkemSharedSecret": { "byte": 1, "count": 32 },
+  "p256SharedSecret": { "byte": 2, "count": 32 },
+  "mlkemCiphertext": { "start": 3, "count": 1088 },
+  "mlkemPublicKey": { "start": 5, "count": 1184 },
+  "p256Ciphertext": { "start": 9, "count": 65 },
+  "p256PublicKey": { "start": 13, "count": 65 }
+}

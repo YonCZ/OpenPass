@@ -20,6 +20,8 @@ pub enum Error {
     DecryptionFailed,
     #[error("encryption failed")]
     EncryptionFailed,
+    #[error("key provider callback failed")]
+    CallbackFailed,
     #[error("vault id does not match its payload")]
     VaultIdMismatch,
     #[error("invalid record")]

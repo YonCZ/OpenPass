@@ -4,9 +4,9 @@ This document describes what the current `openpass-core` slice does and does not
 
 ## Scope
 
-The repository contains a portable Rust crate plus deterministic test vectors and tests. It contains no macOS application, no Secure Enclave or Keychain integration, no CLI, no MCP server, no browser extension, no network listener and no sync transport.
+The repository contains a portable Rust crate, a development C ABI and a SwiftPM fixture package, plus deterministic test vectors and tests. It contains no macOS application, no Secure Enclave or Keychain integration, no CLI, no MCP server, no browser extension, no network listener and no sync transport.
 
-The test software key providers exist only inside test code. They derive wrapping keys from public values and provide no security. No passphrase unlock provider is implemented.
+The test software key providers and Swift callback doubles use deterministic fixture material and provide no hardware-backed security. The C ABI adapts host callbacks to the hybrid provider, but no production host provider exists. No passphrase unlock provider is implemented.
 
 ## Assets
 
@@ -30,7 +30,8 @@ The test software key providers exist only inside test code. They derive wrappin
 
 - The CBOR payload is encrypted with ChaCha20-Poly1305 under a fresh 32-byte DEK and a fresh 12-byte nonce from the operating system CSPRNG on every seal.
 - A stanza wraps the same DEK for one recipient. The portable core does not implement any recipient provider.
-- The `combine_hybrid_secrets` helper implements the documented SHA3-256 combiner and is covered by a published vector. It is not wired into the envelope because no ML-KEM or P-256 provider exists in this slice.
+- The `combine_hybrid_secrets` helper implements the documented SHA3-256 combiner and is covered by a published vector.
+- The C ABI combines callback-produced shared secrets, wraps the DEK in Rust and encodes a bounded hybrid stanza. Swift receives only encrypted envelope bytes, never the DEK, CBOR payload or plaintext record values. The fixture host does not perform real ML-KEM or P-256 key agreement.
 
 ### Parsing and canonicalization
 
@@ -44,7 +45,9 @@ The test software key providers exist only inside test code. They derive wrappin
 - Encoding copies are held in zeroizing buffers or zeroized CBOR value trees.
 - `VaultRecord` debug output prints the value as `<redacted>`. `Conflict` and `VaultPayload` contain records and therefore inherit the redaction.
 - `disable_core_dumps()` sets the macOS `RLIMIT_CORE` soft and hard limit to zero and is covered by a macOS test.
-- These measures are best-effort inside the Rust process. They do not cover OS swap, hibernation images, crash reporters, debuggers, memory dumps taken by other processes, or copies made by a host application.
+- Callback-produced shared secrets occupy fixed-size `Zeroizing` arrays in Rust and are wiped on success and failure paths.
+- C handles reject cross-thread and reentrant operations. Rust catches panics at the C boundary in unwind builds, including the release profile.
+- These measures are best-effort inside the Rust process. They do not cover OS swap, hibernation images, crash reporters, debuggers, memory dumps taken by other processes, or copies made by a host application. Swift `Data` copies of callback secrets are outside Rust's control.
 
 ### Storage
 
@@ -82,9 +85,9 @@ The test software key providers exist only inside test code. They derive wrappin
 
 ## Not implemented and not protected
 
-- No Secure Enclave, ML-KEM-768, P-256, Data Protection Keychain, Touch ID, `LAContext`, XPC or code-signing boundary.
+- No Secure Enclave, production ML-KEM-768 or P-256 provider, Data Protection Keychain, Touch ID, `LAContext`, XPC or code-signing boundary. The Swift P-256 probe uses a software key and checks only its X9.63 encoding width.
 - No macOS broker to connect applications to these record operations. Hardware attestation, broker authentication, grant issuance and lifetime management remain host responsibilities and are not established by this core API.
-- No production `KeyProvider`, passphrase provider, recovery export, device allowlist persistence or DEK rotation.
+- No production `KeyProvider`, hardware-backed writer signer, passphrase provider, recovery export, device allowlist persistence or DEK rotation.
 - No rollback high-water mark. An older valid envelope can be replayed if the host does not track one.
 - No protection against a compromised host, root attacker, malicious provider, debugger, memory scraper, cold-boot attack or side channel.
 - No memory locking, no swap encryption control and no guarantee that every transient copy outside `zeroize` is wiped.

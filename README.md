@@ -1,6 +1,6 @@
 # OpenPass
 
-OpenPass is a local secret vault project. This repository currently contains the portable Rust core only.
+OpenPass is a local secret vault project. This repository contains the portable Rust core and a development-only SwiftPM package for the C ABI.
 
 ## Status
 
@@ -15,10 +15,12 @@ Implemented in `core`:
 - Hash-chained audit events with chain verification and tamper detection.
 - Exact project/key/TTL grants and secret scrubbing.
 - `zeroize`-backed secret values, redacted record debug output and a macOS core-dump limit helper.
+- Opaque C handles for sealing and opening Rust-owned payloads through hybrid callbacks, with no DEK or plaintext getter.
+- A SwiftPM wrapper that passes fixture-driven seal, open, reopen and software P-256 API tests.
 
 Not implemented in this slice:
 
-- Secure Enclave, ML-KEM, P-256, Keychain, Touch ID, XPC, a production `KeyProvider`, a passphrase provider or any OS integration.
+- Secure Enclave, ML-KEM, production P-256 key agreement, Keychain, Touch ID, XPC, a production `KeyProvider`, a passphrase provider or hardware-backed OS integration.
 - CLI, menu bar app, MCP server, browser extension, native messaging host, network transport or cloud sync.
 - Rollback high-water marks, device allowlist persistence, audit anchor storage, recovery export or Windows TPM support.
 
@@ -28,11 +30,14 @@ The software key providers in the test suites exist only to exercise the portabl
 
 ```text
 core/                  portable Rust crate
-core/src/              model, envelope, crypto, storage, merge, audit, policy
+core/src/              model, envelope, crypto, storage, merge, audit, policy, C ABI
+core/include/          public C header
 core/test-vectors/     deterministic JSON vectors and expected hex
-core/tests/            integration tests for vectors, CBOR and the envelope
+core/tests/            integration tests for vectors, CBOR, envelope and C ABI
+macos/VaultCoreFFI/    SwiftPM wrapper, test doubles and fixture tests
 docs/BUILD_PLAN.md     full project plan
 docs/FORMAT.md         implemented wire format
+docs/FFI.md            C ABI, callbacks, ownership and build commands
 docs/THREAT_MODEL.md   implemented guarantees and boundaries
 ```
 
@@ -41,7 +46,10 @@ docs/THREAT_MODEL.md   implemented guarantees and boundaries
 Run from the repository root:
 
 ```sh
-cargo fmt --check
+cargo fmt --all --check
 cargo test --workspace --all-targets
+cargo test -p openpass-core --all-targets --features ffi-test-fixtures
 cargo clippy --workspace --all-targets -- -D warnings
+cargo build -p openpass-core
+swift test --package-path macos/VaultCoreFFI --arch arm64
 ```
