@@ -40,12 +40,22 @@ pub enum Error {
     RecordDeleted,
     #[error("vault revision is stale")]
     StaleRevision,
+    #[error("vault revision would roll back")]
+    RevisionRollback,
     #[error("conflict not found")]
     ConflictNotFound,
     #[error("conflict resolution is invalid")]
     InvalidResolution,
     #[error("audit chain is invalid")]
     InvalidAuditChain,
+    #[error("device or recipient identifier is already registered")]
+    DuplicateDevice,
+    #[error("the last writer cannot be removed")]
+    LastWriter,
+    #[error("invalid device public-key bundle")]
+    InvalidDeviceKeys,
+    #[error("device is not registered")]
+    DeviceNotFound,
     #[error("invalid storage configuration")]
     InvalidStorageConfig,
     #[error("storage failure: {0}")]

@@ -64,6 +64,56 @@ public protocol HybridCryptography {
     ) throws -> HybridSharedSecrets
 }
 
+public enum HybridCryptographyRegistryError: Error, Equatable {
+    case duplicateRecipient(UUID)
+    case unknownRecipient(UUID)
+    case emptyRegistry
+}
+
+public final class HybridCryptographyRegistry: HybridCryptography {
+    private let providers: [UUID: any HybridCryptography]
+
+    public init(providers: [UUID: any HybridCryptography]) throws {
+        guard !providers.isEmpty else { throw HybridCryptographyRegistryError.emptyRegistry }
+        self.providers = providers
+    }
+
+    public init(providers: [(UUID, any HybridCryptography)]) throws {
+        var registry: [UUID: any HybridCryptography] = [:]
+        for (recipientID, provider) in providers {
+            guard registry[recipientID] == nil else {
+                throw HybridCryptographyRegistryError.duplicateRecipient(recipientID)
+            }
+            registry[recipientID] = provider
+        }
+        guard !registry.isEmpty else { throw HybridCryptographyRegistryError.emptyRegistry }
+        self.providers = registry
+    }
+
+    public func encapsulate(vaultID: UUID, recipientID: UUID) throws -> HybridEncapsulation {
+        try provider(for: recipientID).encapsulate(vaultID: vaultID, recipientID: recipientID)
+    }
+
+    public func decapsulate(
+        vaultID: UUID,
+        recipientID: UUID,
+        ciphertext: HybridCiphertext
+    ) throws -> HybridSharedSecrets {
+        try provider(for: recipientID).decapsulate(
+            vaultID: vaultID,
+            recipientID: recipientID,
+            ciphertext: ciphertext
+        )
+    }
+
+    private func provider(for recipientID: UUID) throws -> any HybridCryptography {
+        guard let provider = providers[recipientID] else {
+            throw HybridCryptographyRegistryError.unknownRecipient(recipientID)
+        }
+        return provider
+    }
+}
+
 public protocol WriterTrustStore {
     func publicKey(for writerDeviceID: UUID) throws -> Data?
 }
@@ -155,6 +205,7 @@ public final class VaultCore {
         callbacks.clock = vaultClock
         callbacks.sign = vaultSign
         callbacks.validate_and_advance = vaultValidateAndAdvance
+        callbacks.validate_and_advance_merge = vaultValidateAndAdvanceMerge
         var handle: OpaquePointer?
         try withUUIDBytes(deviceID) { deviceID in
             try Self.check(op_core_create(deviceID, callbacks, &handle))
@@ -183,6 +234,24 @@ public final class VaultCore {
         return Data(bytes: data, count: output.length)
     }
 
+    public func seal(recipientIDs: [UUID]) throws -> Data {
+        let handle = try currentHandle()
+        var output = OpBuffer(data: nil, length: 0)
+        defer { op_buffer_free(&output) }
+        let recipients = recipientBytes(recipientIDs)
+        try recipients.withUnsafeBytes { bytes in
+            try Self.check(
+                op_core_seal_recipients(
+                    handle,
+                    bytes.bindMemory(to: UInt8.self).baseAddress,
+                    recipientIDs.isEmpty ? 0 : Set(recipientIDs).count,
+                    &output
+                )
+            )
+        }
+        return try outputEnvelope(output)
+    }
+
     public func open(_ envelope: Data, expectedVaultID: UUID, recipientID: UUID) throws {
         let handle = try currentHandle()
         try withUUIDBytes(expectedVaultID) { vaultID in
@@ -195,6 +264,52 @@ public final class VaultCore {
                 }
             }
         }
+    }
+
+    public func open(_ envelope: Data, expectedVaultID: UUID, recipientIDs: [UUID]) throws {
+        let handle = try currentHandle()
+        let recipients = recipientBytes(recipientIDs)
+        try withUUIDBytes(expectedVaultID) { vaultID in
+            try envelope.withUnsafeBytes { bytes in
+                try recipients.withUnsafeBytes { recipientBytes in
+                    try Self.check(
+                        op_core_open_recipients(
+                            handle,
+                            bytes.bindMemory(to: UInt8.self).baseAddress,
+                            bytes.count,
+                            vaultID,
+                            recipientBytes.bindMemory(to: UInt8.self).baseAddress,
+                            recipientIDs.isEmpty ? 0 : Set(recipientIDs).count
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    public func merge(_ envelope: Data, expectedVaultID: UUID, recipientIDs: [UUID]) throws -> Data {
+        let handle = try currentHandle()
+        var output = OpBuffer(data: nil, length: 0)
+        defer { op_buffer_free(&output) }
+        let recipients = recipientBytes(recipientIDs)
+        try withUUIDBytes(expectedVaultID) { vaultID in
+            try envelope.withUnsafeBytes { bytes in
+                try recipients.withUnsafeBytes { recipientBytes in
+                    try Self.check(
+                        op_core_merge(
+                            handle,
+                            bytes.bindMemory(to: UInt8.self).baseAddress,
+                            bytes.count,
+                            vaultID,
+                            recipientBytes.bindMemory(to: UInt8.self).baseAddress,
+                            recipientIDs.isEmpty ? 0 : Set(recipientIDs).count,
+                            &output
+                        )
+                    )
+                }
+            }
+        }
+        return try outputEnvelope(output)
     }
 
     @discardableResult
@@ -341,6 +456,13 @@ public final class VaultCore {
         }
     }
 
+    private func outputEnvelope(_ output: OpBuffer) throws -> Data {
+        guard let data = output.data, output.length > 0 else {
+            throw VaultCoreError.invalidBuffer
+        }
+        return Data(bytes: data, count: output.length)
+    }
+
     private func currentHandle() throws -> OpaquePointer {
         guard let handle else { throw VaultCoreError.invalidBuffer }
         return handle
@@ -420,6 +542,14 @@ private func withUUIDBytes<Result>(
     return try withUnsafeBytes(of: &value) { bytes in
         try body(bytes.bindMemory(to: UInt8.self).baseAddress!)
     }
+}
+
+private func recipientBytes(_ recipientIDs: [UUID]) -> [UInt8] {
+    Set(recipientIDs)
+        .sorted { $0.uuidString < $1.uuidString }
+        .flatMap { recipientID in
+            withUnsafeBytes(of: recipientID.uuid) { Array($0) }
+        }
 }
 
 private func withStringBytes<Result>(
@@ -634,6 +764,29 @@ private func vaultValidateAndAdvance(
     }
     do {
         try bridge.revisions.validateAndAdvance(vaultID: vaultID, to: revision)
+        return OP_STATUS_OK
+    } catch KeychainStoreError.revisionRegression(_, _) {
+        return OP_STATUS_REVISION_ROLLBACK
+    } catch {
+        return OP_STATUS_CALLBACK_FAILED
+    }
+}
+
+private func vaultValidateAndAdvanceMerge(
+    context: UnsafeMutableRawPointer?,
+    vaultID: UnsafePointer<UInt8>?,
+    remoteRevision: UInt64,
+    mergedRevision: UInt64
+) -> OpStatus {
+    guard let bridge = bridge(context), let vaultID = uuid(from: vaultID) else {
+        return OP_STATUS_CALLBACK_FAILED
+    }
+    do {
+        try bridge.revisions.validateAndAdvance(
+            vaultID: vaultID,
+            remoteRevision: remoteRevision,
+            mergedRevision: mergedRevision
+        )
         return OP_STATUS_OK
     } catch KeychainStoreError.revisionRegression(_, _) {
         return OP_STATUS_REVISION_ROLLBACK

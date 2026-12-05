@@ -7,11 +7,14 @@ This slice contains a development C ABI in `core/include/openpass_core.h` and a 
 | Function | Result and ownership |
 | :--- | :--- |
 | `op_status_message(status)` | Returns a static, NUL-terminated status string. The caller must not free it. Unknown values return `"unknown status"`. |
-| `op_core_create(device_id, callbacks, output)` | Creates an opaque `OpCore` with the broker's fixed 16-byte device UUID. Every callback is required. On success, the caller owns `*output`. On failure, `*output` is null. |
+| `op_core_create(device_id, callbacks, output)` | Creates an opaque `OpCore` with the broker's fixed 16-byte device UUID. The seven ordinary callbacks are required. Merge also requires `validate_and_advance_merge`. On success, the caller owns `*output`. On failure, `*output` is null. |
 | `op_core_destroy(core)` | Frees a live handle and its records. Null is a no-op. A raw non-null handle must be destroyed exactly once on its creating thread. |
 | `op_core_create_vault(core, vault_id)` | Creates empty records with the supplied vault UUID and fixed device identity. It returns `OP_STATUS_INVALID_STATE` if this handle already has new or opened state. |
-| `op_core_seal(core, recipient_id, output)` | Seals current records with the fixed writer identity and signing callback. It validates and advances the stored revision before returning encrypted envelope bytes in an owned `OpBuffer`. Output starts empty and stays empty on failure. |
-| `op_core_open(core, encoded, length, expected_vault_id, recipient_id)` | Verifies, decrypts and validates an envelope before adopting its records. Existing state stays unchanged on every failure. Rollback validation and advancement run after authenticated payload decoding and before adoption. |
+| `op_core_seal(core, recipient_id, output)` | Seals current records for one recipient through the one-item wrapper. It validates and advances the stored revision before returning encrypted envelope bytes in an owned `OpBuffer`. Output starts empty and stays empty on failure. |
+| `op_core_seal_recipients(core, recipients, count, output)` | Seals for a borrowed array of 16-byte recipient UUIDs. Empty sets are rejected. UUIDs are deduplicated and limited to 16 unique recipients before any KEM callback. The caller retains ownership of the input array. |
+| `op_core_open(core, encoded, length, expected_vault_id, recipient_id)` | Verifies, decrypts and validates an envelope before adopting its records. Existing state stays unchanged on every failure. Rollback validation and advancement run after authenticated payload decoding and before adoption. This is the one-item open wrapper. |
+| `op_core_open_recipients(core, encoded, length, expected_vault_id, recipients, count)` | Tries a deduplicated, bounded recipient list until one authenticated open succeeds. Missing stanzas advance to the next candidate. Other failures stop the operation without adoption. |
+| `op_core_merge(core, encoded, length, expected_vault_id, recipients, count, output)` | Authenticates and decrypts a remote envelope, validates its records, computes the existing deterministic merge, and seals to the complete retained list. It then validates the remote and merged revisions together, adopts records, and returns only encrypted bytes. Every failure before revision advancement leaves records, revision state and output unchanged. |
 | `op_core_record_create(...)` | Creates an authorized record and returns its UUID and resulting vault revision in `OpRecordMutation`. Text and secret inputs are borrowed UTF-8 bytes. |
 | `op_core_record_update(...)` | Updates a secret after authorization and a matching `base_revision`, then returns its UUID and resulting revision. |
 | `op_core_record_delete(...)` | Creates a tombstone after authorization and a matching `base_revision`, then returns its UUID and resulting revision. |
@@ -21,7 +24,7 @@ This slice contains a development C ABI in `core/include/openpass_core.h` and a 
 | `op_core_with_secret(core, record_id, context, callback)` | Authorizes access and synchronously invokes `callback` with borrowed UTF-8 secret bytes. It returns no secret buffer. A failed callback returns `OP_STATUS_CALLBACK_FAILED`. |
 | `op_record_metadata_free(metadata)` | Clears the structure and frees its metadata strings. Null is a no-op. |
 | `op_record_list_free(list)` | Clears the structure and frees all items and metadata strings. Null is a no-op. |
-| `op_buffer_free(buffer)` | Clears the structure and frees an envelope returned by `op_core_seal`. Null is a no-op. Each returned allocation must be freed exactly once. |
+| `op_buffer_free(buffer)` | Clears the structure and frees an envelope returned by a seal or merge operation. Null is a no-op. Each returned allocation must be freed exactly once. |
 
 All output structures start with zero ids, zero revisions, null pointers and zero lengths. This also holds on validation, authorization, callback, stale-revision and rollback failures. Empty lists return a null item pointer and zero length.
 
@@ -37,7 +40,7 @@ C entry points catch Rust panics. The release profile uses `panic = "unwind"` so
 
 ## Trusted callbacks
 
-`OpCallbacks` contains one unowned `context` pointer and seven required function pointers. The core copies the structure at creation. The context and callback functions must remain valid until `op_core_destroy` returns. Rust invokes callbacks synchronously on the creating thread and never retains callback arguments after the callback returns.
+`OpCallbacks` contains one unowned `context` pointer, seven function pointers required for ordinary operations, and `validate_and_advance_merge` for merge. The core copies the structure at creation. The context and callback functions must remain valid until `op_core_destroy` returns. Rust invokes callbacks synchronously on the creating thread and never retains callback arguments after the callback returns. Ordinary seal and open never call the merge revision callback.
 
 A callback must return `OP_STATUS_OK` only after completely filling every output. Hybrid and signer failures return `OP_STATUS_CALLBACK_FAILED`. A failed trusted-writer lookup or unusable Ed25519 public key returns `OP_STATUS_UNTRUSTED_WRITER`. Authorization accepts only `OK`, `GRANT_EXPIRED`, `PROJECT_DENIED` and `RECORD_DENIED` as deliberate decisions; any other nonzero result maps to `CALLBACK_FAILED`. The revision callback may return `REVISION_ROLLBACK`; other failures map to `CALLBACK_FAILED`. The Swift bridge maps `KeychainStoreError.revisionRegression` to `REVISION_ROLLBACK` and other persistence errors to `CALLBACK_FAILED`. Status messages never include callback-provided text.
 
@@ -50,6 +53,7 @@ A callback must return `OP_STATUS_OK` only after completely filling every output
 | `clock` | No caller-supplied time | One `uint64_t` timestamp |
 | `sign` | Fixed writer UUID and the 32-byte signature digest | One 64-byte Ed25519 signature |
 | `validate_and_advance` | Vault UUID and decoded or current revision | One atomic high-water-mark check and update, rollback or callback failure |
+| `validate_and_advance_merge` | Vault UUID, authenticated remote revision, and merged revision | One locked remote regression check and merged high-water-mark update, rollback or callback failure |
 
 Each shared-secret output has a fixed length of 32 bytes. Rust stores both in `Zeroizing` arrays, uses them in `combine_hybrid_secrets`, and wipes its arrays when they leave scope. A successful callback must not write beyond an output or retain a borrowed pointer. A failed callback may have written partial data, so Rust wipes the secret buffers on that path too. The host remains responsible for copies it makes in its own language or allocator.
 
@@ -58,6 +62,10 @@ The signing callback receives `SHA-256("LVLT-SIG-v1" || header || ciphertext)`. 
 During open, `format::open` parses the envelope, checks the expected vault UUID, calls `trusted_writer`, and verifies the Ed25519 signature before selecting or unwrapping a stanza. Rejected writers and invalid signatures do not call `decapsulate` or advance revision state. After authenticated decryption, `VaultRecords::from_payload` validates record structure before rollback callbacks and adoption.
 
 Seal creates and encodes the complete envelope, then invokes `validate_and_advance` exactly once. It returns bytes only after that callback succeeds. Failure discards the encoded envelope and returns empty output. Open likewise invokes the callback exactly once after authenticated payload decoding and before adoption. The callback must perform its revision check and update as one locked operation. The fixture callback is only a test double.
+
+Merge invokes `validate_and_advance_merge` only after remote authentication, authenticated decryption, record validation, deterministic merge and successful recipient sealing. The callback rejects a remote revision below the stored revision and advances once to `max(local_revision, remote_revision) + 1`. The comparison and write belong in one host lock. A failed callback discards the encrypted output and does not adopt records. A later disk failure cannot undo adoption or revision advancement, so `SerializedVault` requires reload after its write closure fails.
+
+No merge function returns CBOR, a payload, a DEK or recipient private material. The borrowed list contains only public recipient UUIDs. Each hybrid callback receives the UUID for its current operation. The Swift `HybridCryptographyRegistry` uses that UUID to select a provider and fails unknown recipients instead of substituting another provider.
 
 ## Hybrid stanza encoding
 
@@ -119,7 +127,9 @@ Status text comes only from fixed Rust strings. Callback errors and secret value
 
 ## Swift package
 
-`VaultCore` owns one `OpCore`. Its initializer takes the fixed device UUID and implementations of `HybridCryptography`, `WriterTrustStore`, `VaultAuthorization`, `VaultClock`, `VaultWriterSigner` and `VaultRevisionStore`. `KeychainVaultRevisionStore` implements that existing public protocol and can be passed directly. The Swift bridge calls its `validateAndAdvance` method once per completed seal or authenticated open. Each instance locks its read, regression check and write together. [MACOS_KEYCHAIN.md](MACOS_KEYCHAIN.md) describes the remaining cross-instance limits. Grant ownership stays in host objects, not in record call arguments.
+`VaultCore` owns one `OpCore`. Its initializer takes the fixed device UUID and implementations of `HybridCryptography`, `WriterTrustStore`, `VaultAuthorization`, `VaultClock`, `VaultWriterSigner` and `VaultRevisionStore`. `HybridCryptographyRegistry` holds providers keyed by recipient UUID. `KeychainVaultRevisionStore` implements both revision methods. Ordinary calls use single-revision validation, while merge passes the authenticated remote revision and computed merged revision. Each store instance locks its read, regression check and write together. [MACOS_KEYCHAIN.md](MACOS_KEYCHAIN.md) describes the remaining cross-instance limits. Grant ownership stays in host objects, not in record call arguments.
+
+`seal(recipientIDs:)` and `open(_:expectedVaultID:recipientIDs:)` wrap the list variants. `merge(_:expectedVaultID:recipientIDs:)` returns encrypted merged bytes. Existing single-recipient methods retain their behavior. `CoreVaultServing` accepts one recipient or a retained list for commits, performs merge and disk writes through the existing `SerializedVault` queue, and requires reload after a post-adoption write failure.
 
 The Swift record API returns `VaultRecordMutation` and `VaultRecordMetadata`. It supports create, base-revision update, tombstone deletion, conflict resolution, metadata get and project list. `VaultRecordMetadata` has no `value`, `notes` or conflict-body properties. Only `withRecordSecret` invokes a synchronous `UnsafeRawBufferPointer` closure for plaintext access.
 
@@ -147,8 +157,8 @@ OPENPASS_REGENERATE_FFI_VECTOR=1 cargo test -p openpass-core --test ffi determin
 
 ## Hardware and residual risks
 
-This slice does not implement Secure Enclave execution, ML-KEM, Keychain storage, entitlement checks, Touch ID or a production broker. The separate transport and CLI plumbing is documented in [MACOS_XPC_CLI.md](MACOS_XPC_CLI.md); it is not a signed application or production unlock flow. The test host has no production provider and the tests make no hardware claims.
+This slice does not implement Secure Enclave execution, ML-KEM, signed-host Keychain enforcement, Touch ID or a production broker. The separate transport and CLI plumbing is documented in [MACOS_XPC_CLI.md](MACOS_XPC_CLI.md); it is not a signed application or production unlock flow. The test host has no production provider and the tests make no hardware claims.
 
 Swift `Data` retains callback-produced shared secrets outside Rust's zeroizing arrays. Secret closure copies have the same ownership boundary. A malicious callback or compromised host can retain returned secrets and callback inputs. The ABI does not defend against a compromised process.
 
-The host must provide durable revision storage, trustworthy authorization and real broker authentication. Persistent writer allowlists, device provisioning, hardware-backed signing and release signing remain open work. Rollback callbacks reject stale envelopes only if the host tracks the high-water mark correctly. This slice is not production-ready.
+The host must provide durable revision storage, trustworthy authorization and real broker authentication. Recipient retention does not approve or pair a device. Device add and remove commands, fresh-auth pairing, sync transport, Syncthing discovery, `vault.lock` and automatic sync remain absent. Hardware-backed signing and release signing remain open work. Rollback callbacks reject stale envelopes only if the host tracks the high-water mark correctly. This slice is not production-ready.

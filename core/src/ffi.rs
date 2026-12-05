@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::{c_char, c_void};
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -82,6 +83,7 @@ impl OpStatus {
             Error::RecordAlreadyExists => Self::RecordAlreadyExists,
             Error::RecordDeleted => Self::RecordDeleted,
             Error::StaleRevision => Self::StaleRevision,
+            Error::RevisionRollback => Self::RevisionRollback,
             Error::ConflictNotFound => Self::ConflictNotFound,
             Error::InvalidResolution => Self::InvalidResolution,
             _ => Self::InternalError,
@@ -300,6 +302,13 @@ pub type OpSignCallback = unsafe extern "C" fn(
 pub type OpRevisionCallback =
     unsafe extern "C" fn(context: *mut c_void, vault_id: *const u8, revision: u64) -> i32;
 
+pub type OpMergeRevisionCallback = unsafe extern "C" fn(
+    context: *mut c_void,
+    vault_id: *const u8,
+    remote_revision: u64,
+    merged_revision: u64,
+) -> i32;
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct OpCallbacks {
@@ -311,6 +320,7 @@ pub struct OpCallbacks {
     pub clock: Option<OpClockCallback>,
     pub sign: Option<OpSignCallback>,
     pub validate_and_advance: Option<OpRevisionCallback>,
+    pub validate_and_advance_merge: Option<OpMergeRevisionCallback>,
 }
 
 struct CoreState {
@@ -700,6 +710,42 @@ fn validate_and_advance(
     revision_status(unsafe { callback(callbacks.context, vault_id.as_bytes().as_ptr(), revision) })
 }
 
+fn validate_and_advance_merge(
+    callbacks: OpCallbacks,
+    vault_id: Uuid,
+    remote_revision: u64,
+    merged_revision: u64,
+) -> std::result::Result<(), OpStatus> {
+    let callback = callbacks
+        .validate_and_advance_merge
+        .ok_or(OpStatus::CallbackFailed)?;
+    revision_status(unsafe {
+        callback(
+            callbacks.context,
+            vault_id.as_bytes().as_ptr(),
+            remote_revision,
+            merged_revision,
+        )
+    })
+}
+
+fn verifying_key(callbacks: OpCallbacks, writer_device_id: Uuid) -> Option<VerifyingKey> {
+    let callback = callbacks.trusted_writer?;
+    let mut public_key = [0u8; 32];
+    let status = unsafe {
+        callback(
+            callbacks.context,
+            writer_device_id.as_bytes().as_ptr(),
+            public_key.as_mut_ptr(),
+            public_key.len(),
+        )
+    };
+    if status != OpStatus::Ok as i32 {
+        return None;
+    }
+    VerifyingKey::from_bytes(&public_key).ok()
+}
+
 fn status_message(status: i32) -> &'static [u8] {
     match status {
         0 => OpStatus::Ok.message(),
@@ -783,6 +829,47 @@ unsafe fn input_slice<'a>(pointer: *const u8, length: usize) -> Option<&'a [u8]>
     Some(unsafe { slice::from_raw_parts(pointer, length) })
 }
 
+fn callback_providers(
+    callbacks: OpCallbacks,
+    recipients: *const u8,
+    recipient_count: usize,
+) -> std::result::Result<Vec<CallbackProvider>, OpStatus> {
+    if recipient_count == 0 {
+        return Err(OpStatus::InvalidStanza);
+    }
+    if recipient_count > format::MAX_STANZAS {
+        return Err(OpStatus::LimitExceeded);
+    }
+    let byte_length = recipient_count
+        .checked_mul(16)
+        .ok_or(OpStatus::LimitExceeded)?;
+    if recipients.is_null() {
+        return Err(OpStatus::InvalidArgument);
+    }
+    let bytes = unsafe { slice::from_raw_parts(recipients, byte_length) };
+    let ids = bytes
+        .chunks_exact(16)
+        .map(|chunk| {
+            let bytes = chunk.try_into().map_err(|_| OpStatus::InvalidArgument)?;
+            Ok(Uuid::from_bytes(bytes))
+        })
+        .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+    Ok(ids
+        .into_iter()
+        .map(|recipient_id| CallbackProvider {
+            callbacks,
+            recipient_id,
+        })
+        .collect())
+}
+
+fn provider_refs(providers: &[CallbackProvider]) -> Vec<&dyn KeyProvider> {
+    providers
+        .iter()
+        .map(|provider| provider as &dyn KeyProvider)
+        .collect()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn op_status_message(status: i32) -> *const c_char {
     status_message(status).as_ptr().cast()
@@ -862,18 +949,24 @@ pub unsafe extern "C" fn op_core_seal(
     recipient_id: *const u8,
     output: *mut OpBuffer,
 ) -> i32 {
+    unsafe { op_core_seal_recipients(core, recipient_id, 1, output) }
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_seal_recipients(
+    core: *mut OpCore,
+    recipients: *const u8,
+    recipient_count: usize,
+    output: *mut OpBuffer,
+) -> i32 {
     if output.is_null() {
         return OpStatus::InvalidArgument as i32;
     }
     unsafe { output.write(OpBuffer::empty()) };
     core_value(core, |core| {
-        let recipient_id =
-            unsafe { read_array::<16>(recipient_id) }.ok_or(OpStatus::InvalidArgument)?;
+        let providers = callback_providers(core.callbacks, recipients, recipient_count)?;
         let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
-        let provider = CallbackProvider {
-            callbacks: core.callbacks,
-            recipient_id: Uuid::from_bytes(recipient_id),
-        };
         let signer = CallbackSigner {
             callbacks: core.callbacks,
             device_id: core.device_id,
@@ -882,7 +975,7 @@ pub unsafe extern "C" fn op_core_seal(
             records.payload(),
             core.device_id,
             &signer,
-            &[&provider],
+            &provider_refs(&providers),
         ))?;
         let encoded = map_result(envelope.to_bytes())?;
         validate_and_advance(core.callbacks, records.vault_id(), records.revision())?;
@@ -901,6 +994,28 @@ pub unsafe extern "C" fn op_core_open(
     expected_vault_id: *const u8,
     recipient_id: *const u8,
 ) -> i32 {
+    unsafe {
+        op_core_open_recipients(
+            core,
+            encoded,
+            encoded_length,
+            expected_vault_id,
+            recipient_id,
+            1,
+        )
+    }
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_open_recipients(
+    core: *mut OpCore,
+    encoded: *const u8,
+    encoded_length: usize,
+    expected_vault_id: *const u8,
+    recipients: *const u8,
+    recipient_count: usize,
+) -> i32 {
     core_value(core, |core| {
         let encoded = unsafe { input_slice(encoded, encoded_length) }.ok_or({
             if encoded_length > MAX_ENVELOPE_BYTES {
@@ -912,37 +1027,99 @@ pub unsafe extern "C" fn op_core_open(
         let expected_vault_id =
             unsafe { read_array::<16>(expected_vault_id) }.ok_or(OpStatus::InvalidArgument)?;
         let expected_vault_id = Uuid::from_bytes(expected_vault_id);
-        let recipient_id =
-            unsafe { read_array::<16>(recipient_id) }.ok_or(OpStatus::InvalidArgument)?;
-        let provider = CallbackProvider {
-            callbacks: core.callbacks,
-            recipient_id: Uuid::from_bytes(recipient_id),
-        };
+        let providers = callback_providers(core.callbacks, recipients, recipient_count)?;
         let callbacks = core.callbacks;
-        let payload = map_result(format::open(
-            encoded,
-            &provider,
-            expected_vault_id,
-            |writer_device_id| {
-                let callback = callbacks.trusted_writer?;
-                let mut public_key = [0u8; 32];
-                let status = unsafe {
-                    callback(
-                        callbacks.context,
-                        writer_device_id.as_bytes().as_ptr(),
-                        public_key.as_mut_ptr(),
-                        public_key.len(),
-                    )
+        for provider in &providers {
+            let payload =
+                match format::open(encoded, provider, expected_vault_id, |writer_device_id| {
+                    verifying_key(callbacks, writer_device_id)
+                }) {
+                    Ok(payload) => payload,
+                    Err(Error::MissingRecipient) => continue,
+                    Err(error) => return Err(OpStatus::from_error(error)),
                 };
-                if status != OpStatus::Ok as i32 {
-                    return None;
+            let records = map_result(VaultRecords::from_payload(payload, core.device_id))?;
+            validate_and_advance(callbacks, records.vault_id(), records.revision())?;
+            core.records = Some(records);
+            return Ok(OpStatus::Ok as i32);
+        }
+        Err(OpStatus::MissingRecipient)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_merge(
+    core: *mut OpCore,
+    encoded: *const u8,
+    encoded_length: usize,
+    expected_vault_id: *const u8,
+    recipients: *const u8,
+    recipient_count: usize,
+    output: *mut OpBuffer,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpBuffer::empty()) };
+    core_value(core, |core| {
+        let encoded = unsafe { input_slice(encoded, encoded_length) }.ok_or({
+            if encoded_length > MAX_ENVELOPE_BYTES {
+                OpStatus::LimitExceeded
+            } else {
+                OpStatus::InvalidArgument
+            }
+        })?;
+        let expected_vault_id =
+            unsafe { read_array::<16>(expected_vault_id) }.ok_or(OpStatus::InvalidArgument)?;
+        let expected_vault_id = Uuid::from_bytes(expected_vault_id);
+        let providers = callback_providers(core.callbacks, recipients, recipient_count)?;
+        let callbacks = core.callbacks;
+        let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
+        let retained_providers = provider_refs(&providers);
+        let signer = CallbackSigner {
+            callbacks,
+            device_id: core.device_id,
+        };
+        let mut merged = None;
+        for provider in &providers {
+            match crate::sync::merge_remote(
+                records,
+                encoded,
+                crate::sync::MergeCryptography {
+                    opening_provider: provider,
+                    retained_providers: &retained_providers,
+                    signer: &signer,
+                },
+                expected_vault_id,
+                |writer_device_id| verifying_key(callbacks, writer_device_id),
+                |vault_id, remote_revision, merged_revision| {
+                    validate_and_advance_merge(
+                        callbacks,
+                        vault_id,
+                        remote_revision,
+                        merged_revision,
+                    )
+                    .map_err(|status| {
+                        if status == OpStatus::RevisionRollback {
+                            Error::RevisionRollback
+                        } else {
+                            Error::CallbackFailed
+                        }
+                    })
+                },
+            ) {
+                Ok(envelope) => {
+                    merged = Some(envelope);
+                    break;
                 }
-                VerifyingKey::from_bytes(&public_key).ok()
-            },
-        ))?;
-        let records = map_result(VaultRecords::from_payload(payload, core.device_id))?;
-        validate_and_advance(callbacks, records.vault_id(), records.revision())?;
-        core.records = Some(records);
+                Err(Error::MissingRecipient) => continue,
+                Err(error) => return Err(OpStatus::from_error(error)),
+            }
+        }
+        let merged = merged.ok_or(OpStatus::MissingRecipient)?;
+        unsafe { output.write(OpBuffer::from_vec(merged.into_bytes())) };
         Ok(OpStatus::Ok as i32)
     })
     .unwrap_or_else(|status| status as i32)

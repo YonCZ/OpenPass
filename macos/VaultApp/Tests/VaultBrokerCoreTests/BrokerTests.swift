@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import VaultProtocol
@@ -10,7 +11,101 @@ private final class TestClock: VaultClock {
     func now() throws -> UInt64 { value }
 }
 
-private struct CanaryFailure: Error, CustomStringConvertible {
+private struct ServingAuthorization: VaultAuthorization {
+    func authorize(project: String, name: String, now: UInt64) throws -> VaultAuthorizationDecision {
+        .allowed
+    }
+}
+
+private struct ServingHybrid: HybridCryptography {
+    func encapsulate(vaultID: UUID, recipientID: UUID) throws -> HybridEncapsulation {
+        HybridEncapsulation(
+            mlkemCiphertext: Data(repeating: 1, count: 1088),
+            mlkemPublicKey: Data(repeating: 2, count: 1184),
+            p256Ciphertext: Data(repeating: 3, count: 65),
+            p256PublicKey: Data(repeating: 4, count: 65),
+            mlkemSharedSecret: Data(repeating: 5, count: 32),
+            p256SharedSecret: Data(repeating: 6, count: 32)
+        )
+    }
+
+    func decapsulate(
+        vaultID: UUID,
+        recipientID: UUID,
+        ciphertext: HybridCiphertext
+    ) throws -> HybridSharedSecrets {
+        HybridSharedSecrets(
+            mlkem: Data(repeating: 5, count: 32),
+            p256: Data(repeating: 6, count: 32)
+        )
+    }
+}
+
+private struct ServingWriters: WriterTrustStore {
+    let publicKey: Data
+
+    init(signingKey: Curve25519.Signing.PrivateKey) {
+        publicKey = signingKey.publicKey.rawRepresentation
+    }
+
+    func publicKey(for writerDeviceID: UUID) throws -> Data? {
+        publicKey
+    }
+}
+
+private struct ServingSigner: VaultWriterSigner {
+    let signingKey: Curve25519.Signing.PrivateKey
+
+    func sign(writerDeviceID: UUID, message: UnsafeRawBufferPointer) throws -> Data {
+        try signingKey.signature(for: Data(message))
+    }
+}
+
+private final class ServingRevisions: VaultRevisionStore {
+    private var values: [UUID: UInt64] = [:]
+
+    func validateAndAdvance(vaultID: UUID, to revision: UInt64) throws {
+        let stored = values[vaultID] ?? 0
+        guard revision >= stored else {
+            throw KeychainStoreError.revisionRegression(stored: stored, requested: revision)
+        }
+        values[vaultID] = revision
+    }
+
+    func validateAndAdvance(
+        vaultID: UUID,
+        remoteRevision: UInt64,
+        mergedRevision: UInt64
+    ) throws {
+        let stored = values[vaultID] ?? 0
+        guard remoteRevision >= stored else {
+            throw KeychainStoreError.revisionRegression(stored: stored, requested: remoteRevision)
+        }
+        guard mergedRevision > max(remoteRevision, stored) else {
+            throw KeychainStoreError.invalidMergeRevision(remote: remoteRevision, merged: mergedRevision)
+        }
+        values[vaultID] = mergedRevision
+    }
+}
+
+private func servingCore(
+    deviceID: UUID,
+    recipientIDs: [UUID],
+    signingKey: Curve25519.Signing.PrivateKey
+) throws -> VaultCore {
+    let providers: [(UUID, any HybridCryptography)] = recipientIDs.map { ($0, ServingHybrid()) }
+    return try VaultCore(
+        deviceID: deviceID,
+        hybrid: HybridCryptographyRegistry(providers: providers),
+        writers: ServingWriters(signingKey: signingKey),
+        authorization: ServingAuthorization(),
+        clock: TestClock(),
+        signer: ServingSigner(signingKey: signingKey),
+        revisions: ServingRevisions()
+    )
+}
+
+private struct CanaryFailure: Error, CustomStringConvertible, Equatable {
     let description: String
 }
 
@@ -110,6 +205,12 @@ private final class MockVault: VaultServing {
     func commit() throws {
         if let failCommit { throw failCommit }
         commitCount += 1
+    }
+
+    func merge(_ envelope: Data, vaultID: UUID) throws -> Data {
+        if let failCommit { throw failCommit }
+        commitCount += 1
+        return envelope
     }
 
     func close() throws {
@@ -317,6 +418,61 @@ func durableFailureRequiresReloadAndMalformedRequestsNeverReachCore() throws {
     fresh.grant(freshSession)
     #expect(response { freshService.set(invalid, reply: $0) }.status == .invalidRequest)
     #expect(fresh.core.commitCount == 0)
+}
+
+@Test
+func coreServingCommitsAndMergesForEveryRetainedRecipient() throws {
+    let vaultID = UUID()
+    let deviceID = UUID()
+    let recipients = [UUID(), UUID()]
+    let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 7, count: 32))
+    let core = try servingCore(deviceID: deviceID, recipientIDs: recipients, signingKey: signingKey)
+    try core.createVault(id: vaultID)
+    var writes: [Data] = []
+    let serving = CoreVaultServing(core: core, recipientIDs: recipients) { writes.append($0) }
+    let local = try serving.createRecord(project: "acme", name: "LOCAL", kind: .apiKey, value: "local")
+    try serving.commit()
+    #expect(writes.count == 1)
+    #expect(writes[0][38] == 0 && writes[0][39] == 2)
+
+    let remoteCore = try servingCore(deviceID: deviceID, recipientIDs: recipients, signingKey: signingKey)
+    try remoteCore.createVault(id: vaultID)
+    let remote = try remoteCore.createRecord(project: "acme", name: "REMOTE", kind: .apiKey, value: "remote")
+    let remoteEnvelope = try remoteCore.seal(recipientIDs: [recipients[1]])
+    let merged = try serving.merge(remoteEnvelope, vaultID: vaultID)
+    #expect(merged == writes[1])
+    #expect(merged[38] == 0 && merged[39] == 2)
+    let listedIDs = try serving.listRecords(project: "acme").map(\.id)
+    let expectedIDs = [local.id, remote.id]
+    #expect(listedIDs.count == expectedIDs.count)
+    #expect(Set(listedIDs) == Set(expectedIDs))
+}
+
+@Test
+func diskFailureAfterSerializedMergeRequiresReload() throws {
+    let vaultID = UUID()
+    let deviceID = UUID()
+    let recipientID = UUID()
+    let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 9, count: 32))
+    let core = try servingCore(deviceID: deviceID, recipientIDs: [recipientID], signingKey: signingKey)
+    try core.createVault(id: vaultID)
+    let serving = CoreVaultServing(core: core, recipientID: recipientID) { _ in
+        throw VaultCoreError.invalidBuffer
+    }
+    let vault = SerializedVault()
+    try vault.load { _ in serving }
+
+    let remote = try servingCore(deviceID: deviceID, recipientIDs: [recipientID], signingKey: signingKey)
+    try remote.createVault(id: vaultID)
+    _ = try remote.createRecord(project: "acme", name: "REMOTE", kind: .apiKey, value: "remote")
+    let envelope = try remote.seal(recipientID: recipientID)
+    #expect(throws: VaultCoreError.invalidBuffer) {
+        _ = try vault.merge(envelope, vaultID: vaultID)
+    }
+    #expect(vault.status().status == .reloadRequired)
+    #expect(throws: VaultCoreError.invalidBuffer) {
+        _ = try vault.merge(envelope, vaultID: vaultID)
+    }
 }
 
 @Test

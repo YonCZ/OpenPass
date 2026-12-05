@@ -17,15 +17,17 @@ Implemented in `core`:
 - Exact project/key/TTL grants and secret scrubbing.
 - Grant-authorized typed outbound HTTPS with immutable service routes, strict origin validation, zero redirects, bounded responses, sanitized errors and structured agent audit events. A read-only GitHub template and a ureq/rustls adapter are included; public execution is not exposed through the C ABI, XPC or an MCP server.
 - `zeroize`-backed secret values, redacted record debug output and a macOS core-dump limit helper.
+- Authenticated remote-envelope merge with deterministic records, retained-recipient sealing, two-revision validation and adoption only after successful advancement.
 - Opaque C handles with a fixed broker device identity, trusted authorization, clock, signing and revision callbacks.
 - Authorized record creation, base-revision updates, tombstones, conflict resolution, metadata reads and borrowed secret callbacks. The C ABI has no DEK, CBOR, signing-seed or persistent plaintext getter.
-- A SwiftPM wrapper for record operations and encrypted seal/open round trips, tested with fixture-driven software callbacks.
+- A SwiftPM wrapper for record operations, encrypted seal/open round trips, per-recipient providers and encrypted merge, tested with fixture-driven software callbacks.
 - A tested Mach-XPC protocol, serialized broker core with connection-scoped grants, and thin `vault` CLI with stdin/no-echo secret input. The signed host and production unlock flow remain absent.
 
 Not implemented in this slice:
 
 - Secure Enclave, ML-KEM, production P-256 key agreement, Touch ID, a production daily-unlock `KeyProvider` or hardware-backed OS integration.
-- A signed XPC application host, GUI grant minting, menu bar app, MCP server, browser extension, native messaging host or cloud sync.
+- A signed XPC application host, GUI grant minting, menu bar app, MCP server, browser extension or native messaging host.
+- Device add and remove commands, fresh-auth device pairing, sync transport, service discovery, `vault.lock` and automatic sync.
 - Signed-host verification of Data Protection Keychain access groups and rollback storage. Device provisioning, audit anchor storage and Windows TPM support are also missing. GUI recovery remains blocked until export and import require fresh interactive authentication.
 
 The software key providers in the test suites exist only to exercise the portable traits. They are not secure storage.

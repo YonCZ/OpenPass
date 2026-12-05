@@ -3,6 +3,7 @@ mod cbor;
 pub mod agent;
 pub mod audit;
 pub mod crypto;
+pub mod device;
 pub mod error;
 pub mod ffi;
 pub mod format;
@@ -12,6 +13,7 @@ pub mod policy;
 pub mod records;
 pub mod recovery;
 pub mod storage;
+pub mod sync;
 
 #[cfg(target_os = "macos")]
 pub fn disable_core_dumps() -> std::io::Result<()> {

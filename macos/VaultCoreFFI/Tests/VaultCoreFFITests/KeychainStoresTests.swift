@@ -471,6 +471,64 @@ func revisionStorePropagatesWriteFailures() throws {
 }
 
 @Test
+func revisionStoreMergeChecksRemoteAndWritesMergedRevision() throws {
+    let backend = FakeSecurityBackend()
+    let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)
+    let account = testVaultID.uuidString
+    try store.validateAndAdvance(vaultID: testVaultID, remoteRevision: 4, mergedRevision: 5)
+    #expect(
+        backend.value(service: revisionService, account: account, accessGroup: testAccessGroup)
+            == withUnsafeBytes(of: UInt64(5).bigEndian) { Data($0) }
+    )
+    try store.validateAndAdvance(vaultID: testVaultID, remoteRevision: 5, mergedRevision: 8)
+    #expect(
+        backend.value(service: revisionService, account: account, accessGroup: testAccessGroup)
+            == withUnsafeBytes(of: UInt64(8).bigEndian) { Data($0) }
+    )
+    #expect(throws: KeychainStoreError.revisionRegression(stored: 8, requested: 7)) {
+        try store.validateAndAdvance(vaultID: testVaultID, remoteRevision: 7, mergedRevision: 9)
+    }
+    #expect(throws: KeychainStoreError.invalidMergeRevision(remote: 8, merged: 8)) {
+        try store.validateAndAdvance(vaultID: testVaultID, remoteRevision: 8, mergedRevision: 8)
+    }
+    #expect(
+        backend.value(service: revisionService, account: account, accessGroup: testAccessGroup)
+            == withUnsafeBytes(of: UInt64(8).bigEndian) { Data($0) }
+    )
+    expectCalls(
+        backend.calls,
+        operations: [.copy, .add, .copy, .update, .copy],
+        service: revisionService,
+        account: account
+    )
+}
+
+@Test
+func revisionStoreMergeLockAllowsOnlyOneAdvance() throws {
+    let backend = FakeSecurityBackend()
+    let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)
+    let errors = ConcurrentErrors()
+    DispatchQueue.concurrentPerform(iterations: 64) { _ in
+        do {
+            try store.validateAndAdvance(vaultID: testVaultID, remoteRevision: 50, mergedRevision: 51)
+        } catch {
+            errors.append(error)
+        }
+    }
+    #expect(errors.count == 63)
+    #expect(
+        backend.value(
+            service: revisionService,
+            account: testVaultID.uuidString,
+            accessGroup: testAccessGroup
+        ) == withUnsafeBytes(of: UInt64(51).bigEndian) { Data($0) }
+    )
+    #expect(backend.calls.filter { $0.operation == .copy }.count == 64)
+    #expect(backend.calls.filter { $0.operation == .add }.count == 1)
+    #expect(backend.calls.filter { $0.operation == .update }.isEmpty)
+}
+
+@Test
 func revisionStoreSerializesConcurrentCallers() throws {
     let backend = FakeSecurityBackend()
     let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)

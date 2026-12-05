@@ -3,12 +3,14 @@ import Security
 
 public protocol VaultRevisionStore {
     func validateAndAdvance(vaultID: UUID, to revision: UInt64) throws
+    func validateAndAdvance(vaultID: UUID, remoteRevision: UInt64, mergedRevision: UInt64) throws
 }
 
 public enum KeychainStoreError: Error, Equatable {
     case malformedPublicKey
     case malformedRevision
     case revisionRegression(stored: UInt64, requested: UInt64)
+    case invalidMergeRevision(remote: UInt64, merged: UInt64)
     case security(OSStatus)
 }
 
@@ -168,20 +170,7 @@ public final class KeychainVaultRevisionStore: VaultRevisionStore, Sendable {
     public func validateAndAdvance(vaultID: UUID, to revision: UInt64) throws {
         lock.lock()
         defer { lock.unlock() }
-        let result = backend.copy(query(for: vaultID, copying: true))
-        let storedRevision: UInt64?
-        switch result.status {
-        case errSecSuccess:
-            guard let data = result.value as? Data, data.count == 8 else {
-                throw KeychainStoreError.malformedRevision
-            }
-            storedRevision = data.reduce(UInt64.zero) { ($0 << 8) | UInt64($1) }
-        case errSecItemNotFound:
-            storedRevision = nil
-        default:
-            throw KeychainStoreError.security(result.status)
-        }
-
+        let storedRevision = try storedRevision(for: vaultID)
         let baseRevision = storedRevision ?? 0
         guard revision >= baseRevision else {
             throw KeychainStoreError.revisionRegression(
@@ -189,8 +178,56 @@ public final class KeychainVaultRevisionStore: VaultRevisionStore, Sendable {
                 requested: revision
             )
         }
-        guard revision > baseRevision else { return }
+        try advance(vaultID: vaultID, storedRevision: storedRevision, to: revision)
+    }
 
+    public func validateAndAdvance(
+        vaultID: UUID,
+        remoteRevision: UInt64,
+        mergedRevision: UInt64
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard mergedRevision > remoteRevision else {
+            throw KeychainStoreError.invalidMergeRevision(
+                remote: remoteRevision,
+                merged: mergedRevision
+            )
+        }
+        let storedRevision = try storedRevision(for: vaultID)
+        let baseRevision = storedRevision ?? 0
+        guard remoteRevision >= baseRevision else {
+            throw KeychainStoreError.revisionRegression(
+                stored: baseRevision,
+                requested: remoteRevision
+            )
+        }
+        guard mergedRevision > max(remoteRevision, baseRevision) else {
+            throw KeychainStoreError.invalidMergeRevision(
+                remote: remoteRevision,
+                merged: mergedRevision
+            )
+        }
+        try advance(vaultID: vaultID, storedRevision: storedRevision, to: mergedRevision)
+    }
+
+    private func storedRevision(for vaultID: UUID) throws -> UInt64? {
+        let result = backend.copy(query(for: vaultID, copying: true))
+        switch result.status {
+        case errSecSuccess:
+            guard let data = result.value as? Data, data.count == 8 else {
+                throw KeychainStoreError.malformedRevision
+            }
+            return data.reduce(UInt64.zero) { ($0 << 8) | UInt64($1) }
+        case errSecItemNotFound:
+            return nil
+        default:
+            throw KeychainStoreError.security(result.status)
+        }
+    }
+
+    private func advance(vaultID: UUID, storedRevision: UInt64?, to revision: UInt64) throws {
+        guard revision > (storedRevision ?? 0) else { return }
         let value = withUnsafeBytes(of: revision.bigEndian) { Data($0) }
         if storedRevision == nil {
             var attributes = query(for: vaultID, copying: false)

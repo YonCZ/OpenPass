@@ -12,6 +12,7 @@ use uuid::Uuid;
 const VAULT_ID: Uuid = Uuid::from_bytes([0x11; 16]);
 const WRITER_ID: Uuid = Uuid::from_bytes([0x22; 16]);
 const RECIPIENT_ID: Uuid = Uuid::from_bytes([0x33; 16]);
+const OTHER_RECIPIENT_ID: Uuid = Uuid::from_bytes([0x44; 16]);
 
 struct State {
     signing_key: SigningKey,
@@ -22,6 +23,7 @@ struct State {
     mlkem_shared_secret: [u8; 32],
     p256_shared_secret: [u8; 32],
     encapsulations: usize,
+    encapsulated_recipients: Vec<Uuid>,
     decapsulations: usize,
     trust_checks: usize,
     fail_encapsulate: bool,
@@ -37,6 +39,8 @@ struct State {
     revision: Option<(Uuid, u64)>,
     revision_calls: usize,
     revision_advances: usize,
+    merge_revision_calls: usize,
+    merge_revision_advances: usize,
     reenter: bool,
     reentrant_status: i32,
     core: *mut OpCore,
@@ -53,6 +57,7 @@ impl State {
             mlkem_shared_secret: [1; 32],
             p256_shared_secret: [2; 32],
             encapsulations: 0,
+            encapsulated_recipients: Vec::new(),
             decapsulations: 0,
             trust_checks: 0,
             fail_encapsulate: false,
@@ -68,6 +73,8 @@ impl State {
             revision: None,
             revision_calls: 0,
             revision_advances: 0,
+            merge_revision_calls: 0,
+            merge_revision_advances: 0,
             reenter: false,
             reentrant_status: -1,
             core: ptr::null_mut(),
@@ -92,6 +99,7 @@ impl Fixture {
             clock: Some(clock),
             sign: Some(sign),
             validate_and_advance: Some(validate_and_advance),
+            validate_and_advance_merge: Some(validate_and_advance_merge),
         };
         let mut core = ptr::null_mut();
         assert_eq!(
@@ -129,6 +137,43 @@ impl Fixture {
         bytes
     }
 
+    fn seal_recipients(&self, recipients: &[Uuid]) -> (i32, Vec<u8>) {
+        let recipients = recipient_bytes(recipients);
+        let mut output = OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        };
+        let status = unsafe {
+            op_core_seal_recipients(
+                self.core,
+                recipients.as_ptr(),
+                recipients.len() / 16,
+                &mut output,
+            )
+        };
+        (status, take_buffer(&mut output))
+    }
+
+    fn merge(&self, remote: &[u8], recipients: &[Uuid]) -> (i32, Vec<u8>) {
+        let recipients = recipient_bytes(recipients);
+        let mut output = OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        };
+        let status = unsafe {
+            op_core_merge(
+                self.core,
+                remote.as_ptr(),
+                remote.len(),
+                VAULT_ID.as_bytes().as_ptr(),
+                recipients.as_ptr(),
+                recipients.len() / 16,
+                &mut output,
+            )
+        };
+        (status, take_buffer(&mut output))
+    }
+
     fn open(&self, encoded: &[u8]) -> i32 {
         test_core_open(
             self.core,
@@ -137,6 +182,18 @@ impl Fixture {
             VAULT_ID.as_bytes().as_ptr(),
             RECIPIENT_ID.as_bytes().as_ptr(),
         )
+    }
+
+    fn open_as(&self, encoded: &[u8], recipient_id: Uuid) -> i32 {
+        unsafe {
+            op_core_open(
+                self.core,
+                encoded.as_ptr(),
+                encoded.len(),
+                VAULT_ID.as_bytes().as_ptr(),
+                recipient_id.as_bytes().as_ptr(),
+            )
+        }
     }
 
     fn create_record(&self, name: &str, value: &str) -> OpRecordMutation {
@@ -212,6 +269,25 @@ impl Drop for Fixture {
     }
 }
 
+fn recipient_bytes(recipients: &[Uuid]) -> Vec<u8> {
+    recipients
+        .iter()
+        .flat_map(|recipient| *recipient.as_bytes())
+        .collect()
+}
+
+fn take_buffer(output: &mut OpBuffer) -> Vec<u8> {
+    let bytes = if output.data.is_null() {
+        Vec::new()
+    } else {
+        unsafe { slice::from_raw_parts(output.data, output.length) }.to_vec()
+    };
+    test_buffer_free(output);
+    assert!(output.data.is_null());
+    assert_eq!(output.length, 0);
+    bytes
+}
+
 fn patterned(length: usize, start: u8) -> Vec<u8> {
     (0..length)
         .map(|index| start.wrapping_add(index as u8))
@@ -274,12 +350,15 @@ unsafe fn copy_output(pointer: *mut u8, length: usize, source: &[u8]) -> bool {
 unsafe extern "C" fn encapsulate(
     context: *mut c_void,
     vault_id: *const u8,
-    _recipient_id: *const u8,
+    recipient_id: *const u8,
     public: OpHybridPublicMaterial,
     secrets: OpHybridSecrets,
 ) -> i32 {
     let state = unsafe { state(context) };
     state.encapsulations += 1;
+    state
+        .encapsulated_recipients
+        .push(Uuid::from_bytes(unsafe { read_bytes(recipient_id) }));
     if state.reenter {
         state.reentrant_status = test_core_create_vault(state.core, vault_id);
     }
@@ -486,6 +565,26 @@ unsafe extern "C" fn validate_and_advance(
     }
     state.revision = Some((vault_id, revision));
     state.revision_advances += 1;
+    OpStatus::Ok as i32
+}
+
+unsafe extern "C" fn validate_and_advance_merge(
+    context: *mut c_void,
+    vault_id: *const u8,
+    remote_revision: u64,
+    merged_revision: u64,
+) -> i32 {
+    let state = unsafe { state(context) };
+    state.merge_revision_calls += 1;
+    if state.fail_revision || merged_revision <= remote_revision {
+        return OpStatus::CallbackFailed as i32;
+    }
+    let vault_id = Uuid::from_bytes(unsafe { read_bytes(vault_id) });
+    if !check_revision(state, vault_id, remote_revision) {
+        return OpStatus::RevisionRollback as i32;
+    }
+    state.revision = Some((vault_id, merged_revision));
+    state.merge_revision_advances += 1;
     OpStatus::Ok as i32
 }
 
@@ -1117,6 +1216,110 @@ fn core_is_thread_confined() {
     .join()
     .unwrap();
     assert_eq!(status, OpStatus::WrongThread as i32);
+}
+
+#[test]
+fn recipient_lists_deduplicate_and_bound_before_kem_calls() {
+    let fixture = Fixture::new();
+    let (status, output) = fixture.seal_recipients(&[]);
+    assert_eq!(status, OpStatus::InvalidStanza as i32);
+    assert!(output.is_empty());
+    let oversized = (0..17)
+        .map(|index| Uuid::from_bytes([index; 16]))
+        .collect::<Vec<_>>();
+    let (status, output) = fixture.seal_recipients(&oversized);
+    assert_eq!(status, OpStatus::LimitExceeded as i32);
+    assert!(output.is_empty());
+    assert_eq!(fixture.state.encapsulations, 0);
+
+    let (status, output) = fixture.seal_recipients(&[
+        RECIPIENT_ID,
+        RECIPIENT_ID,
+        OTHER_RECIPIENT_ID,
+        OTHER_RECIPIENT_ID,
+    ]);
+    assert_eq!(status, OpStatus::Ok as i32);
+    let envelope = Envelope::from_bytes(&output).unwrap();
+    assert_eq!(envelope.stanzas.len(), 2);
+    assert_eq!(fixture.state.encapsulations, 2);
+    assert!(
+        fixture
+            .state
+            .encapsulated_recipients
+            .contains(&RECIPIENT_ID)
+    );
+    assert!(
+        fixture
+            .state
+            .encapsulated_recipients
+            .contains(&OTHER_RECIPIENT_ID)
+    );
+}
+
+#[test]
+fn ffi_merge_seals_all_retained_recipients_and_advances_once() {
+    let fixture = Fixture::new();
+    let local = fixture.create_record("LOCAL", "local");
+    let remote_fixture = Fixture::new();
+    let remote = remote_fixture.create_record("REMOTE", "remote");
+    let (remote_status, remote_envelope) = remote_fixture.seal_recipients(&[OTHER_RECIPIENT_ID]);
+    assert_eq!(remote_status, OpStatus::Ok as i32);
+    let (status, merged) = fixture.merge(
+        &remote_envelope,
+        &[RECIPIENT_ID, OTHER_RECIPIENT_ID, OTHER_RECIPIENT_ID],
+    );
+    assert_eq!(status, OpStatus::Ok as i32);
+    assert_ne!(merged, remote_envelope);
+    assert_eq!(fixture.state.merge_revision_calls, 1);
+    assert_eq!(fixture.state.merge_revision_advances, 1);
+    assert_eq!(fixture.state.revision, Some((VAULT_ID, 2)));
+    assert_eq!(fixture.secret(local.id), "local");
+    assert_eq!(fixture.secret(remote.id), "remote");
+    let envelope = Envelope::from_bytes(&merged).unwrap();
+    assert_eq!(envelope.stanzas.len(), 2);
+    for recipient in [RECIPIENT_ID, OTHER_RECIPIENT_ID] {
+        let opener = Fixture::new();
+        assert_eq!(opener.open_as(&merged, recipient), OpStatus::Ok as i32);
+        assert_eq!(opener.secret(local.id), "local");
+        assert_eq!(opener.secret(remote.id), "remote");
+    }
+}
+
+#[test]
+fn ffi_merge_failures_return_no_output_and_preserve_records() {
+    let mut fixture = Fixture::new();
+    let local = fixture.create_record("LOCAL", "local");
+    let remote_fixture = Fixture::new();
+    let _ = remote_fixture.create_record("REMOTE", "remote");
+    let remote_envelope = remote_fixture.seal();
+    for fail_sign in [true, false] {
+        fixture.state.fail_sign = fail_sign;
+        fixture.state.fail_revision = !fail_sign;
+        let (status, output) = fixture.merge(&remote_envelope, &[RECIPIENT_ID]);
+        assert_eq!(status, OpStatus::CallbackFailed as i32);
+        assert!(output.is_empty());
+        assert_eq!(fixture.state.merge_revision_calls, usize::from(!fail_sign));
+        assert_eq!(fixture.state.merge_revision_advances, 0);
+        assert_eq!(fixture.secret(local.id), "local");
+    }
+    fixture.state.fail_sign = false;
+    fixture.state.fail_revision = false;
+    fixture.state.revision = Some((VAULT_ID, 99));
+    let (status, output) = fixture.merge(&remote_envelope, &[RECIPIENT_ID]);
+    assert_eq!(status, OpStatus::RevisionRollback as i32);
+    assert!(output.is_empty());
+    assert_eq!(fixture.state.merge_revision_advances, 0);
+    assert_eq!(fixture.secret(local.id), "local");
+
+    let mut tampered = remote_envelope;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    let decapsulations = fixture.state.decapsulations;
+    let (status, output) = fixture.merge(&tampered, &[RECIPIENT_ID]);
+    assert_eq!(status, OpStatus::InvalidSignature as i32);
+    assert!(output.is_empty());
+    assert_eq!(fixture.state.decapsulations, decapsulations);
+    assert_eq!(fixture.secret(local.id), "local");
 }
 
 #[test]
