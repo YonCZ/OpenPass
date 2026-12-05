@@ -52,7 +52,7 @@ pub struct VaultRecord {
     pub url: Option<String>,
     pub username: Option<String>,
     pub value: Zeroizing<String>,
-    pub notes: String,
+    pub notes: Zeroizing<String>,
     pub deleted: bool,
     pub vclock: BTreeMap<Uuid, u64>,
     pub modified: u64,
@@ -69,7 +69,7 @@ impl fmt::Debug for VaultRecord {
             .field("url", &self.url)
             .field("username", &self.username)
             .field("value", &"<redacted>")
-            .field("notes", &self.notes)
+            .field("notes", &"<redacted>")
             .field("deleted", &self.deleted)
             .field("vclock", &self.vclock)
             .field("modified", &self.modified)
@@ -99,7 +99,7 @@ impl VaultRecord {
             url: None,
             username: None,
             value: Zeroizing::new(value),
-            notes: String::new(),
+            notes: Zeroizing::new(String::new()),
             deleted: false,
             vclock,
             modified,
@@ -112,6 +112,27 @@ impl VaultRecord {
 
     pub fn set_value(&mut self, value: String) {
         self.value = Zeroizing::new(value);
+    }
+
+    pub fn notes(&self) -> &str {
+        self.notes.as_str()
+    }
+
+    pub fn set_notes(&mut self, notes: String) {
+        self.notes = Zeroizing::new(notes);
+    }
+
+    pub(crate) fn scrub_secrets(&mut self) {
+        self.value.zeroize();
+        self.notes.zeroize();
+        if let Some(url) = &mut self.url {
+            url.zeroize();
+        }
+        self.url = None;
+        if let Some(username) = &mut self.username {
+            username.zeroize();
+        }
+        self.username = None;
     }
 }
 
@@ -282,7 +303,7 @@ fn record_to_value(record: &VaultRecord) -> Value {
         ("url", optional_text(&record.url)),
         ("name", Value::Text(record.name.clone())),
         ("kind", Value::Text(record.kind.as_str().to_owned())),
-        ("notes", Value::Text(record.notes.clone())),
+        ("notes", Value::Text(record.notes.as_str().to_owned())),
         ("value", Value::Text(record.value.as_str().to_owned())),
         ("deleted", Value::Bool(record.deleted)),
         ("project", Value::Text(record.project.clone())),
@@ -308,7 +329,7 @@ fn record_from_value(value: Value) -> Result<VaultRecord> {
         url: take_optional_text(&mut fields, "url")?,
         username: take_optional_text(&mut fields, "username")?,
         value: Zeroizing::new(take_text(&mut fields, "value")?),
-        notes: take_text(&mut fields, "notes")?,
+        notes: Zeroizing::new(take_text(&mut fields, "notes")?),
         deleted: take_bool(&mut fields, "deleted")?,
         vclock: take_vclock(&mut fields)?,
         modified: take_u64(&mut fields, "modified")?,
@@ -540,9 +561,9 @@ mod tests {
     }
 
     #[test]
-    fn debug_redacts_secret_value() {
+    fn debug_redacts_secret_value_and_notes() {
         let device_id = Uuid::new_v4();
-        let record = VaultRecord::new(
+        let mut record = VaultRecord::new(
             "acme".into(),
             "TOKEN".into(),
             SecretKind::ApiKey,
@@ -551,10 +572,13 @@ mod tests {
             1,
         )
         .unwrap();
+        record.set_notes("private-note-canary".to_owned());
         let debug = format!("{record:?}");
         assert!(!debug.contains("super-secret-value"));
+        assert!(!debug.contains("private-note-canary"));
         assert!(debug.contains("<redacted>"));
         assert_eq!(record.value(), "super-secret-value");
+        assert_eq!(record.notes(), "private-note-canary");
     }
 
     #[test]

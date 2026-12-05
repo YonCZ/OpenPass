@@ -2,7 +2,7 @@ use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
     aead::{AeadInPlace, generic_array::GenericArray},
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 use sha3::Sha3_256;
 use zeroize::Zeroizing;
@@ -92,7 +92,7 @@ pub fn verify(
     verifying_key: &VerifyingKey,
 ) -> Result<()> {
     verifying_key
-        .verify(
+        .verify_strict(
             &signature_digest(header, ciphertext),
             &Signature::from_bytes(signature),
         )
@@ -128,6 +128,16 @@ mod tests {
             dek
         );
         assert!(unwrap_dek_hybrid(&wrapped, &material, b"other").is_err());
+    }
+
+    #[test]
+    fn strict_verification_rejects_small_order_keys_and_signatures() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let verifying_key = VerifyingKey::from_bytes(&identity).unwrap();
+        let mut signature = [0u8; 64];
+        signature[0] = 1;
+        assert!(verify(b"header", b"ciphertext", &signature, &verifying_key,).is_err());
     }
 
     #[test]

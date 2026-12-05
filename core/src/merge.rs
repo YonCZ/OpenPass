@@ -10,8 +10,8 @@ pub fn merge_payloads(local: &VaultPayload, remote: &VaultPayload) -> Result<Vau
     if local.vault_id != remote.vault_id {
         return Err(Error::VaultIdMismatch);
     }
-    let mut local_records = index_records(local)?;
-    let mut remote_records = index_records(remote)?;
+    let local_records = index_records(local)?;
+    let remote_records = index_records(remote)?;
     let ids = local_records
         .keys()
         .chain(remote_records.keys())
@@ -20,7 +20,10 @@ pub fn merge_payloads(local: &VaultPayload, remote: &VaultPayload) -> Result<Vau
     let mut records = BTreeMap::new();
     let mut new_conflicts = Vec::new();
     for id in ids {
-        match (local_records.remove(&id), remote_records.remove(&id)) {
+        match (
+            local_records.get(&id).cloned(),
+            remote_records.get(&id).cloned(),
+        ) {
             (Some(left), Some(right)) => {
                 let (winner, mut conflicts) = merge_record_pair(left, right)?;
                 records.insert(winner.id, winner);
@@ -32,15 +35,16 @@ pub fn merge_payloads(local: &VaultPayload, remote: &VaultPayload) -> Result<Vau
             (None, None) => {}
         }
     }
-    resolve_name_collisions(&mut records, &mut new_conflicts)?;
-    let mut conflicts = local
-        .conflicts
-        .iter()
-        .chain(remote.conflicts.iter())
-        .cloned()
-        .collect::<Vec<_>>();
-    conflicts.append(&mut new_conflicts);
-    let conflicts = canonicalize_conflicts(conflicts)?;
+    let demotions = resolve_name_collisions(&mut records, &mut new_conflicts)?;
+    let conflicts = merge_conflicts(
+        local,
+        remote,
+        &local_records,
+        &remote_records,
+        &records,
+        &demotions,
+        new_conflicts,
+    )?;
     let revision = local
         .revision
         .max(remote.revision)
@@ -59,7 +63,11 @@ pub fn merge_payloads(local: &VaultPayload, remote: &VaultPayload) -> Result<Vau
 fn index_records(payload: &VaultPayload) -> Result<BTreeMap<Uuid, VaultRecord>> {
     let mut records = BTreeMap::new();
     for record in &payload.records {
-        if records.insert(record.id, record.clone()).is_some() {
+        let mut record = record.clone();
+        if record.deleted {
+            record.scrub_secrets();
+        }
+        if records.insert(record.id, record).is_some() {
             return Err(Error::Malformed);
         }
     }
@@ -117,7 +125,7 @@ fn choose_record(left: VaultRecord, right: VaultRecord) -> Result<(VaultRecord, 
 fn resolve_name_collisions(
     records: &mut BTreeMap<Uuid, VaultRecord>,
     conflicts: &mut Vec<Conflict>,
-) -> Result<()> {
+) -> Result<BTreeMap<Uuid, Uuid>> {
     let mut groups = BTreeMap::<(String, String), Vec<Uuid>>::new();
     for record in records.values() {
         if !record.deleted {
@@ -127,6 +135,7 @@ fn resolve_name_collisions(
                 .push(record.id);
         }
     }
+    let mut demotions = BTreeMap::new();
     for ids in groups.into_values() {
         if ids.len() < 2 {
             continue;
@@ -148,6 +157,7 @@ fn resolve_name_collisions(
         });
         let winner_id = ranked[0].1;
         for (_, _, _, loser) in ranked.into_iter().skip(1) {
+            demotions.insert(loser.id, winner_id);
             records.remove(&loser.id);
             conflicts.push(Conflict {
                 record_id: winner_id,
@@ -156,27 +166,240 @@ fn resolve_name_collisions(
             });
         }
     }
+    Ok(demotions)
+}
+
+struct SourcedConflict {
+    conflict: Conflict,
+    local: bool,
+    remote: bool,
+}
+
+fn merge_conflicts(
+    local: &VaultPayload,
+    remote: &VaultPayload,
+    local_records: &BTreeMap<Uuid, VaultRecord>,
+    remote_records: &BTreeMap<Uuid, VaultRecord>,
+    records: &BTreeMap<Uuid, VaultRecord>,
+    demotions: &BTreeMap<Uuid, Uuid>,
+    new_conflicts: Vec<Conflict>,
+) -> Result<Vec<Conflict>> {
+    let mut conflicts = BTreeMap::new();
+    for conflict in local
+        .conflicts
+        .iter()
+        .cloned()
+        .map(|conflict| (conflict, true, false))
+        .chain(
+            remote
+                .conflicts
+                .iter()
+                .cloned()
+                .map(|conflict| (conflict, false, true)),
+        )
+        .chain(
+            new_conflicts
+                .into_iter()
+                .map(|conflict| (conflict, true, true)),
+        )
+    {
+        insert_conflict(
+            &mut conflicts,
+            conflict.0,
+            conflict.1,
+            conflict.2,
+            demotions,
+        )?;
+    }
+    conflicts
+        .into_values()
+        .map(|sourced| {
+            let conflict = sourced.conflict;
+            let current = records.get(&conflict.record_id);
+            if current.is_some_and(|current| {
+                current.deleted
+                    || conflict.competing_record.deleted
+                    || records
+                        .get(&conflict.competing_record.id)
+                        .is_some_and(|competing| competing.deleted)
+            }) {
+                return Ok(None);
+            }
+            let Some(current) = current else {
+                return Err(Error::Malformed);
+            };
+            match conflict.reason {
+                ConflictReason::ConcurrentEdit
+                    if conflict.competing_record.id != conflict.record_id =>
+                {
+                    return Err(Error::Malformed);
+                }
+                ConflictReason::NameCollision
+                    if conflict.competing_record.id == conflict.record_id
+                        || current.project != conflict.competing_record.project
+                        || current.name != conflict.competing_record.name =>
+                {
+                    return Err(Error::Malformed);
+                }
+                _ => {}
+            }
+            let locally_resolved = !sourced.local
+                && side_resolves_conflict(
+                    &conflict,
+                    local_records,
+                    local,
+                    remote_records,
+                    remote,
+                    demotions,
+                );
+            let remotely_resolved = !sourced.remote
+                && side_resolves_conflict(
+                    &conflict,
+                    remote_records,
+                    remote,
+                    local_records,
+                    local,
+                    demotions,
+                );
+            if locally_resolved || remotely_resolved {
+                Ok(None)
+            } else {
+                Ok(Some(conflict))
+            }
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|conflicts| conflicts.into_iter().flatten().collect())
+}
+
+fn side_resolves_conflict(
+    conflict: &Conflict,
+    records: &BTreeMap<Uuid, VaultRecord>,
+    payload: &VaultPayload,
+    source_records: &BTreeMap<Uuid, VaultRecord>,
+    source: &VaultPayload,
+    demotions: &BTreeMap<Uuid, Uuid>,
+) -> bool {
+    if payload.conflicts.iter().any(|candidate| {
+        conflict_key(&reanchor_conflict(candidate.clone(), demotions)) == conflict_key(conflict)
+    }) {
+        return false;
+    }
+    let resolved_history = record_history(records, payload, conflict.record_id);
+    for source_conflict in &source.conflicts {
+        let normalized = reanchor_conflict(source_conflict.clone(), demotions);
+        if conflict_key(&normalized) != conflict_key(conflict) {
+            continue;
+        }
+        let source_history = record_history(source_records, source, source_conflict.record_id);
+        for (record_id, historical) in source_history {
+            let Some(resolved) = resolved_history.get(&record_id) else {
+                continue;
+            };
+            if compare_vclocks(&resolved.vclock, &historical.vclock) == VclockOrder::Dominates
+                && compare_vclocks(&resolved.vclock, &conflict.competing_record.vclock)
+                    == VclockOrder::Dominates
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn record_history<'a>(
+    records: &'a BTreeMap<Uuid, VaultRecord>,
+    payload: &'a VaultPayload,
+    root: Uuid,
+) -> BTreeMap<Uuid, &'a VaultRecord> {
+    let mut history = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![root];
+    while let Some(record_id) = pending.pop() {
+        if !visited.insert(record_id) {
+            continue;
+        }
+        if let Some(record) = records.get(&record_id) {
+            history.insert(record_id, record);
+        }
+        for conflict in &payload.conflicts {
+            if conflict.reason == ConflictReason::NameCollision && conflict.record_id == record_id {
+                pending.push(conflict.competing_record.id);
+                history
+                    .entry(conflict.competing_record.id)
+                    .or_insert(&conflict.competing_record);
+            }
+        }
+    }
+    history
+}
+
+fn insert_conflict(
+    conflicts: &mut BTreeMap<(Uuid, ConflictReason, Uuid), SourcedConflict>,
+    mut conflict: Conflict,
+    local: bool,
+    remote: bool,
+    demotions: &BTreeMap<Uuid, Uuid>,
+) -> Result<()> {
+    conflict = reanchor_conflict(conflict, demotions);
+    if conflict.competing_record.deleted {
+        conflict.competing_record.scrub_secrets();
+    }
+    let key = conflict_key(&conflict);
+    match conflicts.entry(key) {
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            let replace = prefer_conflict_copy(&conflict, &entry.get().conflict)?;
+            let current = entry.get_mut();
+            current.local |= local;
+            current.remote |= remote;
+            if replace {
+                current.conflict = conflict;
+            }
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(SourcedConflict {
+                conflict,
+                local,
+                remote,
+            });
+        }
+    }
     Ok(())
 }
 
-fn canonicalize_conflicts(conflicts: Vec<Conflict>) -> Result<Vec<Conflict>> {
-    let mut keyed = conflicts
-        .into_iter()
-        .map(|conflict| {
-            let bytes = canonical_record_bytes(&conflict.competing_record)?;
-            Ok((conflict.record_id, conflict.reason, bytes, conflict))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    keyed.sort_by(|left, right| {
-        left.0
-            .cmp(&right.0)
-            .then(left.1.cmp(&right.1))
-            .then(left.2.as_slice().cmp(right.2.as_slice()))
-    });
-    keyed.dedup_by(|left, right| {
-        left.0 == right.0 && left.1 == right.1 && left.2.as_slice() == right.2.as_slice()
-    });
-    Ok(keyed.into_iter().map(|entry| entry.3).collect())
+fn reanchor_conflict(mut conflict: Conflict, demotions: &BTreeMap<Uuid, Uuid>) -> Conflict {
+    let original_record_id = conflict.record_id;
+    if let Some(winner_id) = demotions.get(&original_record_id) {
+        conflict.record_id = *winner_id;
+        if conflict.reason == ConflictReason::ConcurrentEdit
+            && conflict.competing_record.id == original_record_id
+        {
+            conflict.competing_record.id = *winner_id;
+        }
+    }
+    conflict
+}
+
+fn conflict_key(conflict: &Conflict) -> (Uuid, ConflictReason, Uuid) {
+    (
+        conflict.record_id,
+        conflict.reason,
+        conflict.competing_record.id,
+    )
+}
+
+fn prefer_conflict_copy(candidate: &Conflict, current: &Conflict) -> Result<bool> {
+    match compare_vclocks(
+        &candidate.competing_record.vclock,
+        &current.competing_record.vclock,
+    ) {
+        VclockOrder::Dominates => Ok(true),
+        VclockOrder::Dominated => Ok(false),
+        VclockOrder::Equal | VclockOrder::Concurrent => {
+            let candidate_bytes = canonical_record_bytes(&candidate.competing_record)?;
+            let current_bytes = canonical_record_bytes(&current.competing_record)?;
+            Ok(candidate_bytes.as_slice() < current_bytes.as_slice())
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -420,7 +643,7 @@ mod tests {
         )]);
         let mut left = base.clone();
         let mut right = base;
-        let competing = record(
+        let mut competing = record(
             "33333333-3333-4333-8333-333333333333",
             "OTHER",
             "conflict",
@@ -428,6 +651,7 @@ mod tests {
             1,
             false,
         );
+        competing.id = Uuid::parse_str(record_id()).unwrap();
         let conflict = Conflict {
             record_id: Uuid::parse_str(record_id()).unwrap(),
             reason: ConflictReason::ConcurrentEdit,

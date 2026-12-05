@@ -52,7 +52,7 @@ fn payload() -> VaultPayload {
     record.id = Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap();
     record.url = Some("https://db.example.test".into());
     record.username = Some("vault-user".into());
-    record.notes = "primary connection".into();
+    record.set_notes("primary connection".into());
     record.vclock.insert(second_device, 8);
     let record_id = record.id;
     payload.records.push(record);
@@ -83,7 +83,7 @@ fn payload() -> VaultPayload {
     competing.id = Uuid::parse_str("66666666-6666-4666-8666-666666666666").unwrap();
     competing.url = Some("postgres://replica/acme".into());
     competing.username = Some("replica-user".into());
-    competing.notes = "concurrent replica".into();
+    competing.set_notes("concurrent replica".into());
     competing.vclock.insert(first_device, 7);
     payload.conflicts.push(Conflict {
         record_id,

@@ -69,12 +69,23 @@ impl Policy {
         now: u64,
     ) -> Result<()> {
         let grant = Grant::new(project, key, ttl_secs, now)?;
-        self.grants.push(grant);
+        self.prune_expired(now);
+        self.insert_grant(grant);
         Ok(())
     }
 
     pub fn add_grant(&mut self, grant: Grant) {
+        self.insert_grant(grant);
+    }
+
+    fn insert_grant(&mut self, grant: Grant) {
+        self.grants
+            .retain(|current| current.project != grant.project || current.key != grant.key);
         self.grants.push(grant);
+    }
+
+    fn prune_expired(&mut self, now: u64) {
+        self.grants.retain(|grant| !grant.is_expired(now));
     }
 
     pub fn revoke(&mut self, project: &str, key: &str) -> bool {
@@ -91,13 +102,14 @@ impl Policy {
             if grant.project != project {
                 continue;
             }
-            saw_project = true;
-            if grant.key != key {
+            if grant.is_expired(now) {
+                if grant.key == key {
+                    saw_expired_key = true;
+                }
                 continue;
             }
-            if grant.is_expired(now) {
-                saw_expired_key = true;
-            } else {
+            saw_project = true;
+            if grant.key == key {
                 return Ok(());
             }
         }
@@ -197,6 +209,56 @@ mod tests {
             Err(Error::ProjectDenied)
         ));
         assert!(policy.authorize_record(&record(), 100).is_ok());
+    }
+
+    #[test]
+    fn exact_grants_refresh_and_insertion_prunes_expired_grants() {
+        let mut policy = Policy::new();
+        policy.grant("acme", "TOKEN", 10, 100).unwrap();
+        policy.grant("acme", "OTHER", 5, 100).unwrap();
+        policy.grant("other", "TOKEN", 5, 100).unwrap();
+        policy.grant("acme", "TOKEN", 20, 106).unwrap();
+        assert_eq!(policy.grants().len(), 1);
+        assert_eq!(policy.grants()[0].expires_at(), 126);
+        assert!(policy.authorize("acme", "TOKEN", 125).is_ok());
+        assert!(matches!(
+            policy.authorize("acme", "TOKEN", 126),
+            Err(Error::GrantExpired)
+        ));
+
+        policy.add_grant(Grant::new("acme", "TOKEN", 50, 100).unwrap());
+        assert_eq!(policy.grants().len(), 1);
+        assert_eq!(policy.grants()[0].expires_at(), 150);
+        policy.add_grant(Grant::new("acme", "TOKEN", 60, 100).unwrap());
+        assert_eq!(policy.grants().len(), 1);
+        assert_eq!(
+            policy
+                .grants()
+                .iter()
+                .filter(|grant| grant.expires_at() == 160)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn expired_unrelated_grants_do_not_establish_project_access() {
+        let mut policy = Policy::new();
+        policy.add_grant(Grant::new("acme", "OTHER", 10, 100).unwrap());
+        assert!(matches!(
+            policy.authorize("acme", "TOKEN", 109),
+            Err(Error::RecordDenied)
+        ));
+        assert!(matches!(
+            policy.authorize("acme", "TOKEN", 110),
+            Err(Error::ProjectDenied)
+        ));
+        policy.add_grant(Grant::new("acme", "TOKEN", 10, 100).unwrap());
+        policy.add_grant(Grant::new("acme", "LIVE", 20, 100).unwrap());
+        assert!(matches!(
+            policy.authorize("acme", "TOKEN", 110),
+            Err(Error::GrantExpired)
+        ));
     }
 
     #[test]
