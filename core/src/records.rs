@@ -11,6 +11,20 @@ use crate::model::{
 };
 use crate::policy::Policy;
 
+pub trait Authorization {
+    fn authorize(&self, project: &str, name: &str, now: u64) -> Result<()>;
+
+    fn authorize_record(&self, record: &VaultRecord, now: u64) -> Result<()> {
+        self.authorize(&record.project, &record.name, now)
+    }
+}
+
+impl Authorization for Policy {
+    fn authorize(&self, project: &str, name: &str, now: u64) -> Result<()> {
+        Policy::authorize(self, project, name, now)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VaultRecords {
     payload: VaultPayload,
@@ -61,7 +75,7 @@ impl VaultRecords {
         &self,
         project: &str,
         name: &str,
-        policy: &Policy,
+        policy: &dyn Authorization,
         now: u64,
     ) -> Result<&VaultRecord> {
         policy.authorize(project, name, now)?;
@@ -72,7 +86,26 @@ impl VaultRecords {
             .ok_or(Error::RecordNotFound)
     }
 
-    pub fn list<'a>(&'a self, project: &str, policy: &Policy, now: u64) -> Vec<&'a VaultRecord> {
+    pub fn get_by_id(
+        &self,
+        record_id: Uuid,
+        policy: &dyn Authorization,
+        now: u64,
+    ) -> Result<&VaultRecord> {
+        let record = self.record(record_id)?;
+        if record.deleted {
+            return Err(Error::RecordNotFound);
+        }
+        policy.authorize_record(record, now)?;
+        Ok(record)
+    }
+
+    pub fn list<'a>(
+        &'a self,
+        project: &str,
+        policy: &dyn Authorization,
+        now: u64,
+    ) -> Vec<&'a VaultRecord> {
         self.payload
             .records
             .iter()
@@ -84,13 +117,35 @@ impl VaultRecords {
             .collect()
     }
 
+    pub fn try_list<'a>(
+        &'a self,
+        project: &str,
+        policy: &dyn Authorization,
+        now: u64,
+    ) -> Result<Vec<&'a VaultRecord>> {
+        let mut listed = Vec::new();
+        for record in self
+            .payload
+            .records
+            .iter()
+            .filter(|record| !record.deleted && record.project == project)
+        {
+            match policy.authorize_record(record, now) {
+                Ok(()) => listed.push(record),
+                Err(Error::GrantExpired | Error::ProjectDenied | Error::RecordDenied) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(listed)
+    }
+
     pub fn set(
         &mut self,
         project: &str,
         name: &str,
         kind: SecretKind,
         value: String,
-        policy: &Policy,
+        policy: &dyn Authorization,
         now: u64,
     ) -> Result<Uuid> {
         self.create(project, name, kind, value, policy, now)
@@ -102,7 +157,7 @@ impl VaultRecords {
         name: &str,
         kind: SecretKind,
         value: String,
-        policy: &Policy,
+        policy: &dyn Authorization,
         now: u64,
     ) -> Result<Uuid> {
         policy.authorize(project, name, now)?;
@@ -139,7 +194,7 @@ impl VaultRecords {
         record_id: Uuid,
         base_revision: u64,
         value: String,
-        policy: &Policy,
+        policy: &dyn Authorization,
         now: u64,
     ) -> Result<()> {
         let current = self.record(record_id)?;
@@ -164,7 +219,7 @@ impl VaultRecords {
         &mut self,
         record_id: Uuid,
         base_revision: u64,
-        policy: &Policy,
+        policy: &dyn Authorization,
         now: u64,
     ) -> Result<()> {
         let current = self.record(record_id)?;
@@ -191,7 +246,7 @@ impl VaultRecords {
         record_id: Uuid,
         reason: ConflictReason,
         competing_record_id: Uuid,
-        policy: &Policy,
+        policy: &dyn Authorization,
         now: u64,
     ) -> Result<()> {
         self.resolve_conflict(
@@ -210,7 +265,7 @@ impl VaultRecords {
         reason: ConflictReason,
         competing_record_id: Uuid,
         resolution: ConflictResolution,
-        policy: &Policy,
+        policy: &dyn Authorization,
         now: u64,
     ) -> Result<()> {
         let conflict = self

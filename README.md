@@ -15,14 +15,15 @@ Implemented in `core`:
 - Hash-chained audit events with chain verification and tamper detection.
 - Exact project/key/TTL grants and secret scrubbing.
 - `zeroize`-backed secret values, redacted record debug output and a macOS core-dump limit helper.
-- Opaque C handles for sealing and opening Rust-owned payloads through hybrid callbacks, with no DEK or plaintext getter.
-- A SwiftPM wrapper that passes fixture-driven seal, open, reopen and software P-256 API tests.
+- Opaque C handles with a fixed broker device identity, trusted authorization, clock, signing and revision callbacks.
+- Authorized record creation, base-revision updates, tombstones, conflict resolution, metadata reads and borrowed secret callbacks. The C ABI has no DEK, CBOR, signing-seed or persistent plaintext getter.
+- A SwiftPM wrapper for record operations and encrypted seal/open round trips, tested with fixture-driven software callbacks.
 
 Not implemented in this slice:
 
 - Secure Enclave, ML-KEM, production P-256 key agreement, Keychain, Touch ID, XPC, a production `KeyProvider`, a passphrase provider or hardware-backed OS integration.
 - CLI, menu bar app, MCP server, browser extension, native messaging host, network transport or cloud sync.
-- Rollback high-water marks, device allowlist persistence, audit anchor storage, recovery export or Windows TPM support.
+- Durable rollback high-water storage, device allowlist persistence, audit anchor storage, recovery export or Windows TPM support.
 
 The software key providers in the test suites exist only to exercise the portable traits. They are not secure storage.
 
@@ -50,6 +51,7 @@ cargo fmt --all --check
 cargo test --workspace --all-targets
 cargo test -p openpass-core --all-targets --features ffi-test-fixtures
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p openpass-core --all-targets --features ffi-test-fixtures -- -D warnings
 cargo build -p openpass-core
 swift test --package-path macos/VaultCoreFFI --arch arm64
 ```

@@ -68,6 +68,67 @@ public protocol WriterTrustStore {
     func publicKey(for writerDeviceID: UUID) throws -> Data?
 }
 
+public enum VaultAuthorizationDecision {
+    case allowed
+    case grantExpired
+    case projectDenied
+    case recordDenied
+}
+
+public protocol VaultAuthorization {
+    func authorize(project: String, name: String, now: UInt64) throws -> VaultAuthorizationDecision
+}
+
+public protocol VaultClock {
+    func now() throws -> UInt64
+}
+
+public protocol VaultWriterSigner {
+    func sign(writerDeviceID: UUID, message: UnsafeRawBufferPointer) throws -> Data
+}
+
+public enum VaultRevisionError: Error {
+    case rollback
+}
+
+public protocol VaultRevisionTracker {
+    func validate(vaultID: UUID, revision: UInt64) throws
+    func advance(vaultID: UUID, revision: UInt64) throws
+}
+
+public enum VaultSecretKind: UInt32 {
+    case env = 0
+    case apiKey = 1
+    case login = 2
+    case note = 3
+}
+
+public enum VaultConflictReason: UInt32 {
+    case concurrentEdit = 0
+    case nameCollision = 1
+}
+
+public enum VaultConflictResolution: UInt32 {
+    case keepCurrent = 0
+    case useCompeting = 1
+}
+
+public struct VaultRecordMutation: Equatable {
+    public let id: UUID
+    public let revision: UInt64
+}
+
+public struct VaultRecordMetadata: Equatable {
+    public let id: UUID
+    public let project: String
+    public let name: String
+    public let kind: VaultSecretKind
+    public let url: String?
+    public let username: String?
+    public let modified: UInt64
+    public let revision: UInt64
+}
+
 public enum VaultCoreError: Error, Equatable {
     case invalidBuffer
     case operation(code: Int32, message: String)
@@ -78,17 +139,36 @@ public final class VaultCore {
     private let bridge: CallbackBridge
 
     public init(
+        deviceID: UUID,
         hybrid: any HybridCryptography,
-        writers: any WriterTrustStore
+        writers: any WriterTrustStore,
+        authorization: any VaultAuthorization,
+        clock: any VaultClock,
+        signer: any VaultWriterSigner,
+        revisions: any VaultRevisionTracker
     ) throws {
-        let bridge = CallbackBridge(hybrid: hybrid, writers: writers)
+        let bridge = CallbackBridge(
+            hybrid: hybrid,
+            writers: writers,
+            authorization: authorization,
+            clock: clock,
+            signer: signer,
+            revisions: revisions
+        )
         var callbacks = OpCallbacks()
         callbacks.context = Unmanaged.passUnretained(bridge).toOpaque()
         callbacks.encapsulate = vaultEncapsulate
         callbacks.decapsulate = vaultDecapsulate
         callbacks.trusted_writer = vaultTrustedWriter
+        callbacks.authorize = vaultAuthorize
+        callbacks.clock = vaultClock
+        callbacks.sign = vaultSign
+        callbacks.validate_revision = vaultValidateRevision
+        callbacks.advance_revision = vaultAdvanceRevision
         var handle: OpaquePointer?
-        try Self.check(op_core_create(callbacks, &handle))
+        try withUUIDBytes(deviceID) { deviceID in
+            try Self.check(op_core_create(deviceID, callbacks, &handle))
+        }
         self.handle = handle
         self.bridge = bridge
     }
@@ -100,28 +180,12 @@ public final class VaultCore {
         }
     }
 
-    public func seal(
-        writerDeviceID: UUID,
-        recipientID: UUID,
-        writerSigningKey: Data
-    ) throws -> Data {
+    public func seal(recipientID: UUID) throws -> Data {
         let handle = try currentHandle()
-        guard writerSigningKey.count == Int(OP_ED25519_SIGNING_KEY_BYTES) else {
-            throw VaultCoreError.invalidBuffer
-        }
         var output = OpBuffer(data: nil, length: 0)
         defer { op_buffer_free(&output) }
-        try withUUIDBytes(writerDeviceID) { writerID in
-            try withUUIDBytes(recipientID) { recipient in
-                try writerSigningKey.withUnsafeBytes { signingKey in
-                    guard let signingKey = signingKey.bindMemory(to: UInt8.self).baseAddress else {
-                        throw VaultCoreError.invalidBuffer
-                    }
-                    try Self.check(
-                        op_core_seal(handle, writerID, recipient, signingKey, &output)
-                    )
-                }
-            }
+        try withUUIDBytes(recipientID) { recipient in
+            try Self.check(op_core_seal(handle, recipient, &output))
         }
         guard let data = output.data, output.length > 0 else {
             throw VaultCoreError.invalidBuffer
@@ -140,6 +204,138 @@ public final class VaultCore {
                     )
                 }
             }
+        }
+    }
+
+    @discardableResult
+    public func createRecord(
+        project: String,
+        name: String,
+        kind: VaultSecretKind,
+        value: String
+    ) throws -> VaultRecordMutation {
+        let handle = try currentHandle()
+        var output = OpRecordMutation()
+        return try withStringBytes(project) { projectPointer, projectLength in
+            try withStringBytes(name) { namePointer, nameLength in
+                try withStringBytes(value) { valuePointer, valueLength in
+                    try Self.check(
+                        op_core_record_create(
+                            handle,
+                            projectPointer,
+                            projectLength,
+                            namePointer,
+                            nameLength,
+                            kind.rawValue,
+                            valuePointer,
+                            valueLength,
+                            &output
+                        )
+                    )
+                    return try mutation(from: output)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    public func updateRecord(
+        id: UUID,
+        baseRevision: UInt64,
+        value: String
+    ) throws -> VaultRecordMutation {
+        let handle = try currentHandle()
+        var output = OpRecordMutation()
+        return try withUUIDBytes(id) { idPointer in
+            try withStringBytes(value) { valuePointer, valueLength in
+                try Self.check(
+                    op_core_record_update(
+                        handle,
+                        idPointer,
+                        baseRevision,
+                        valuePointer,
+                        valueLength,
+                        &output
+                    )
+                )
+                return try mutation(from: output)
+            }
+        }
+    }
+
+    @discardableResult
+    public func deleteRecord(id: UUID, baseRevision: UInt64) throws -> VaultRecordMutation {
+        let handle = try currentHandle()
+        var output = OpRecordMutation()
+        return try withUUIDBytes(id) { idPointer in
+            try Self.check(op_core_record_delete(handle, idPointer, baseRevision, &output))
+            return try mutation(from: output)
+        }
+    }
+
+    @discardableResult
+    public func resolveConflict(
+        recordID: UUID,
+        reason: VaultConflictReason,
+        competingRecordID: UUID,
+        resolution: VaultConflictResolution
+    ) throws -> VaultRecordMutation {
+        let handle = try currentHandle()
+        var output = OpRecordMutation()
+        return try withUUIDBytes(recordID) { idPointer in
+            try withUUIDBytes(competingRecordID) { competingPointer in
+                try Self.check(
+                    op_core_record_resolve(
+                        handle,
+                        idPointer,
+                        reason.rawValue,
+                        competingPointer,
+                        resolution.rawValue,
+                        &output
+                    )
+                )
+                return try mutation(from: output)
+            }
+        }
+    }
+
+    public func recordMetadata(id: UUID) throws -> VaultRecordMetadata {
+        let handle = try currentHandle()
+        var output = OpRecordMetadata()
+        defer { op_record_metadata_free(&output) }
+        return try withUUIDBytes(id) { idPointer in
+            try Self.check(op_core_record_get(handle, idPointer, &output))
+            return try metadata(from: output)
+        }
+    }
+
+    public func listRecords(project: String) throws -> [VaultRecordMetadata] {
+        let handle = try currentHandle()
+        var output = OpRecordList()
+        defer { op_record_list_free(&output) }
+        return try withStringBytes(project) { projectPointer, projectLength in
+            try Self.check(
+                op_core_record_list(handle, projectPointer, projectLength, &output)
+            )
+            if output.length == 0 { return [] }
+            guard let items = output.items else { throw VaultCoreError.invalidBuffer }
+            return try (0..<output.length).map { try metadata(from: items[$0]) }
+        }
+    }
+
+    public func withRecordSecret(
+        id: UUID,
+        _ body: (UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        let handle = try currentHandle()
+        try withoutActuallyEscaping(body) { escapableBody in
+            let access = SecretAccess(escapableBody)
+            let context = Unmanaged.passUnretained(access).toOpaque()
+            let status = withUUIDBytes(id) { idPointer in
+                op_core_with_secret(handle, idPointer, context, vaultSecret)
+            }
+            if let error = access.error { throw error }
+            try Self.check(status)
         }
     }
 
@@ -171,10 +367,34 @@ public final class VaultCore {
 private final class CallbackBridge {
     let hybrid: any HybridCryptography
     let writers: any WriterTrustStore
+    let authorization: any VaultAuthorization
+    let clock: any VaultClock
+    let signer: any VaultWriterSigner
+    let revisions: any VaultRevisionTracker
 
-    init(hybrid: any HybridCryptography, writers: any WriterTrustStore) {
+    init(
+        hybrid: any HybridCryptography,
+        writers: any WriterTrustStore,
+        authorization: any VaultAuthorization,
+        clock: any VaultClock,
+        signer: any VaultWriterSigner,
+        revisions: any VaultRevisionTracker
+    ) {
         self.hybrid = hybrid
         self.writers = writers
+        self.authorization = authorization
+        self.clock = clock
+        self.signer = signer
+        self.revisions = revisions
+    }
+}
+
+private final class SecretAccess {
+    let body: (UnsafeRawBufferPointer) throws -> Void
+    var error: (any Error)?
+
+    init(_ body: @escaping (UnsafeRawBufferPointer) throws -> Void) {
+        self.body = body
     }
 }
 
@@ -193,6 +413,15 @@ private func uuid(from pointer: UnsafePointer<UInt8>?) -> UUID? {
     ))
 }
 
+private func uuid<T>(fromFixedBytes bytes: T) throws -> UUID {
+    try withUnsafeBytes(of: bytes) { rawBytes in
+        guard rawBytes.count == Int(OP_UUID_BYTES),
+              let id = uuid(from: rawBytes.bindMemory(to: UInt8.self).baseAddress)
+        else { throw VaultCoreError.invalidBuffer }
+        return id
+    }
+}
+
 private func withUUIDBytes<Result>(
     _ id: UUID,
     _ body: (UnsafePointer<UInt8>) throws -> Result
@@ -201,6 +430,58 @@ private func withUUIDBytes<Result>(
     return try withUnsafeBytes(of: &value) { bytes in
         try body(bytes.bindMemory(to: UInt8.self).baseAddress!)
     }
+}
+
+private func withStringBytes<Result>(
+    _ value: String,
+    _ body: (UnsafePointer<UInt8>, Int) throws -> Result
+) rethrows -> Result {
+    try value.withCString { string in
+        try body(
+            UnsafeRawPointer(string).assumingMemoryBound(to: UInt8.self),
+            strlen(string)
+        )
+    }
+}
+
+private func string(from pointer: UnsafePointer<UInt8>?, length: Int) -> String? {
+    guard let pointer else { return length == 0 ? "" : nil }
+    return String(decoding: UnsafeBufferPointer(start: pointer, count: length), as: UTF8.self)
+}
+
+private func requiredString(from buffer: OpBuffer) throws -> String {
+    guard let value = string(from: buffer.data, length: buffer.length) else {
+        throw VaultCoreError.invalidBuffer
+    }
+    return value
+}
+
+private func optionalString(from buffer: OpBuffer) throws -> String? {
+    guard buffer.data != nil else {
+        guard buffer.length == 0 else { throw VaultCoreError.invalidBuffer }
+        return nil
+    }
+    return try requiredString(from: buffer)
+}
+
+private func mutation(from output: OpRecordMutation) throws -> VaultRecordMutation {
+    VaultRecordMutation(id: try uuid(fromFixedBytes: output.id), revision: output.revision)
+}
+
+private func metadata(from output: OpRecordMetadata) throws -> VaultRecordMetadata {
+    guard let kind = VaultSecretKind(rawValue: output.kind) else {
+        throw VaultCoreError.invalidBuffer
+    }
+    return VaultRecordMetadata(
+        id: try uuid(fromFixedBytes: output.id),
+        project: try requiredString(from: output.project),
+        name: try requiredString(from: output.name),
+        kind: kind,
+        url: try optionalString(from: output.url),
+        username: try optionalString(from: output.username),
+        modified: output.modified,
+        revision: output.revision
+    )
 }
 
 private func data(from pointer: UnsafePointer<UInt8>?, length: Int) -> Data? {
@@ -293,5 +574,114 @@ private func vaultTrustedWriter(
         return OP_STATUS_OK
     } catch {
         return OP_STATUS_UNTRUSTED_WRITER
+    }
+}
+
+private func vaultAuthorize(
+    context: UnsafeMutableRawPointer?,
+    project: UnsafePointer<UInt8>?,
+    projectLength: Int,
+    name: UnsafePointer<UInt8>?,
+    nameLength: Int,
+    now: UInt64
+) -> OpStatus {
+    guard let bridge = bridge(context),
+          let project = string(from: project, length: projectLength),
+          let name = string(from: name, length: nameLength)
+    else { return OP_STATUS_CALLBACK_FAILED }
+    do {
+        switch try bridge.authorization.authorize(project: project, name: name, now: now) {
+        case .allowed: return OP_STATUS_OK
+        case .grantExpired: return OP_STATUS_GRANT_EXPIRED
+        case .projectDenied: return OP_STATUS_PROJECT_DENIED
+        case .recordDenied: return OP_STATUS_RECORD_DENIED
+        }
+    } catch {
+        return OP_STATUS_CALLBACK_FAILED
+    }
+}
+
+private func vaultClock(context: UnsafeMutableRawPointer?, now: UnsafeMutablePointer<UInt64>?) -> OpStatus {
+    guard let bridge = bridge(context), let now else { return OP_STATUS_CALLBACK_FAILED }
+    do {
+        now.pointee = try bridge.clock.now()
+        return OP_STATUS_OK
+    } catch {
+        return OP_STATUS_CALLBACK_FAILED
+    }
+}
+
+private func vaultSign(
+    context: UnsafeMutableRawPointer?,
+    writerDeviceID: UnsafePointer<UInt8>?,
+    message: UnsafePointer<UInt8>?,
+    messageLength: Int,
+    signature: UnsafeMutablePointer<UInt8>?,
+    signatureLength: Int
+) -> OpStatus {
+    guard let bridge = bridge(context),
+          let writerDeviceID = uuid(from: writerDeviceID),
+          let message
+    else { return OP_STATUS_CALLBACK_FAILED }
+    do {
+        let signatureBytes = try bridge.signer.sign(
+            writerDeviceID: writerDeviceID,
+            message: UnsafeRawBufferPointer(start: message, count: messageLength)
+        )
+        guard copy(signatureBytes, to: signature, length: signatureLength) else {
+            return OP_STATUS_CALLBACK_FAILED
+        }
+        return OP_STATUS_OK
+    } catch {
+        return OP_STATUS_CALLBACK_FAILED
+    }
+}
+
+private func revisionStatus(_ operation: () throws -> Void) -> OpStatus {
+    do {
+        try operation()
+        return OP_STATUS_OK
+    } catch VaultRevisionError.rollback {
+        return OP_STATUS_REVISION_ROLLBACK
+    } catch {
+        return OP_STATUS_CALLBACK_FAILED
+    }
+}
+
+private func vaultValidateRevision(
+    context: UnsafeMutableRawPointer?,
+    vaultID: UnsafePointer<UInt8>?,
+    revision: UInt64
+) -> OpStatus {
+    guard let bridge = bridge(context), let vaultID = uuid(from: vaultID) else {
+        return OP_STATUS_CALLBACK_FAILED
+    }
+    return revisionStatus { try bridge.revisions.validate(vaultID: vaultID, revision: revision) }
+}
+
+private func vaultAdvanceRevision(
+    context: UnsafeMutableRawPointer?,
+    vaultID: UnsafePointer<UInt8>?,
+    revision: UInt64
+) -> OpStatus {
+    guard let bridge = bridge(context), let vaultID = uuid(from: vaultID) else {
+        return OP_STATUS_CALLBACK_FAILED
+    }
+    return revisionStatus { try bridge.revisions.advance(vaultID: vaultID, revision: revision) }
+}
+
+private func vaultSecret(
+    context: UnsafeMutableRawPointer?,
+    value: UnsafePointer<UInt8>?,
+    valueLength: Int
+) -> OpStatus {
+    guard let context else { return OP_STATUS_CALLBACK_FAILED }
+    let access = Unmanaged<SecretAccess>.fromOpaque(context).takeUnretainedValue()
+    do {
+        try access.body(UnsafeRawBufferPointer(start: value, count: valueLength))
+        return OP_STATUS_OK
+    } catch {
+        access.error = error
+        return OP_STATUS_CALLBACK_FAILED
     }
 }

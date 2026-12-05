@@ -31,7 +31,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 - The CBOR payload is encrypted with ChaCha20-Poly1305 under a fresh 32-byte DEK and a fresh 12-byte nonce from the operating system CSPRNG on every seal.
 - A stanza wraps the same DEK for one recipient. The portable core does not implement any recipient provider.
 - The `combine_hybrid_secrets` helper implements the documented SHA3-256 combiner and is covered by a published vector.
-- The C ABI combines callback-produced shared secrets, wraps the DEK in Rust and encodes a bounded hybrid stanza. Swift receives only encrypted envelope bytes, never the DEK, CBOR payload or plaintext record values. The fixture host does not perform real ML-KEM or P-256 key agreement.
+- The C ABI combines callback-produced shared secrets, wraps the DEK in Rust and encodes a bounded hybrid stanza. Sealed envelopes cross the boundary without the DEK or CBOR payload. Metadata reads exclude values, notes and conflict bodies. Only the authorized synchronous secret callback exposes a plaintext value, as borrowed UTF-8 bytes that the host must not retain. The fixture host does not perform real ML-KEM or P-256 key agreement.
 
 ### Parsing and canonicalization
 
@@ -47,7 +47,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 - `disable_core_dumps()` sets the macOS `RLIMIT_CORE` soft and hard limit to zero and is covered by a macOS test.
 - Callback-produced shared secrets occupy fixed-size `Zeroizing` arrays in Rust and are wiped on success and failure paths.
 - C handles reject cross-thread and reentrant operations. Rust catches panics at the C boundary in unwind builds, including the release profile.
-- These measures are best-effort inside the Rust process. They do not cover OS swap, hibernation images, crash reporters, debuggers, memory dumps taken by other processes, or copies made by a host application. Swift `Data` copies of callback secrets are outside Rust's control.
+- These measures are best-effort inside the Rust process. They do not cover OS swap, hibernation images, crash reporters, debuggers, memory dumps taken by other processes, or copies made by a host application. Swift `Data` copies of callback secrets and copies made inside `withRecordSecret` are outside Rust's control.
 
 ### Storage
 
@@ -72,9 +72,18 @@ The test software key providers and Swift callback doubles use deterministic fix
 - `VaultRecords` checks a live exact grant on every single-record read or mutation. Listing filters each record independently and does not turn denial or expiry into a list-wide error.
 - Updates and deletions require the current vault revision as their base, preventing an obsolete snapshot from overwriting a newer mutation in the same owned value. This is optimistic local concurrency control, not protection against replaying an older valid envelope.
 - Conflict selection requires authorization for both sides. Resolution never converts a tombstone into a live record and rejected or repeated resolution leaves the payload unchanged.
+- The C ABI resolves authorization through its narrow `Authorization` trait and host callbacks. Record calls do not accept grants, `Policy`, caller time or caller-selected writer identities. Exact project denial, record denial and expiry remain distinct statuses.
+- The broker device UUID is fixed when the C handle is created. Seals use that identity and an Ed25519 signing callback; no Ed25519 seed crosses the C ABI.
+- Metadata getters and lists include only id, project, name, kind, URL, username, modification time and vault revision. `op_core_with_secret` requires fresh authorization and invokes a synchronous borrowed-byte callback. Invalid UTF-8, reentry and callback failure leave records unchanged.
+- Failed open leaves the previous `VaultRecords` unchanged, including after signature, decode, payload-validation and rollback failures. Create-vault rejects state replacement. Mutation, seal and metadata outputs start empty on every path.
 - Tombstone values are zeroized on deletion and when a payload is adopted by `VaultRecords`. Mutation arithmetic is checked so revision or counter overflow cannot wrap.
 - Scrubbing removes every occurrence of each non-empty supplied secret, choosing the longest match at the earliest position, and ignores empty secrets.
 - The redaction marker is `[REDACTED]`. A secret whose text is itself a substring of that marker is not a supported case.
+
+### Rollback checks
+
+- The C ABI delegates revision validation and advancement to trusted host callbacks. Open runs them only after authenticated payload decoding and before state adoption. Seal validates before encryption and advances only after the complete envelope is encoded.
+- Rejected rollback and failed advancement preserve existing records and produce empty outputs. This does not supply durable revision storage or make a host's storage atomic.
 
 ### Audit
 
@@ -88,7 +97,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 - No Secure Enclave, production ML-KEM-768 or P-256 provider, Data Protection Keychain, Touch ID, `LAContext`, XPC or code-signing boundary. The Swift P-256 probe uses a software key and checks only its X9.63 encoding width.
 - No macOS broker to connect applications to these record operations. Hardware attestation, broker authentication, grant issuance and lifetime management remain host responsibilities and are not established by this core API.
 - No production `KeyProvider`, hardware-backed writer signer, passphrase provider, recovery export, device allowlist persistence or DEK rotation.
-- No rollback high-water mark. An older valid envelope can be replayed if the host does not track one.
+- No durable rollback high-water mark. An older valid envelope can be replayed if the host does not track one, or if the host's validation and advancement are not atomic.
 - No protection against a compromised host, root attacker, malicious provider, debugger, memory scraper, cold-boot attack or side channel.
 - No memory locking, no swap encryption control and no guarantee that every transient copy outside `zeroize` is wiped.
 - No network listener, cloud sync, browser integration or agent gateway.
@@ -104,4 +113,4 @@ The slice relies on the RustCrypto implementations of ChaCha20-Poly1305, Ed25519
 
 ## Development gate
 
-Do not store real credentials in a vault produced by this slice. The missing hardware boundary, production key provider, rollback protection and audit anchoring are release blockers.
+Do not store real credentials in a vault produced by this slice. The missing hardware boundary, production key provider, durable rollback storage, authenticated broker and audit anchoring are release blockers.
