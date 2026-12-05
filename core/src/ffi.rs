@@ -1674,12 +1674,18 @@ pub unsafe extern "C" fn op_browser_candidate_list_free(list: *mut OpBrowserCand
         let mut owned = unsafe { list.replace(OpBrowserCandidateList::empty()) };
         unsafe { op_buffer_free(&mut owned.origin) };
         if !owned.items.is_null() {
-            let items = unsafe { Vec::from_raw_parts(owned.items, owned.length, owned.length) };
-            for mut item in items {
+            for index in 0..owned.length {
+                let item = unsafe { &mut *owned.items.add(index) };
                 unsafe {
                     op_buffer_free(&mut item.name);
                     op_buffer_free(&mut item.username);
                 }
+            }
+            unsafe {
+                drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                    owned.items,
+                    owned.length,
+                )));
             }
         }
     }));

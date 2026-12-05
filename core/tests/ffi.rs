@@ -276,6 +276,67 @@ fn recipient_bytes(recipients: &[Uuid]) -> Vec<u8> {
         .collect()
 }
 
+fn owned_test_buffer(value: &[u8]) -> OpBuffer {
+    let mut bytes = value.to_vec();
+    let buffer = OpBuffer {
+        data: bytes.as_mut_ptr(),
+        length: bytes.len(),
+    };
+    std::mem::forget(bytes);
+    buffer
+}
+
+#[test]
+fn browser_candidate_list_free_uses_exact_slice_layout_after_growth() {
+    let mut items = Vec::with_capacity(1);
+    for index in 0..65u8 {
+        items.push(OpBrowserCandidate {
+            id: [index; 16],
+            name: owned_test_buffer(format!("Login {index}").as_bytes()),
+            username: owned_test_buffer(format!("user-{index}@example.test").as_bytes()),
+        });
+    }
+    assert!(items.capacity() > items.len());
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item.id, [index as u8; 16]);
+        assert_eq!(buffer_text(&item.name), format!("Login {index}"));
+        assert_eq!(
+            buffer_text(&item.username),
+            format!("user-{index}@example.test")
+        );
+    }
+    let mut list = OpBrowserCandidateList {
+        origin: owned_test_buffer(b"https://example.com"),
+        items: items.as_mut_ptr(),
+        length: items.len(),
+    };
+    std::mem::forget(items);
+
+    unsafe { op_browser_candidate_list_free(&mut list) };
+
+    assert!(list.origin.data.is_null());
+    assert_eq!(list.origin.length, 0);
+    assert!(list.items.is_null());
+    assert_eq!(list.length, 0);
+    unsafe { op_browser_candidate_list_free(ptr::null_mut()) };
+}
+
+#[test]
+fn browser_candidate_list_free_preserves_empty_output() {
+    let mut list = OpBrowserCandidateList {
+        origin: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        items: ptr::null_mut(),
+        length: 0,
+    };
+    unsafe { op_browser_candidate_list_free(&mut list) };
+    assert!(list.origin.data.is_null());
+    assert!(list.items.is_null());
+    assert_eq!(list.length, 0);
+}
+
 fn take_buffer(output: &mut OpBuffer) -> Vec<u8> {
     let bytes = if output.data.is_null() {
         Vec::new()
