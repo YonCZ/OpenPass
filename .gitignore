@@ -1,0 +1,10 @@
+.DS_Store
+target/
+.swiftpm/
+.build/
+DerivedData/
+*.xcuserstate
+*.sync-conflict-*
+*.bak.*
+vault.bin
+vault.bin.tmp
