@@ -5,7 +5,7 @@ import VaultProtocol
 var coreLimit = rlimit(rlim_cur: 0, rlim_max: 0)
 setrlimit(RLIMIT_CORE, &coreLimit)
 
-let client = XPCVaultClient()
+let client = XPCVaultClient(role: .mcp)
 let server = MCPServer(client: client)
 
 func writeAll(_ fileDescriptor: Int32, _ data: Data) -> Bool {

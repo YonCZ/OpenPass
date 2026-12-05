@@ -26,6 +26,8 @@ pub enum Error {
     VaultIdMismatch,
     #[error("invalid record")]
     InvalidRecord,
+    #[error("invalid HTTPS origin")]
+    InvalidOrigin,
     #[error("grant expired")]
     GrantExpired,
     #[error("project access denied")]

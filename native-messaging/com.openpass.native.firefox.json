@@ -1,0 +1,9 @@
+{
+  "name": "com.openpass.native",
+  "description": "OpenPass development Native Messaging host",
+  "path": "/Applications/OpenPass.app/Contents/MacOS/VaultNativeHost",
+  "type": "stdio",
+  "allowed_extensions": [
+    "openpass-dev@openpass.local"
+  ]
+}

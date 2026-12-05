@@ -2,25 +2,21 @@
 import VaultCoreFFI
 import VaultProtocol
 
-public struct XPCClientIdentities: Sendable {
+public struct XPCClientIdentity: Sendable {
+    public let role: VaultConnectionRole
     public let requirement: String
 
-    public init(
-        teamID: String,
-        cliBundleID: String,
-        mcpBundleID: String,
-        nativeHostBundleID: String
-    ) throws {
-        for value in [teamID, cliBundleID, mcpBundleID, nativeHostBundleID] {
+    public init(teamID: String, bundleID: String, role: VaultConnectionRole) throws {
+        for value in [teamID, bundleID] {
             guard !value.isEmpty,
                   value.unicodeScalars.allSatisfy({
                       CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-"
                   })
             else { throw IdentityFailure.invalid }
         }
+        self.role = role
         requirement = "anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\" and " +
-            "(identifier \"\(cliBundleID)\" or identifier \"\(mcpBundleID)\" or " +
-            "identifier \"\(nativeHostBundleID)\")"
+            "identifier \"\(bundleID)\""
     }
 
     private struct IdentityFailure: Error {
@@ -43,17 +39,18 @@ extension NSXPCConnection: XPCConnectionManaging {}
 public final class VaultBroker: @unchecked Sendable {
     let grants: ConnectionGrantStore
     let vault: SerializedVault
+    private let clock: any VaultClock
     private let sessionLock = NSLock()
     private var sessions: [UUID: ConnectionSession] = [:]
 
     public init(clock: any VaultClock = SystemVaultClock()) {
-        let grants = ConnectionGrantStore(clock: clock)
-        self.grants = grants
+        self.clock = clock
+        grants = ConnectionGrantStore(clock: clock)
         vault = SerializedVault(grants: grants)
     }
 
-    func makeConnection() -> (VaultConnection, ConnectionSession) {
-        let session = ConnectionSession()
+    func makeConnection(role: VaultConnectionRole = .cli) -> (VaultConnection, ConnectionSession) {
+        let session = ConnectionSession(role: role)
         sessionLock.lock()
         sessions[session.id] = session
         sessionLock.unlock()
@@ -71,7 +68,17 @@ public final class VaultBroker: @unchecked Sendable {
     func lock() -> VaultReply {
         let reply = vault.lock()
         grants.eraseAll()
+        sessionLock.lock()
+        let sessions = Array(self.sessions.values)
+        sessionLock.unlock()
+        for session in sessions {
+            session.clearTickets()
+        }
         return reply
+    }
+
+    func now() -> UInt64? {
+        try? clock.now()
     }
 
     func injectGrant(session: ConnectionSession, project: String, key: String, expiresAt: UInt64) {
@@ -91,7 +98,7 @@ public final class VaultBroker: @unchecked Sendable {
     }
 }
 
-final class VaultConnection: NSObject, VaultServiceProtocol, @unchecked Sendable {
+final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceProtocol, VaultNativeServiceProtocol, @unchecked Sendable {
     private let broker: VaultBroker
     private let session: ConnectionSession
 
@@ -101,7 +108,7 @@ final class VaultConnection: NSObject, VaultServiceProtocol, @unchecked Sendable
     }
 
     func status(reply: @escaping (VaultReply) -> Void) {
-        guard session.isActive else {
+        guard allows([.cli, .mcp]) else {
             reply(VaultReply(status: .denied))
             return
         }
@@ -109,7 +116,7 @@ final class VaultConnection: NSObject, VaultServiceProtocol, @unchecked Sendable
     }
 
     func lock(reply: @escaping (VaultReply) -> Void) {
-        guard session.isActive else {
+        guard allows([.cli, .mcp]) else {
             reply(VaultReply(status: .denied))
             return
         }
@@ -117,7 +124,7 @@ final class VaultConnection: NSObject, VaultServiceProtocol, @unchecked Sendable
     }
 
     func set(_ request: VaultSetRequest, reply: @escaping (VaultReply) -> Void) {
-        guard session.isActive else {
+        guard allows([.cli]) else {
             reply(VaultReply(status: .denied))
             return
         }
@@ -135,7 +142,7 @@ final class VaultConnection: NSObject, VaultServiceProtocol, @unchecked Sendable
     }
 
     func get(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void) {
-        guard session.isActive else {
+        guard allows([.cli]) else {
             reply(VaultReply(status: .denied))
             return
         }
@@ -147,7 +154,7 @@ final class VaultConnection: NSObject, VaultServiceProtocol, @unchecked Sendable
     }
 
     func list(_ request: VaultProjectRequest, reply: @escaping (VaultReply) -> Void) {
-        guard session.isActive else {
+        guard allows([.cli]) else {
             reply(VaultReply(status: .denied))
             return
         }
@@ -159,7 +166,7 @@ final class VaultConnection: NSObject, VaultServiceProtocol, @unchecked Sendable
     }
 
     func remove(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void) {
-        guard session.isActive else {
+        guard allows([.cli]) else {
             reply(VaultReply(status: .denied))
             return
         }
@@ -171,7 +178,7 @@ final class VaultConnection: NSObject, VaultServiceProtocol, @unchecked Sendable
     }
 
     func agent(_ request: VaultAgentRequest, reply: @escaping (VaultAgentReply) -> Void) {
-        guard session.isActive else {
+        guard allows([.mcp]) else {
             reply(VaultAgentReply(status: .denied))
             return
         }
@@ -181,22 +188,46 @@ final class VaultConnection: NSObject, VaultServiceProtocol, @unchecked Sendable
         }
         reply(broker.vault.agent(session: session, request: request))
     }
+
+    func candidates(_ request: VaultOriginRequest, reply: @escaping (VaultCandidatesReply) -> Void) {
+        guard allows([.native]) else {
+            reply(VaultCandidatesReply(status: .denied))
+            return
+        }
+        if let failure = request.validationFailure() {
+            reply(VaultCandidatesReply(status: failure))
+            return
+        }
+        reply(broker.vault.candidates(session: session, broker: broker, origin: request.origin))
+    }
+
+    func selectedLogin(_ request: VaultSelectionRequest, reply: @escaping (VaultSelectedLoginReply) -> Void) {
+        guard allows([.native]) else {
+            reply(VaultSelectedLoginReply(status: .denied))
+            return
+        }
+        reply(broker.vault.selectedLogin(session: session, broker: broker, request: request))
+    }
+
+    private func allows(_ roles: [VaultConnectionRole]) -> Bool {
+        session.isActive && roles.contains(session.role)
+    }
 }
 
 final class ConnectionAdmission {
-    let identities: XPCClientIdentities
+    let identity: XPCClientIdentity
     let broker: VaultBroker
 
-    init(identities: XPCClientIdentities, broker: VaultBroker) {
-        self.identities = identities
+    init(identity: XPCClientIdentity, broker: VaultBroker) {
+        self.identity = identity
         self.broker = broker
     }
 
     @discardableResult
     func accept(_ connection: any XPCConnectionManaging) -> ConnectionSession {
-        connection.setCodeSigningRequirement(identities.requirement)
-        let (service, session) = broker.makeConnection()
-        connection.exportedInterface = VaultWireInterface.make()
+        connection.setCodeSigningRequirement(identity.requirement)
+        let (service, session) = broker.makeConnection(role: identity.role)
+        connection.exportedInterface = VaultWireInterface.make(role: identity.role)
         connection.exportedObject = service
         connection.interruptionHandler = { [broker, session] in
             broker.end(session)
@@ -212,8 +243,8 @@ final class ConnectionAdmission {
 public final class VaultListenerDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     private let admission: ConnectionAdmission
 
-    public init(broker: VaultBroker, identities: XPCClientIdentities) {
-        admission = ConnectionAdmission(identities: identities, broker: broker)
+    public init(broker: VaultBroker, identity: XPCClientIdentity) {
+        admission = ConnectionAdmission(identity: identity, broker: broker)
     }
 
     public func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {

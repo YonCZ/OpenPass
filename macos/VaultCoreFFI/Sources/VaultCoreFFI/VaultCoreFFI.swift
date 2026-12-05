@@ -170,6 +170,28 @@ public struct VaultRecordMetadata: Equatable {
     public let revision: UInt64
 }
 
+public struct VaultBrowserCandidate: Equatable, Sendable {
+    public let id: UUID
+    public let name: String
+    public let username: String
+
+    public init(id: UUID, name: String, username: String) {
+        self.id = id
+        self.name = name
+        self.username = username
+    }
+}
+
+public struct VaultBrowserCandidateSet: Equatable, Sendable {
+    public let origin: String
+    public let candidates: [VaultBrowserCandidate]
+
+    public init(origin: String, candidates: [VaultBrowserCandidate]) {
+        self.origin = origin
+        self.candidates = candidates
+    }
+}
+
 public struct VaultAgentResponse: Equatable, Sendable {
     public let status: UInt16
     public let body: String
@@ -435,6 +457,70 @@ public final class VaultCore {
             if output.length == 0 { return [] }
             guard let items = output.items else { throw VaultCoreError.invalidBuffer }
             return try (0..<output.length).map { try metadata(from: items[$0]) }
+        }
+    }
+
+    public func browserCandidates(origin: String) throws -> VaultBrowserCandidateSet {
+        let handle = try currentHandle()
+        var output = OpBrowserCandidateList()
+        defer { op_browser_candidate_list_free(&output) }
+        try withStringBytes(origin) { originPointer, originLength in
+            try Self.check(op_core_browser_candidates(handle, originPointer, originLength, &output))
+        }
+        guard output.length <= 64 else { throw VaultCoreError.invalidBuffer }
+        let canonicalOrigin = try requiredString(from: output.origin)
+        if output.length == 0 {
+            return VaultBrowserCandidateSet(origin: canonicalOrigin, candidates: [])
+        }
+        guard let items = output.items else { throw VaultCoreError.invalidBuffer }
+        let candidates = try (0..<output.length).map { index in
+            let item = items[index]
+            guard item.name.length <= 1_024, item.username.length <= 1_024 else {
+                throw VaultCoreError.invalidBuffer
+            }
+            return VaultBrowserCandidate(
+                id: try uuid(fromFixedBytes: item.id),
+                name: try requiredString(from: item.name),
+                username: try requiredString(from: item.username)
+            )
+        }
+        return VaultBrowserCandidateSet(origin: canonicalOrigin, candidates: candidates)
+    }
+
+    public func withSelectedLogin(
+        id: UUID,
+        candidateIDs: Set<UUID>,
+        origin: String,
+        _ body: (UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        let handle = try currentHandle()
+        guard !candidateIDs.isEmpty, candidateIDs.count <= 64, candidateIDs.contains(id) else {
+            throw VaultCoreError.operation(code: OP_STATUS_RECORD_DENIED, message: "record access denied")
+        }
+        let ids = candidateIDs.sorted { $0.uuidString < $1.uuidString }.flatMap { candidateID in
+            withUnsafeBytes(of: candidateID.uuid) { Array($0) }
+        }
+        try withoutActuallyEscaping(body) { escapableBody in
+            let access = SecretAccess(escapableBody)
+            let context = Unmanaged.passUnretained(access).toOpaque()
+            let status = withStringBytes(origin) { originPointer, originLength in
+                withUUIDBytes(id) { idPointer in
+                    ids.withUnsafeBytes { idBytes in
+                        op_core_browser_selected_login(
+                            handle,
+                            idBytes.bindMemory(to: UInt8.self).baseAddress,
+                            candidateIDs.count,
+                            originPointer,
+                            originLength,
+                            idPointer,
+                            context,
+                            vaultSecret
+                        )
+                    }
+                }
+            }
+            if let error = access.error { throw error }
+            try Self.check(status)
         }
     }
 

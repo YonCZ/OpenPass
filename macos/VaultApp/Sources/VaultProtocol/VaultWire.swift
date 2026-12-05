@@ -10,6 +10,9 @@ public enum VaultWireLimits {
     public static let agentArgumentNameUTF8Bytes = 64
     public static let agentArgumentValueUTF8Bytes = 1_024
     public static let agentBodyBytes = 64 * 1_024
+    public static let browserOriginUTF8Bytes = 2_048
+    public static let browserCandidateCount = 64
+    public static let browserMetadataUTF8Bytes = 1_024
 }
 
 @objc(VaultWireStatus)
@@ -527,54 +530,291 @@ public final class VaultAgentReply: NSObject, NSSecureCoding, @unchecked Sendabl
     public override var debugDescription: String { "VaultAgentReply" }
 }
 
-@objc(VaultServiceProtocol)
-public protocol VaultServiceProtocol {
+public enum VaultConnectionRole: String, Sendable {
+    case cli
+    case mcp
+    case native
+
+    public var machServiceName: String {
+        "com.openpass.broker.\(rawValue)"
+    }
+}
+
+@objc(VaultOriginRequest)
+public final class VaultOriginRequest: NSObject, NSSecureCoding, @unchecked Sendable {
+    public static var supportsSecureCoding: Bool { true }
+    public let origin: String
+
+    public init(origin: String) {
+        self.origin = origin
+    }
+
+    public required init?(coder: NSCoder) {
+        guard let origin = coder.decodeObject(of: NSString.self, forKey: "origin") else { return nil }
+        self.origin = origin as String
+    }
+
+    public func encode(with coder: NSCoder) {
+        coder.encode(origin as NSString, forKey: "origin")
+    }
+
+    public func validationFailure() -> VaultWireStatus? {
+        if origin.utf8.count > VaultWireLimits.browserOriginUTF8Bytes { return .limitExceeded }
+        return origin.isEmpty ? .invalidRequest : nil
+    }
+
+    public override var description: String { "VaultOriginRequest" }
+    public override var debugDescription: String { "VaultOriginRequest" }
+}
+
+@objc(VaultBrowserCandidate)
+public final class VaultBrowserCandidate: NSObject, NSSecureCoding, @unchecked Sendable {
+    public static var supportsSecureCoding: Bool { true }
+    public let ticket: UUID
+    public let id: UUID
+    public let name: String
+    public let username: String
+
+    public init(ticket: UUID, id: UUID, name: String, username: String) {
+        self.ticket = ticket
+        self.id = id
+        self.name = name
+        self.username = username
+    }
+
+    public required init?(coder: NSCoder) {
+        guard let ticket = coder.decodeObject(of: NSUUID.self, forKey: "ticket"),
+              let id = coder.decodeObject(of: NSUUID.self, forKey: "id"),
+              let rawName = coder.decodeObject(of: NSString.self, forKey: "name"),
+              let rawUsername = coder.decodeObject(of: NSString.self, forKey: "username"),
+              let name = rawName as String?,
+              let username = rawUsername as String?
+        else { return nil }
+        self.ticket = ticket as UUID
+        self.id = id as UUID
+        self.name = name
+        self.username = username
+    }
+
+    public func encode(with coder: NSCoder) {
+        coder.encode(ticket as NSUUID, forKey: "ticket")
+        coder.encode(id as NSUUID, forKey: "id")
+        coder.encode(name as NSString, forKey: "name")
+        coder.encode(username as NSString, forKey: "username")
+    }
+
+    public func validationFailure() -> VaultWireStatus? {
+        if name.utf8.count > VaultWireLimits.browserMetadataUTF8Bytes ||
+            username.utf8.count > VaultWireLimits.browserMetadataUTF8Bytes {
+            return .limitExceeded
+        }
+        return name.isEmpty ? .invalidRequest : nil
+    }
+
+    public override var description: String { "VaultBrowserCandidate" }
+    public override var debugDescription: String { "VaultBrowserCandidate" }
+}
+
+@objc(VaultCandidatesReply)
+public final class VaultCandidatesReply: NSObject, NSSecureCoding, @unchecked Sendable {
+    public static var supportsSecureCoding: Bool { true }
+    public let statusRaw: Int32
+    public let candidates: [VaultBrowserCandidate]
+    private let substitutedCandidates: NSArray?
+
+    public var status: VaultWireStatus? {
+        VaultWireStatus(rawValue: statusRaw)
+    }
+
+    public init(status: VaultWireStatus, candidates: [VaultBrowserCandidate] = []) {
+        statusRaw = status.rawValue
+        self.candidates = candidates
+        substitutedCandidates = nil
+    }
+
+    init(statusRaw: Int32, candidateObjects: NSArray) {
+        self.statusRaw = statusRaw
+        candidates = candidateObjects.compactMap { $0 as? VaultBrowserCandidate }
+        substitutedCandidates = candidateObjects
+    }
+
+    public required init?(coder: NSCoder) {
+        statusRaw = coder.decodeInt32(forKey: "status")
+        guard let rawCandidates = coder.decodeObject(
+            of: [NSArray.self, VaultBrowserCandidate.self, NSUUID.self, NSString.self],
+            forKey: "candidates"
+        ) as? NSArray, !(rawCandidates is NSMutableArray) else { return nil }
+        var decoded: [VaultBrowserCandidate] = []
+        for case let item as VaultBrowserCandidate in rawCandidates {
+            decoded.append(item)
+        }
+        guard decoded.count == rawCandidates.count else { return nil }
+        candidates = decoded
+        substitutedCandidates = rawCandidates
+    }
+
+    public func encode(with coder: NSCoder) {
+        coder.encode(statusRaw, forKey: "status")
+        coder.encode(candidates as NSArray, forKey: "candidates")
+    }
+
+    public func validationFailure() -> VaultWireStatus? {
+        guard status != nil, substitutedCandidates == nil || !(substitutedCandidates is NSMutableArray) else {
+            return .invalidRequest
+        }
+        if candidates.count > VaultWireLimits.browserCandidateCount { return .limitExceeded }
+        if status != .ok && !candidates.isEmpty { return .invalidRequest }
+        for item in candidates {
+            if type(of: item) !== VaultBrowserCandidate.self { return .invalidRequest }
+            if let failure = item.validationFailure() { return failure }
+        }
+        return nil
+    }
+
+    public override var description: String { "VaultCandidatesReply" }
+    public override var debugDescription: String { "VaultCandidatesReply" }
+}
+
+@objc(VaultSelectionRequest)
+public final class VaultSelectionRequest: NSObject, NSSecureCoding, @unchecked Sendable {
+    public static var supportsSecureCoding: Bool { true }
+    public let ticket: UUID
+    public let id: UUID
+
+    public init(ticket: UUID, id: UUID) {
+        self.ticket = ticket
+        self.id = id
+    }
+
+    public required init?(coder: NSCoder) {
+        guard let ticket = coder.decodeObject(of: NSUUID.self, forKey: "ticket"),
+              let id = coder.decodeObject(of: NSUUID.self, forKey: "id")
+        else { return nil }
+        self.ticket = ticket as UUID
+        self.id = id as UUID
+    }
+
+    public func encode(with coder: NSCoder) {
+        coder.encode(ticket as NSUUID, forKey: "ticket")
+        coder.encode(id as NSUUID, forKey: "id")
+    }
+
+    public func validationFailure() -> VaultWireStatus? { nil }
+
+    public override var description: String { "VaultSelectionRequest" }
+    public override var debugDescription: String { "VaultSelectionRequest" }
+}
+
+@objc(VaultSelectedLoginReply)
+public final class VaultSelectedLoginReply: NSObject, NSSecureCoding, @unchecked Sendable {
+    public static var supportsSecureCoding: Bool { true }
+    public let statusRaw: Int32
+    public let password: Data?
+
+    public var status: VaultWireStatus? {
+        VaultWireStatus(rawValue: statusRaw)
+    }
+
+    public init(status: VaultWireStatus, password: Data? = nil) {
+        statusRaw = status.rawValue
+        self.password = password
+    }
+
+    public required init?(coder: NSCoder) {
+        statusRaw = coder.decodeInt32(forKey: "status")
+        if let value = coder.decodeObject(of: NSData.self, forKey: "password") {
+            password = Data(bytes: value.bytes, count: value.length)
+        } else {
+            if coder.containsValue(forKey: "password") { return nil }
+            password = nil
+        }
+    }
+
+    public func encode(with coder: NSCoder) {
+        coder.encode(statusRaw, forKey: "status")
+        if let password { coder.encode(password as NSData, forKey: "password") }
+    }
+
+    public func validationFailure() -> VaultWireStatus? {
+        guard status != nil else { return .invalidRequest }
+        if (password?.count ?? 0) > VaultWireLimits.secretBytes { return .limitExceeded }
+        if status == .ok {
+            guard let password, String(data: password, encoding: .utf8) != nil else {
+                return .invalidRequest
+            }
+            return nil
+        }
+        return password == nil ? nil : .invalidRequest
+    }
+
+    public override var description: String { "VaultSelectedLoginReply" }
+    public override var debugDescription: String { "VaultSelectedLoginReply" }
+}
+
+@objc(VaultCLIServiceProtocol)
+public protocol VaultCLIServiceProtocol {
     func status(reply: @escaping (VaultReply) -> Void)
     func lock(reply: @escaping (VaultReply) -> Void)
     func set(_ request: VaultSetRequest, reply: @escaping (VaultReply) -> Void)
     func get(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void)
     func list(_ request: VaultProjectRequest, reply: @escaping (VaultReply) -> Void)
     func remove(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void)
+}
+
+@objc(VaultMCPServiceProtocol)
+public protocol VaultMCPServiceProtocol {
+    func status(reply: @escaping (VaultReply) -> Void)
+    func lock(reply: @escaping (VaultReply) -> Void)
     func agent(_ request: VaultAgentRequest, reply: @escaping (VaultAgentReply) -> Void)
+}
+
+@objc(VaultNativeServiceProtocol)
+public protocol VaultNativeServiceProtocol {
+    func candidates(_ request: VaultOriginRequest, reply: @escaping (VaultCandidatesReply) -> Void)
+    func selectedLogin(_ request: VaultSelectionRequest, reply: @escaping (VaultSelectedLoginReply) -> Void)
 }
 
 private func wireClasses(_ classes: [AnyClass]) -> Set<AnyHashable> {
     NSSet(array: classes) as! Set<AnyHashable>
 }
 
+private func vaultReplyClasses() -> Set<AnyHashable> {
+    wireClasses([
+        VaultReply.self, VaultMutation.self, VaultMetadata.self, NSArray.self,
+        NSData.self, NSString.self, NSUUID.self
+    ])
+}
+
 public enum VaultWireInterface {
-    public static func make() -> NSXPCInterface {
-        let interface = NSXPCInterface(with: VaultServiceProtocol.self)
-        for selector in [
-            #selector(VaultServiceProtocol.set(_:reply:)),
-            #selector(VaultServiceProtocol.get(_:reply:)),
-            #selector(VaultServiceProtocol.list(_:reply:)),
-            #selector(VaultServiceProtocol.remove(_:reply:))
-        ] {
-            interface.setClasses(
-                wireClasses([VaultReply.self, VaultMutation.self, VaultMetadata.self, NSArray.self, NSData.self, NSString.self, NSUUID.self]),
-                for: selector,
-                argumentIndex: 0,
-                ofReply: true
-            )
+    public static func make(role: VaultConnectionRole = .cli) -> NSXPCInterface {
+        switch role {
+        case .cli: makeCLI()
+        case .mcp: makeMCP()
+        case .native: makeNative()
         }
-        for selector in [#selector(VaultServiceProtocol.status(reply:)), #selector(VaultServiceProtocol.lock(reply:))] {
-            interface.setClasses(
-                wireClasses([VaultReply.self, VaultMutation.self, VaultMetadata.self, NSArray.self, NSData.self, NSString.self, NSUUID.self]),
-                for: selector,
-                argumentIndex: 0,
-                ofReply: true
-            )
+    }
+
+    private static func makeCLI() -> NSXPCInterface {
+        let interface = NSXPCInterface(with: VaultCLIServiceProtocol.self)
+        for selector in [
+            #selector(VaultCLIServiceProtocol.status(reply:)),
+            #selector(VaultCLIServiceProtocol.lock(reply:)),
+            #selector(VaultCLIServiceProtocol.set(_:reply:)),
+            #selector(VaultCLIServiceProtocol.get(_:reply:)),
+            #selector(VaultCLIServiceProtocol.list(_:reply:)),
+            #selector(VaultCLIServiceProtocol.remove(_:reply:))
+        ] {
+            interface.setClasses(vaultReplyClasses(), for: selector, argumentIndex: 0, ofReply: true)
         }
         interface.setClasses(
             wireClasses([VaultSetRequest.self, NSString.self, NSData.self]),
-            for: #selector(VaultServiceProtocol.set(_:reply:)),
+            for: #selector(VaultCLIServiceProtocol.set(_:reply:)),
             argumentIndex: 0,
             ofReply: false
         )
         for selector in [
-            #selector(VaultServiceProtocol.get(_:reply:)),
-            #selector(VaultServiceProtocol.remove(_:reply:))
+            #selector(VaultCLIServiceProtocol.get(_:reply:)),
+            #selector(VaultCLIServiceProtocol.remove(_:reply:))
         ] {
             interface.setClasses(
                 wireClasses([VaultKeyRequest.self, NSString.self]),
@@ -585,19 +825,62 @@ public enum VaultWireInterface {
         }
         interface.setClasses(
             wireClasses([VaultProjectRequest.self, NSString.self]),
-            for: #selector(VaultServiceProtocol.list(_:reply:)),
+            for: #selector(VaultCLIServiceProtocol.list(_:reply:)),
             argumentIndex: 0,
             ofReply: false
         )
+        return interface
+    }
+
+    private static func makeMCP() -> NSXPCInterface {
+        let interface = NSXPCInterface(with: VaultMCPServiceProtocol.self)
+        for selector in [
+            #selector(VaultMCPServiceProtocol.status(reply:)),
+            #selector(VaultMCPServiceProtocol.lock(reply:))
+        ] {
+            interface.setClasses(vaultReplyClasses(), for: selector, argumentIndex: 0, ofReply: true)
+        }
         interface.setClasses(
             wireClasses([VaultAgentRequest.self, NSDictionary.self, NSString.self, NSData.self]),
-            for: #selector(VaultServiceProtocol.agent(_:reply:)),
+            for: #selector(VaultMCPServiceProtocol.agent(_:reply:)),
             argumentIndex: 0,
             ofReply: false
         )
         interface.setClasses(
             wireClasses([VaultAgentReply.self, NSString.self]),
-            for: #selector(VaultServiceProtocol.agent(_:reply:)),
+            for: #selector(VaultMCPServiceProtocol.agent(_:reply:)),
+            argumentIndex: 0,
+            ofReply: true
+        )
+        return interface
+    }
+
+    private static func makeNative() -> NSXPCInterface {
+        let interface = NSXPCInterface(with: VaultNativeServiceProtocol.self)
+        interface.setClasses(
+            wireClasses([VaultOriginRequest.self, NSString.self]),
+            for: #selector(VaultNativeServiceProtocol.candidates(_:reply:)),
+            argumentIndex: 0,
+            ofReply: false
+        )
+        interface.setClasses(
+            wireClasses([
+                VaultCandidatesReply.self, VaultBrowserCandidate.self, NSArray.self,
+                NSString.self, NSUUID.self
+            ]),
+            for: #selector(VaultNativeServiceProtocol.candidates(_:reply:)),
+            argumentIndex: 0,
+            ofReply: true
+        )
+        interface.setClasses(
+            wireClasses([VaultSelectionRequest.self, NSUUID.self]),
+            for: #selector(VaultNativeServiceProtocol.selectedLogin(_:reply:)),
+            argumentIndex: 0,
+            ofReply: false
+        )
+        interface.setClasses(
+            wireClasses([VaultSelectedLoginReply.self, NSData.self]),
+            for: #selector(VaultNativeServiceProtocol.selectedLogin(_:reply:)),
             argumentIndex: 0,
             ofReply: true
         )

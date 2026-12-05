@@ -21,12 +21,13 @@ Implemented in `core`:
 - Opaque C handles with a fixed broker device identity, trusted authorization, clock, signing and revision callbacks.
 - Authorized record creation, base-revision updates, tombstones, conflict resolution, metadata reads and borrowed secret callbacks. The C ABI has no DEK, CBOR, signing-seed or persistent plaintext getter.
 - A SwiftPM wrapper for record operations, encrypted seal/open round trips, per-recipient providers and encrypted merge, tested with fixture-driven software callbacks.
-- A tested Mach-XPC protocol, serialized broker core with connection-scoped grants, and thin `vault` CLI with stdin/no-echo secret input. The signed host and production unlock flow remain absent.
+- Role-scoped Mach-XPC protocols, a serialized broker core with connection-scoped grants, a thin `vault` CLI with stdin/no-echo secret input, and a stdio MCP server. The signed broker host and production unlock flow remain absent.
+- Exact-origin Rust browser candidates and selected-login revalidation, expiring single-use native session tickets, a bounded Native Messaging host, and a plain MV3 extension with two explicit user actions. These are development fixtures with no signed host registration or production grant UI.
 
 Not implemented in this slice:
 
 - Secure Enclave, ML-KEM, production P-256 key agreement, Touch ID, a production daily-unlock `KeyProvider` or hardware-backed OS integration.
-- A signed XPC application host, GUI grant minting, menu bar app, MCP server, browser extension or native messaging host.
+- A signed XPC application host, GUI grant minting, menu bar app, browser host registration, and production browser packaging.
 - Device add and remove commands, fresh-auth device pairing, sync transport, service discovery, `vault.lock` and automatic sync.
 - Signed-host verification of Data Protection Keychain access groups and rollback storage. Device provisioning, audit anchor storage and Windows TPM support are also missing. GUI recovery remains blocked until export and import require fresh interactive authentication.
 
@@ -47,7 +48,10 @@ docs/FORMAT.md         implemented wire format
 docs/FFI.md            C ABI, callbacks, ownership and build commands
 docs/RECOVERY.md       offline recovery format usage and restore requirements
 docs/MACOS_KEYCHAIN.md Keychain adapters and signed-host limits
-docs/MACOS_XPC_CLI.md  transport, CLI boundaries and signed-host limitations
+docs/MACOS_XPC_CLI.md  role-specific transport and signed-host limitations
+docs/NATIVE_BROWSER.md  browser message rules and signed installation requirements
+extension/             dependency-free MV3 browser extension and static visual fixture
+native-messaging/      exact-identity Chromium and Firefox sample manifests
 docs/AGENT_HTTP.md     typed HTTP execution, validation, scrubbing and adapter limits
 docs/THREAT_MODEL.md   implemented guarantees and boundaries
 ```
@@ -62,7 +66,9 @@ cargo test --workspace --all-targets
 cargo test -p openpass-core --all-targets --features ffi-test-fixtures
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p openpass-core --all-targets --features ffi-test-fixtures -- -D warnings
-cargo build -p openpass-core
+cargo build -p openpass-core --features ffi-test-fixtures
 swift test --package-path macos/VaultCoreFFI --arch arm64
 swift test --package-path macos/VaultApp --arch arm64
+node --test extension/tests/*.test.js
+cargo build -p openpass-core
 ```

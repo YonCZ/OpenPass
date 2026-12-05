@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenPass</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="brand">
+    <img class="mark" src="assets/openpass-keyway.svg" alt="" width="36" height="36">
+    <img class="wordmark" src="assets/openpass-wordmark-twotone.svg" alt="OpenPass" width="126" height="36">
+  </header>
+  <main>
+    <p id="origin" class="origin" hidden></p>
+    <h1 id="status-title" class="status-title" tabindex="-1">Checking this site</h1>
+    <p id="status-detail" class="status-detail">Looking for accounts you granted to OpenPass.</p>
+    <div id="progress" class="progress" role="status" aria-label="Loading account candidates"><span></span></div>
+    <ul id="candidates" class="candidates" aria-label="Matching accounts" hidden></ul>
+    <button id="retry" class="retry" type="button" hidden>Check again</button>
+  </main>
+  <footer>Select an account to fill this tab.</footer>
+  <script src="popup.js"></script>
+</body>
+</html>

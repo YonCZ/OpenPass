@@ -135,6 +135,13 @@ public protocol VaultServing {
     func updateRecord(id: UUID, baseRevision: UInt64, value: String) throws -> VaultRecordMutation
     func deleteRecord(id: UUID, baseRevision: UInt64) throws -> VaultRecordMutation
     func listRecords(project: String) throws -> [VaultRecordMetadata]
+    func browserCandidates(origin: String) throws -> VaultBrowserCandidateSet
+    func withSelectedLogin(
+        id: UUID,
+        candidateIDs: Set<UUID>,
+        origin: String,
+        _ body: (UnsafeRawBufferPointer) throws -> Void
+    ) throws
     func withRecordSecret(id: UUID, _ body: (UnsafeRawBufferPointer) throws -> Void) throws
     func commit() throws
     func merge(_ envelope: Data, vaultID: UUID) throws -> Data
@@ -190,6 +197,19 @@ public final class CoreVaultServing: VaultServing {
 
     public func listRecords(project: String) throws -> [VaultRecordMetadata] {
         try core.listRecords(project: project)
+    }
+
+    public func browserCandidates(origin: String) throws -> VaultBrowserCandidateSet {
+        try core.browserCandidates(origin: origin)
+    }
+
+    public func withSelectedLogin(
+        id: UUID,
+        candidateIDs: Set<UUID>,
+        origin: String,
+        _ body: (UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        try core.withSelectedLogin(id: id, candidateIDs: candidateIDs, origin: origin, body)
     }
 
     public func withRecordSecret(
@@ -482,6 +502,86 @@ public final class SerializedVault: @unchecked Sendable {
                 return VaultReply(status: .unavailable)
             } catch {
                 return Self.reply(for: error)
+            }
+        }
+    }
+
+    func candidates(
+        session: ConnectionSession,
+        broker: VaultBroker,
+        origin: String
+    ) -> VaultCandidatesReply {
+        executor.sync { [self] in
+            guard let core = usableCore(session) else {
+                return VaultCandidatesReply(status: stateReply().status ?? .denied)
+            }
+            authorization.scope(to: session.id)
+            defer { authorization.clearScope() }
+            do {
+                let result = try core.browserCandidates(origin: origin)
+                guard result.candidates.count <= VaultWireLimits.browserCandidateCount,
+                      let now = broker.now(),
+                      let ticket = session.issue(
+                          origin: result.origin,
+                          candidateIDs: Set(result.candidates.map(\.id)),
+                          now: now
+                      ), session.isActive else {
+                    return VaultCandidatesReply(status: .denied)
+                }
+                let candidates = result.candidates.map {
+                    VaultProtocol.VaultBrowserCandidate(
+                        ticket: ticket,
+                        id: $0.id,
+                        name: $0.name,
+                        username: $0.username
+                    )
+                }
+                let reply = VaultCandidatesReply(status: .ok, candidates: candidates)
+                guard reply.validationFailure() == nil else {
+                    return VaultCandidatesReply(status: .limitExceeded)
+                }
+                return reply
+            } catch {
+                return VaultCandidatesReply(status: Self.reply(for: error).status ?? .denied)
+            }
+        }
+    }
+
+    func selectedLogin(
+        session: ConnectionSession,
+        broker: VaultBroker,
+        request: VaultSelectionRequest
+    ) -> VaultSelectedLoginReply {
+        executor.sync { [self] in
+            guard let core = usableCore(session),
+                  let now = broker.now(),
+                  let selection = session.consume(ticket: request.ticket, id: request.id, now: now) else {
+                return VaultSelectedLoginReply(status: state == .ready ? .denied : stateReply().status ?? .denied)
+            }
+            authorization.scope(to: session.id)
+            defer { authorization.clearScope() }
+            do {
+                var password: Data?
+                try core.withSelectedLogin(
+                    id: request.id,
+                    candidateIDs: selection.candidateIDs,
+                    origin: selection.origin
+                ) { bytes in
+                    guard bytes.count <= VaultWireLimits.secretBytes else { throw InputFailure.limit }
+                    let data = Data(bytes)
+                    guard String(data: data, encoding: .utf8) != nil else { throw InputFailure.invalid }
+                    password = data
+                }
+                guard session.isActive, let password else {
+                    return VaultSelectedLoginReply(status: .denied)
+                }
+                return VaultSelectedLoginReply(status: .ok, password: password)
+            } catch InputFailure.limit {
+                return VaultSelectedLoginReply(status: .limitExceeded)
+            } catch InputFailure.invalid {
+                return VaultSelectedLoginReply(status: .invalidRequest)
+            } catch {
+                return VaultSelectedLoginReply(status: Self.reply(for: error).status ?? .denied)
             }
         }
     }
