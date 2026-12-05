@@ -590,12 +590,25 @@ fn status_messages_never_contain_callback_canaries() {
 }
 
 #[cfg(feature = "ffi-test-fixtures")]
-unsafe extern "C" {
-    fn op_core_test_panic() -> i32;
+#[test]
+fn panic_is_contained_at_the_c_boundary() {
+    assert_eq!(op_core_test_panic(), OpStatus::Panic as i32);
 }
 
 #[cfg(feature = "ffi-test-fixtures")]
 #[test]
-fn panic_is_contained_at_the_c_boundary() {
-    assert_eq!(unsafe { op_core_test_panic() }, OpStatus::Panic as i32);
+fn active_panic_resets_state_and_allows_use_and_destroy() {
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        op_core_test_active_panic(fixture.core),
+        OpStatus::Panic as i32
+    );
+    assert_eq!(
+        test_core_create_vault(fixture.core, VAULT_ID.as_bytes().as_ptr()),
+        OpStatus::Ok as i32
+    );
+    let sealed = fixture.seal();
+    assert_eq!(fixture.open(&sealed), OpStatus::Ok as i32);
+    assert_eq!(test_core_destroy(fixture.core), OpStatus::Ok as i32);
+    fixture.core = ptr::null_mut();
 }

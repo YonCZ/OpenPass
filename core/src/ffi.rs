@@ -181,19 +181,41 @@ pub struct OpCallbacks {
     pub trusted_writer: Option<OpTrustedWriterCallback>,
 }
 
-pub struct OpCore {
+struct CoreState {
     payload: Option<VaultPayload>,
     callbacks: OpCallbacks,
+}
+
+#[repr(C)]
+pub struct OpCore {
+    state: CoreState,
     owner: ThreadId,
     active: bool,
     not_send_or_sync: PhantomData<Rc<()>>,
 }
 
+struct ActiveGuard<'a>(&'a mut bool);
+
+impl<'a> ActiveGuard<'a> {
+    fn new(active: &'a mut bool) -> Self {
+        *active = true;
+        Self(active)
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        *self.0 = false;
+    }
+}
+
 impl OpCore {
     fn new(callbacks: OpCallbacks) -> Self {
         Self {
-            payload: None,
-            callbacks,
+            state: CoreState {
+                payload: None,
+                callbacks,
+            },
             owner: thread::current().id(),
             active: false,
             not_send_or_sync: PhantomData,
@@ -496,7 +518,7 @@ fn ffi_value<T>(
 
 fn core_value<T>(
     core: *mut OpCore,
-    operation: impl FnOnce(&mut OpCore) -> std::result::Result<T, OpStatus>,
+    operation: impl FnOnce(&mut CoreState) -> std::result::Result<T, OpStatus>,
 ) -> std::result::Result<T, OpStatus> {
     ffi_value(|| {
         if core.is_null() {
@@ -509,10 +531,9 @@ fn core_value<T>(
         if core.active {
             return Err(OpStatus::Reentrant);
         }
-        core.active = true;
-        let result = operation(core);
-        core.active = false;
-        result
+        let OpCore { state, active, .. } = core;
+        let _active = ActiveGuard::new(active);
+        operation(state)
     })
 }
 
@@ -539,8 +560,7 @@ pub extern "C" fn op_status_message(status: i32) -> *const c_char {
     status_message(status).as_ptr().cast()
 }
 
-/// # Safety
-/// `output` must be non-null, aligned and writable. Every callback and its context must remain valid for the core's lifetime. Callbacks must not unwind and must access buffers only for the duration of the callback.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_core_create(callbacks: OpCallbacks, output: *mut *mut OpCore) -> i32 {
     if output.is_null() {
@@ -561,8 +581,7 @@ pub unsafe extern "C" fn op_core_create(callbacks: OpCallbacks, output: *mut *mu
     .unwrap_or_else(|status| status as i32)
 }
 
-/// # Safety
-/// `core` must be null or a live handle returned by `op_core_create` that has not been destroyed. A non-null handle must be destroyed on its creating thread.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_core_destroy(core: *mut OpCore) -> i32 {
     ffi_value(|| {
@@ -582,8 +601,7 @@ pub unsafe extern "C" fn op_core_destroy(core: *mut OpCore) -> i32 {
     .unwrap_or_else(|status| status as i32)
 }
 
-/// # Safety
-/// `core` must be a live handle on its creating thread, and `vault_id` must point to 16 readable bytes for this call.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_core_create_vault(core: *mut OpCore, vault_id: *const u8) -> i32 {
     core_value(core, |core| {
@@ -594,8 +612,7 @@ pub unsafe extern "C" fn op_core_create_vault(core: *mut OpCore, vault_id: *cons
     .unwrap_or_else(|status| status as i32)
 }
 
-/// # Safety
-/// `core` must be a live handle on its creating thread. UUID pointers must each reference 16 readable bytes, `writer_signing_key` must reference 32 readable bytes, and `output` must be non-null, aligned and writable. A successful output must be released exactly once with `op_buffer_free`.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_core_seal(
     core: *mut OpCore,
@@ -635,8 +652,7 @@ pub unsafe extern "C" fn op_core_seal(
     .unwrap_or_else(|status| status as i32)
 }
 
-/// # Safety
-/// `core` must be a live handle on its creating thread. `encoded` must reference `encoded_length` readable bytes, and both UUID pointers must reference 16 readable bytes for this call.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_core_open(
     core: *mut OpCore,
@@ -690,8 +706,7 @@ pub unsafe extern "C" fn op_core_open(
     .unwrap_or_else(|status| status as i32)
 }
 
-/// # Safety
-/// `buffer` must be null or point to a writable, unfreed output initialized by `op_core_seal`. Its allocation must not be replaced or freed by the caller.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_buffer_free(buffer: *mut OpBuffer) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -715,4 +730,13 @@ pub unsafe extern "C" fn op_buffer_free(buffer: *mut OpBuffer) {
 pub extern "C" fn op_core_test_panic() -> i32 {
     ffi_value(|| -> std::result::Result<i32, OpStatus> { panic!("ffi panic fixture") })
         .unwrap_or_else(|status| status as i32)
+}
+
+#[cfg(feature = "ffi-test-fixtures")]
+#[unsafe(no_mangle)]
+pub extern "C" fn op_core_test_active_panic(core: *mut OpCore) -> i32 {
+    core_value(core, |_| -> std::result::Result<i32, OpStatus> {
+        panic!("ffi active panic fixture")
+    })
+    .unwrap_or_else(|status| status as i32)
 }

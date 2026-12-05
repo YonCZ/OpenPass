@@ -126,6 +126,7 @@ void op_buffer_free(OpBuffer *buffer);
 
 #ifdef OPENPASS_FFI_TEST_FIXTURES
 OpStatus op_core_test_panic(void);
+OpStatus op_core_test_active_panic(OpCore *core);
 #endif
 
 #ifdef __cplusplus

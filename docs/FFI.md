@@ -20,7 +20,7 @@ The caller must provide readable input storage for the full stated length and wr
 
 `OpCore` is confined to the thread that created it. Calls from another thread return `OP_STATUS_WRONG_THREAD`. Reentrant calls on a handle already executing an operation return `OP_STATUS_REENTRANT`. The Swift wrapper keeps the same restriction. Its `close()` method clears its local handle after success, so repeated `close()` calls do not destroy the Rust handle twice.
 
-C entry points catch Rust panics. The release profile uses `panic = "unwind"` so this containment remains available outside tests. After `OP_STATUS_PANIC`, the host should destroy the affected handle rather than continue an interrupted operation. Panics must never unwind through a host callback into Rust.
+C entry points catch Rust panics. The release profile uses `panic = "unwind"` so this containment remains available outside tests. Activity state resets on normal returns, errors and unwinds, so the handle remains usable and destructible after `OP_STATUS_PANIC`. The host should assess whether the interrupted operation changed internal state before continuing. Panics must never unwind through a host callback into Rust.
 
 ## Callback lifetime and buffers
 
@@ -105,7 +105,7 @@ cargo build -p openpass-core
 swift test --package-path macos/VaultCoreFFI --arch arm64
 ```
 
-The normal Rust commands require no feature flags. The extra feature command runs the exported panic fixture and is the command used to verify explicit panic containment. Regenerate the deterministic FFI vector only after an intentional format change:
+The normal Rust commands require no feature flags. The extra feature command runs the exported panic fixtures to verify containment and active-handle cleanup during unwinding. Regenerate the deterministic FFI vector only after an intentional format change:
 
 ```sh
 OPENPASS_REGENERATE_FFI_VECTOR=1 cargo test -p openpass-core --test ffi deterministic_ffi_envelope_matches_published_vector -- --exact
