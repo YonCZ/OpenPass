@@ -25,6 +25,8 @@ struct State {
     encapsulations: usize,
     encapsulated_recipients: Vec<Uuid>,
     decapsulations: usize,
+    decapsulated_recipients: Vec<Uuid>,
+    decapsulation_recipient: Option<Uuid>,
     trust_checks: usize,
     fail_encapsulate: bool,
     fail_decapsulate: bool,
@@ -59,6 +61,8 @@ impl State {
             encapsulations: 0,
             encapsulated_recipients: Vec::new(),
             decapsulations: 0,
+            decapsulated_recipients: Vec::new(),
+            decapsulation_recipient: None,
             trust_checks: 0,
             fail_encapsulate: false,
             fail_decapsulate: false,
@@ -154,7 +158,12 @@ impl Fixture {
         (status, take_buffer(&mut output))
     }
 
-    fn merge(&self, remote: &[u8], recipients: &[Uuid]) -> (i32, Vec<u8>) {
+    fn merge(
+        &self,
+        remote: &[u8],
+        opening_recipient_id: Uuid,
+        recipients: &[Uuid],
+    ) -> (i32, Vec<u8>) {
         let recipients = recipient_bytes(recipients);
         let mut output = OpBuffer {
             data: ptr::null_mut(),
@@ -166,6 +175,7 @@ impl Fixture {
                 remote.as_ptr(),
                 remote.len(),
                 VAULT_ID.as_bytes().as_ptr(),
+                opening_recipient_id.as_bytes().as_ptr(),
                 recipients.as_ptr(),
                 recipients.len() / 16,
                 &mut output,
@@ -277,12 +287,12 @@ fn recipient_bytes(recipients: &[Uuid]) -> Vec<u8> {
 }
 
 fn owned_test_buffer(value: &[u8]) -> OpBuffer {
-    let mut bytes = value.to_vec();
+    let mut bytes = value.to_vec().into_boxed_slice();
     let buffer = OpBuffer {
         data: bytes.as_mut_ptr(),
         length: bytes.len(),
     };
-    std::mem::forget(bytes);
+    let _ = Box::into_raw(bytes);
     buffer
 }
 
@@ -305,12 +315,14 @@ fn browser_candidate_list_free_uses_exact_slice_layout_after_growth() {
             format!("user-{index}@example.test")
         );
     }
+    let length = items.len();
+    let mut items = items.into_boxed_slice();
     let mut list = OpBrowserCandidateList {
         origin: owned_test_buffer(b"https://example.com"),
         items: items.as_mut_ptr(),
-        length: items.len(),
+        length,
     };
-    std::mem::forget(items);
+    let _ = Box::into_raw(items);
 
     unsafe { op_browser_candidate_list_free(&mut list) };
 
@@ -473,13 +485,19 @@ unsafe extern "C" fn encapsulate(
 unsafe extern "C" fn decapsulate(
     context: *mut c_void,
     _vault_id: *const u8,
-    _recipient_id: *const u8,
+    recipient_id: *const u8,
     input: OpHybridInput,
     secrets: OpHybridSecrets,
 ) -> i32 {
     let state = unsafe { state(context) };
     state.decapsulations += 1;
-    if state.fail_decapsulate {
+    let recipient_id = Uuid::from_bytes(unsafe { read_bytes(recipient_id) });
+    state.decapsulated_recipients.push(recipient_id);
+    if state
+        .decapsulation_recipient
+        .is_some_and(|allowed| allowed != recipient_id)
+        || state.fail_decapsulate
+    {
         return OpStatus::CallbackFailed as i32;
     }
     let input_matches = input.mlkem_ciphertext_length == state.mlkem_ciphertext.len()
@@ -707,6 +725,63 @@ fn test_record_create(
             kind,
             value.as_ptr(),
             value.len(),
+            ptr::null(),
+            output,
+        )
+    }
+}
+
+fn record_input(url: Option<&str>, username: Option<&str>, notes: Option<&str>) -> OpRecordInput {
+    OpRecordInput {
+        url: url.map_or(ptr::null(), str::as_ptr),
+        url_length: url.map_or(0, str::len),
+        username: username.map_or(ptr::null(), str::as_ptr),
+        username_length: username.map_or(0, str::len),
+        notes: notes.map_or(ptr::null(), str::as_ptr),
+        notes_length: notes.map_or(0, str::len),
+    }
+}
+
+fn test_record_create_with_input(
+    core: *mut OpCore,
+    name: &str,
+    kind: u32,
+    value: &str,
+    input: &OpRecordInput,
+    output: *mut OpRecordMutation,
+) -> i32 {
+    unsafe {
+        op_core_record_create(
+            core,
+            b"acme".as_ptr(),
+            4,
+            name.as_ptr(),
+            name.len(),
+            kind,
+            value.as_ptr(),
+            value.len(),
+            input,
+            output,
+        )
+    }
+}
+
+fn test_record_update_with_input(
+    core: *mut OpCore,
+    id: [u8; 16],
+    base_revision: u64,
+    value: &str,
+    input: &OpRecordInput,
+    output: *mut OpRecordMutation,
+) -> i32 {
+    unsafe {
+        op_core_record_update(
+            core,
+            id.as_ptr(),
+            base_revision,
+            value.as_ptr(),
+            value.len(),
+            input,
             output,
         )
     }
@@ -726,6 +801,7 @@ fn test_record_update(
             base_revision,
             value.as_ptr(),
             value.len(),
+            ptr::null(),
             output,
         )
     }
@@ -746,6 +822,31 @@ fn test_record_get(core: *mut OpCore, id: [u8; 16], output: *mut OpRecordMetadat
 
 fn test_record_list(core: *mut OpCore, project: &str, output: *mut OpRecordList) -> i32 {
     unsafe { op_core_record_list(core, project.as_ptr(), project.len(), output) }
+}
+
+fn empty_record_metadata() -> OpRecordMetadata {
+    OpRecordMetadata {
+        id: [0; 16],
+        project: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        name: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        kind: 0,
+        url: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        username: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        modified: 0,
+        revision: 0,
+    }
 }
 
 fn buffer_text(buffer: &OpBuffer) -> &str {
@@ -1121,6 +1222,167 @@ fn record_crud_authorization_and_metadata_redaction() {
 }
 
 #[test]
+fn login_metadata_create_update_preserve_clear_and_validate() {
+    let fixture = Fixture::new();
+    let mut created = OpRecordMutation {
+        id: [0; 16],
+        revision: 0,
+    };
+    let input = record_input(
+        Some("https://Example.COM:443/login"),
+        Some("first@example.com"),
+        Some("first notes"),
+    );
+    assert_eq!(
+        test_record_create_with_input(
+            fixture.core,
+            "LOGIN",
+            2,
+            "first secret",
+            &input,
+            &mut created,
+        ),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(created.revision, 1);
+    let record_id = created.id;
+
+    let mut metadata = empty_record_metadata();
+    assert_eq!(test_record_get(fixture.core, created.id, &mut metadata), 0);
+    assert_eq!(buffer_text(&metadata.url), "https://Example.COM:443/login");
+    assert_eq!(buffer_text(&metadata.username), "first@example.com");
+    unsafe { op_record_metadata_free(&mut metadata) };
+
+    let origin = b"https://example.com";
+    let mut candidates = OpBrowserCandidateList {
+        origin: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        items: ptr::null_mut(),
+        length: 0,
+    };
+    assert_eq!(
+        unsafe {
+            op_core_browser_candidates(fixture.core, origin.as_ptr(), origin.len(), &mut candidates)
+        },
+        OpStatus::Ok as i32
+    );
+    assert_eq!(candidates.length, 1);
+    assert_eq!(buffer_text(&candidates.origin), "https://example.com");
+    unsafe { op_browser_candidate_list_free(&mut candidates) };
+
+    let invalid = record_input(Some("http://other.example/login"), None, None);
+    assert_eq!(
+        test_record_update_with_input(
+            fixture.core,
+            created.id,
+            1,
+            "invalid replacement",
+            &invalid,
+            &mut created,
+        ),
+        OpStatus::InvalidArgument as i32
+    );
+    assert_eq!(created.id, [0; 16]);
+    assert_eq!(created.revision, 0);
+    created.id = record_id;
+    assert_eq!(fixture.secret(created.id), "first secret");
+
+    assert_eq!(
+        test_record_get(fixture.core, created.id, &mut metadata),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(buffer_text(&metadata.url), "https://Example.COM:443/login");
+    assert_eq!(buffer_text(&metadata.username), "first@example.com");
+    unsafe { op_record_metadata_free(&mut metadata) };
+
+    let replacement = record_input(
+        Some("https://other.example:444/login"),
+        Some("second@example.com"),
+        Some("second notes"),
+    );
+    assert_eq!(
+        test_record_update_with_input(
+            fixture.core,
+            created.id,
+            1,
+            "second secret",
+            &replacement,
+            &mut created,
+        ),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(created.revision, 2);
+    assert_eq!(fixture.secret(created.id), "second secret");
+
+    assert_eq!(
+        test_record_update(fixture.core, created.id, 2, "third secret", &mut created),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(created.revision, 3);
+    assert_eq!(test_record_get(fixture.core, created.id, &mut metadata), 0);
+    assert_eq!(
+        buffer_text(&metadata.url),
+        "https://other.example:444/login"
+    );
+    assert_eq!(buffer_text(&metadata.username), "second@example.com");
+    unsafe { op_record_metadata_free(&mut metadata) };
+
+    let cleared = record_input(None, None, None);
+    assert_eq!(
+        test_record_update_with_input(
+            fixture.core,
+            created.id,
+            3,
+            "fourth secret",
+            &cleared,
+            &mut created,
+        ),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(created.revision, 4);
+    assert_eq!(test_record_get(fixture.core, created.id, &mut metadata), 0);
+    assert!(metadata.url.data.is_null());
+    assert!(metadata.username.data.is_null());
+    unsafe { op_record_metadata_free(&mut metadata) };
+
+    let oversized_username = "u".repeat(1_025);
+    let oversized = record_input(Some("https://example.com"), Some(&oversized_username), None);
+    let mut rejected = OpRecordMutation {
+        id: [0; 16],
+        revision: 0,
+    };
+    assert_eq!(
+        test_record_create_with_input(
+            fixture.core,
+            "OVERSIZED",
+            2,
+            "not persisted",
+            &oversized,
+            &mut rejected,
+        ),
+        OpStatus::LimitExceeded as i32
+    );
+    assert_eq!(rejected.id, [0; 16]);
+
+    let insecure = record_input(Some("http://example.com"), None, None);
+    assert_eq!(
+        test_record_create_with_input(
+            fixture.core,
+            "INSECURE",
+            2,
+            "not persisted",
+            &insecure,
+            &mut rejected,
+        ),
+        OpStatus::InvalidArgument as i32
+    );
+    assert_eq!(rejected.id, [0; 16]);
+    assert_eq!(fixture.secret(created.id), "fourth secret");
+}
+
+#[test]
 fn denied_stale_and_failed_callback_mutations_preserve_state_and_empty_outputs() {
     let mut fixture = Fixture::new();
     let created = fixture.create_record("TOKEN", "original");
@@ -1183,6 +1445,7 @@ fn denied_stale_and_failed_callback_mutations_preserve_state_and_empty_outputs()
                 1,
                 [0xff].as_ptr(),
                 1,
+                ptr::null(),
                 &mut duplicate,
             )
         },
@@ -1514,6 +1777,7 @@ fn ffi_merge_seals_all_retained_recipients_and_advances_once() {
     assert_eq!(remote_status, OpStatus::Ok as i32);
     let (status, merged) = fixture.merge(
         &remote_envelope,
+        OTHER_RECIPIENT_ID,
         &[RECIPIENT_ID, OTHER_RECIPIENT_ID, OTHER_RECIPIENT_ID],
     );
     assert_eq!(status, OpStatus::Ok as i32);
@@ -1534,6 +1798,90 @@ fn ffi_merge_seals_all_retained_recipients_and_advances_once() {
 }
 
 #[test]
+fn ffi_open_candidates_authenticate_decrypt_and_advance_once() {
+    let fixture = Fixture::new();
+    fixture.create_record("TOKEN", "value");
+    let sealed = fixture.seal();
+    let recipients = recipient_bytes(&[OTHER_RECIPIENT_ID, RECIPIENT_ID]);
+    let trust_checks = fixture.state.trust_checks;
+    let decapsulations = fixture.state.decapsulations;
+    let revision_calls = fixture.state.revision_calls;
+    assert_eq!(
+        unsafe {
+            op_core_open_recipients(
+                fixture.core,
+                sealed.as_ptr(),
+                sealed.len(),
+                VAULT_ID.as_bytes().as_ptr(),
+                recipients.as_ptr(),
+                2,
+            )
+        },
+        OpStatus::Ok as i32
+    );
+    assert_eq!(fixture.state.trust_checks, trust_checks + 1);
+    assert_eq!(fixture.state.decapsulations, decapsulations + 1);
+    assert_eq!(fixture.state.revision_calls, revision_calls + 1);
+    assert_eq!(
+        fixture.state.decapsulated_recipients.last(),
+        Some(&RECIPIENT_ID)
+    );
+
+    let missing = recipient_bytes(&[OTHER_RECIPIENT_ID]);
+    assert_eq!(
+        unsafe {
+            op_core_open_recipients(
+                fixture.core,
+                sealed.as_ptr(),
+                sealed.len(),
+                VAULT_ID.as_bytes().as_ptr(),
+                missing.as_ptr(),
+                1,
+            )
+        },
+        OpStatus::MissingRecipient as i32
+    );
+    assert_eq!(fixture.state.trust_checks, trust_checks + 2);
+    assert_eq!(fixture.state.decapsulations, decapsulations + 1);
+    assert_eq!(fixture.state.revision_calls, revision_calls + 1);
+}
+
+#[test]
+fn ffi_merge_uses_opening_identity_separate_from_sorted_retained_recipients() {
+    let remote_fixture = Fixture::new();
+    let remote = remote_fixture.create_record("REMOTE", "remote");
+    let (seal_status, remote_envelope) =
+        remote_fixture.seal_recipients(&[RECIPIENT_ID, OTHER_RECIPIENT_ID]);
+    assert_eq!(seal_status, OpStatus::Ok as i32);
+
+    let mut fixture = Fixture::new();
+    fixture.state.decapsulation_recipient = Some(OTHER_RECIPIENT_ID);
+    let (status, merged) = fixture.merge(
+        &remote_envelope,
+        OTHER_RECIPIENT_ID,
+        &[OTHER_RECIPIENT_ID, RECIPIENT_ID],
+    );
+    assert_eq!(status, OpStatus::Ok as i32);
+    assert_eq!(fixture.state.decapsulated_recipients, [OTHER_RECIPIENT_ID]);
+    assert_eq!(fixture.state.trust_checks, 1);
+    assert_eq!(fixture.state.signature_checks, 1);
+    assert_eq!(fixture.state.encapsulations, 2);
+    assert_eq!(fixture.state.merge_revision_calls, 1);
+    assert_eq!(fixture.state.merge_revision_advances, 1);
+    assert_eq!(fixture.secret(remote.id), "remote");
+
+    let envelope = Envelope::from_bytes(&merged).unwrap();
+    assert_eq!(
+        envelope
+            .stanzas
+            .iter()
+            .map(|stanza| stanza.recipient_id)
+            .collect::<Vec<_>>(),
+        vec![RECIPIENT_ID, OTHER_RECIPIENT_ID]
+    );
+}
+
+#[test]
 fn ffi_merge_failures_return_no_output_and_preserve_records() {
     let mut fixture = Fixture::new();
     let local = fixture.create_record("LOCAL", "local");
@@ -1543,7 +1891,7 @@ fn ffi_merge_failures_return_no_output_and_preserve_records() {
     for fail_sign in [true, false] {
         fixture.state.fail_sign = fail_sign;
         fixture.state.fail_revision = !fail_sign;
-        let (status, output) = fixture.merge(&remote_envelope, &[RECIPIENT_ID]);
+        let (status, output) = fixture.merge(&remote_envelope, RECIPIENT_ID, &[RECIPIENT_ID]);
         assert_eq!(status, OpStatus::CallbackFailed as i32);
         assert!(output.is_empty());
         assert_eq!(fixture.state.merge_revision_calls, usize::from(!fail_sign));
@@ -1553,7 +1901,7 @@ fn ffi_merge_failures_return_no_output_and_preserve_records() {
     fixture.state.fail_sign = false;
     fixture.state.fail_revision = false;
     fixture.state.revision = Some((VAULT_ID, 99));
-    let (status, output) = fixture.merge(&remote_envelope, &[RECIPIENT_ID]);
+    let (status, output) = fixture.merge(&remote_envelope, RECIPIENT_ID, &[RECIPIENT_ID]);
     assert_eq!(status, OpStatus::RevisionRollback as i32);
     assert!(output.is_empty());
     assert_eq!(fixture.state.merge_revision_advances, 0);
@@ -1563,7 +1911,7 @@ fn ffi_merge_failures_return_no_output_and_preserve_records() {
     let last = tampered.len() - 1;
     tampered[last] ^= 1;
     let decapsulations = fixture.state.decapsulations;
-    let (status, output) = fixture.merge(&tampered, &[RECIPIENT_ID]);
+    let (status, output) = fixture.merge(&tampered, RECIPIENT_ID, &[RECIPIENT_ID]);
     assert_eq!(status, OpStatus::InvalidSignature as i32);
     assert!(output.is_empty());
     assert_eq!(fixture.state.decapsulations, decapsulations);

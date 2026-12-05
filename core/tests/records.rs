@@ -2,7 +2,7 @@ use openpass_core::error::Error;
 use openpass_core::merge::merge_payloads;
 use openpass_core::model::{Conflict, ConflictReason, SecretKind, VaultPayload, VaultRecord};
 use openpass_core::policy::Policy;
-use openpass_core::records::{ConflictResolution, VaultRecords};
+use openpass_core::records::{ConflictResolution, RecordMetadata, VaultRecords};
 use uuid::Uuid;
 
 const VAULT: &str = "11111111-1111-4111-8111-111111111111";
@@ -209,6 +209,59 @@ fn create_update_and_delete_advance_revision_and_clock_exactly_once() {
         records.get("acme", "TOKEN", &policy(), 105),
         Err(Error::RecordNotFound)
     ));
+}
+
+#[test]
+fn metadata_create_and_update_include_notes_without_plaintext_debug_output() {
+    let mut records = records();
+    let id = records
+        .create_with_metadata(
+            "acme",
+            "TOKEN",
+            SecretKind::Login,
+            "first secret".to_owned(),
+            RecordMetadata {
+                url: Some("https://example.com/login".to_owned()),
+                username: Some("first@example.com".to_owned()),
+                notes: "first notes".to_owned(),
+            },
+            &policy(),
+            101,
+        )
+        .unwrap();
+    let record = &records.payload().records[0];
+    assert_eq!(record.url.as_deref(), Some("https://example.com/login"));
+    assert_eq!(record.username.as_deref(), Some("first@example.com"));
+    assert_eq!(record.notes, "first notes");
+
+    records
+        .update_with_metadata(
+            id,
+            1,
+            "second secret".to_owned(),
+            RecordMetadata {
+                url: Some("https://other.example/login".to_owned()),
+                username: None,
+                notes: "second notes".to_owned(),
+            },
+            &policy(),
+            102,
+        )
+        .unwrap();
+    let record = &records.payload().records[0];
+    assert_eq!(record.value(), "second secret");
+    assert_eq!(record.url.as_deref(), Some("https://other.example/login"));
+    assert_eq!(record.username, None);
+    assert_eq!(record.notes, "second notes");
+
+    records
+        .update(id, 2, "third secret".to_owned(), &policy(), 103)
+        .unwrap();
+    let record = &records.payload().records[0];
+    assert_eq!(record.url.as_deref(), Some("https://other.example/login"));
+    assert_eq!(record.notes, "second notes");
+    let debug = format!("{record:?}");
+    assert!(!debug.contains("third secret"));
 }
 
 #[test]

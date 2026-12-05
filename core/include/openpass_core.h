@@ -77,6 +77,15 @@ typedef struct OpRecordMutation {
     uint64_t revision;
 } OpRecordMutation;
 
+typedef struct OpRecordInput {
+    const uint8_t *url;
+    size_t url_length;
+    const uint8_t *username;
+    size_t username_length;
+    const uint8_t *notes;
+    size_t notes_length;
+} OpRecordInput;
+
 typedef struct OpRecordMetadata {
     uint8_t id[OP_UUID_BYTES];
     OpBuffer project;
@@ -252,8 +261,9 @@ OpStatus op_core_merge(
     const uint8_t *encoded,
     size_t encoded_length,
     const uint8_t *expected_vault_id,
-    const uint8_t *recipients,
-    size_t recipient_count,
+    const uint8_t *opening_recipient_id,
+    const uint8_t *retained_recipients,
+    size_t retained_recipient_count,
     OpBuffer *output);
 
 OpStatus op_core_record_create(
@@ -265,6 +275,7 @@ OpStatus op_core_record_create(
     uint32_t kind,
     const uint8_t *value,
     size_t value_length,
+    const OpRecordInput *input,
     OpRecordMutation *output);
 
 OpStatus op_core_record_update(
@@ -273,6 +284,7 @@ OpStatus op_core_record_update(
     uint64_t base_revision,
     const uint8_t *value,
     size_t value_length,
+    const OpRecordInput *input,
     OpRecordMutation *output);
 
 OpStatus op_core_record_delete(

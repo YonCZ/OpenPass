@@ -37,6 +37,13 @@ pub enum ConflictResolution {
     UseCompeting,
 }
 
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct RecordMetadata {
+    pub url: Option<String>,
+    pub username: Option<String>,
+    pub notes: String,
+}
+
 impl VaultRecords {
     pub fn new(vault_id: Uuid, device_id: Uuid) -> Self {
         Self {
@@ -160,6 +167,28 @@ impl VaultRecords {
         policy: &dyn Authorization,
         now: u64,
     ) -> Result<Uuid> {
+        self.create_with_metadata(
+            project,
+            name,
+            kind,
+            value,
+            RecordMetadata::default(),
+            policy,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_metadata(
+        &mut self,
+        project: &str,
+        name: &str,
+        kind: SecretKind,
+        value: String,
+        metadata: RecordMetadata,
+        policy: &dyn Authorization,
+        now: u64,
+    ) -> Result<Uuid> {
         policy.authorize(project, name, now)?;
         if self.payload.records.len() >= MAX_RECORDS {
             return Err(Error::LimitExceeded);
@@ -172,8 +201,9 @@ impl VaultRecords {
         {
             return Err(Error::RecordAlreadyExists);
         }
+        validate_metadata(kind, &metadata)?;
         let revision = next_revision(self.payload.revision)?;
-        let record = VaultRecord::new(
+        let mut record = VaultRecord::new(
             project.to_owned(),
             name.to_owned(),
             kind,
@@ -181,6 +211,9 @@ impl VaultRecords {
             self.device_id,
             now,
         )?;
+        record.url = metadata.url;
+        record.username = metadata.username;
+        record.notes = metadata.notes;
         let id = record.id;
         let mut staged = self.payload.clone();
         staged.records.push(record);
@@ -197,17 +230,49 @@ impl VaultRecords {
         policy: &dyn Authorization,
         now: u64,
     ) -> Result<()> {
+        self.update_inner(record_id, base_revision, value, None, policy, now)
+    }
+
+    pub fn update_with_metadata(
+        &mut self,
+        record_id: Uuid,
+        base_revision: u64,
+        value: String,
+        metadata: RecordMetadata,
+        policy: &dyn Authorization,
+        now: u64,
+    ) -> Result<()> {
+        self.update_inner(record_id, base_revision, value, Some(metadata), policy, now)
+    }
+
+    fn update_inner(
+        &mut self,
+        record_id: Uuid,
+        base_revision: u64,
+        value: String,
+        metadata: Option<RecordMetadata>,
+        policy: &dyn Authorization,
+        now: u64,
+    ) -> Result<()> {
         let current = self.record(record_id)?;
         policy.authorize_record(current, now)?;
         self.check_base(base_revision)?;
         if current.deleted {
             return Err(Error::RecordDeleted);
         }
+        if let Some(metadata) = &metadata {
+            validate_metadata(current.kind, metadata)?;
+        }
         let revision = next_revision(self.payload.revision)?;
         let vclock = advance_vclock(&current.vclock, None, self.device_id)?;
         let mut staged = self.payload.clone();
         let record = staged_record_mut(&mut staged, record_id)?;
         record.set_value(value);
+        if let Some(metadata) = metadata {
+            record.url = metadata.url;
+            record.username = metadata.username;
+            record.notes = metadata.notes;
+        }
         record.vclock = vclock;
         record.modified = now;
         staged.revision = revision;
@@ -347,6 +412,24 @@ impl VaultRecords {
         }
         Ok(())
     }
+}
+
+fn validate_metadata(kind: SecretKind, metadata: &RecordMetadata) -> Result<()> {
+    if kind != SecretKind::Login {
+        return Ok(());
+    }
+    if let Some(url) = &metadata.url {
+        if url.len() > crate::browser::MAX_BROWSER_ORIGIN_BYTES {
+            return Err(Error::LimitExceeded);
+        }
+        crate::browser::normalize_https_origin(url)?;
+    }
+    if metadata.username.as_deref().unwrap_or_default().len()
+        > crate::browser::MAX_BROWSER_METADATA_BYTES
+    {
+        return Err(Error::LimitExceeded);
+    }
+    Ok(())
 }
 
 fn validate_payload(payload: &VaultPayload) -> Result<()> {

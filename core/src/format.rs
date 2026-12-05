@@ -263,6 +263,57 @@ pub fn seal_with_signer(
     })
 }
 
+struct AuthenticatedEnvelope {
+    envelope: Envelope,
+    header: Vec<u8>,
+}
+
+impl AuthenticatedEnvelope {
+    fn parse<F>(encoded: &[u8], expected_vault_id: Uuid, trusted_writer: F) -> Result<Self>
+    where
+        F: FnOnce(Uuid) -> Option<VerifyingKey>,
+    {
+        let envelope = Envelope::from_bytes(encoded)?;
+        if envelope.vault_id != expected_vault_id {
+            return Err(Error::VaultIdMismatch);
+        }
+        let verifying_key =
+            trusted_writer(envelope.writer_device_id).ok_or(Error::UntrustedWriter)?;
+        let header = envelope.header_bytes()?;
+        crypto::verify(
+            &header,
+            &envelope.ciphertext,
+            &envelope.signature,
+            &verifying_key,
+        )?;
+        Ok(Self { envelope, header })
+    }
+
+    fn decrypt(&self, provider: &dyn KeyProvider) -> Result<VaultPayload> {
+        let wanted_kind = provider.stanza_kind();
+        let wanted_recipient = provider.recipient_id();
+        let stanza = self
+            .envelope
+            .stanzas
+            .iter()
+            .find(|stanza| stanza.kind == wanted_kind && stanza.recipient_id == wanted_recipient)
+            .ok_or(Error::MissingRecipient)?;
+        let aad = stanza_aad(self.envelope.vault_id, stanza.kind, stanza.recipient_id);
+        let dek = provider.unwrap_dek(self.envelope.vault_id, stanza, &aad)?;
+        let plaintext = crypto::decrypt(
+            &self.envelope.ciphertext,
+            &self.header,
+            &dek,
+            &self.envelope.nonce,
+        )?;
+        let payload = VaultPayload::from_deterministic_cbor(plaintext.as_slice())?;
+        if payload.vault_id != self.envelope.vault_id {
+            return Err(Error::VaultIdMismatch);
+        }
+        Ok(payload)
+    }
+}
+
 pub fn open<F>(
     encoded: &[u8],
     provider: &dyn KeyProvider,
@@ -272,33 +323,26 @@ pub fn open<F>(
 where
     F: FnOnce(Uuid) -> Option<VerifyingKey>,
 {
-    let envelope = Envelope::from_bytes(encoded)?;
-    if envelope.vault_id != expected_vault_id {
-        return Err(Error::VaultIdMismatch);
+    AuthenticatedEnvelope::parse(encoded, expected_vault_id, trusted_writer)?.decrypt(provider)
+}
+
+pub fn open_recipients<F>(
+    encoded: &[u8],
+    providers: &[&dyn KeyProvider],
+    expected_vault_id: Uuid,
+    trusted_writer: F,
+) -> Result<VaultPayload>
+where
+    F: FnOnce(Uuid) -> Option<VerifyingKey>,
+{
+    let authenticated = AuthenticatedEnvelope::parse(encoded, expected_vault_id, trusted_writer)?;
+    for provider in providers {
+        match authenticated.decrypt(*provider) {
+            Err(Error::MissingRecipient) => {}
+            result => return result,
+        }
     }
-    let verifying_key = trusted_writer(envelope.writer_device_id).ok_or(Error::UntrustedWriter)?;
-    let header = envelope.header_bytes()?;
-    crypto::verify(
-        &header,
-        &envelope.ciphertext,
-        &envelope.signature,
-        &verifying_key,
-    )?;
-    let wanted_kind = provider.stanza_kind();
-    let wanted_recipient = provider.recipient_id();
-    let stanza = envelope
-        .stanzas
-        .iter()
-        .find(|stanza| stanza.kind == wanted_kind && stanza.recipient_id == wanted_recipient)
-        .ok_or(Error::MissingRecipient)?;
-    let aad = stanza_aad(envelope.vault_id, stanza.kind, stanza.recipient_id);
-    let dek = provider.unwrap_dek(envelope.vault_id, stanza, &aad)?;
-    let plaintext = crypto::decrypt(&envelope.ciphertext, &header, &dek, &envelope.nonce)?;
-    let payload = VaultPayload::from_deterministic_cbor(plaintext.as_slice())?;
-    if payload.vault_id != envelope.vault_id {
-        return Err(Error::VaultIdMismatch);
-    }
-    Ok(payload)
+    Err(Error::MissingRecipient)
 }
 
 fn encode_header(
@@ -487,6 +531,28 @@ mod tests {
         })
         .unwrap();
         assert_eq!(opened, payload);
+    }
+
+    #[test]
+    fn recipient_candidates_share_one_authentication() {
+        let payload = payload();
+        let signing_key = SigningKey::from_bytes(&[7; 32]);
+        let present = TestProvider::new(StanzaKind::MacSepPqHybrid);
+        let missing = TestProvider::new(StanzaKind::MacSepPqHybrid);
+        let encoded = seal(&payload, Uuid::new_v4(), &signing_key, &[&present])
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let trust_checks = AtomicUsize::new(0);
+        let opened = open_recipients(&encoded, &[&missing, &present], payload.vault_id, |_| {
+            trust_checks.fetch_add(1, Ordering::SeqCst);
+            Some(signing_key.verifying_key())
+        })
+        .unwrap();
+        assert_eq!(opened, payload);
+        assert_eq!(trust_checks.load(Ordering::SeqCst), 1);
+        assert_eq!(missing.unwraps.load(Ordering::SeqCst), 0);
+        assert_eq!(present.unwraps.load(Ordering::SeqCst), 1);
     }
 
     #[test]
