@@ -70,6 +70,16 @@ pub trait KeyProvider {
     ) -> Result<Zeroizing<[u8; 32]>>;
 }
 
+pub trait EnvelopeSigner {
+    fn sign(&self, message: &[u8]) -> Result<[u8; 64]>;
+}
+
+impl EnvelopeSigner for SigningKey {
+    fn sign(&self, message: &[u8]) -> Result<[u8; 64]> {
+        Ok(ed25519_dalek::Signer::sign(self, message).to_bytes())
+    }
+}
+
 pub fn stanza_aad(vault_id: Uuid, kind: StanzaKind, recipient_id: Uuid) -> Vec<u8> {
     let mut aad = Vec::with_capacity(14 + 16 + 1 + 16);
     aad.extend_from_slice(b"LVLT-STANZA-v1");
@@ -183,6 +193,15 @@ pub fn seal(
     signing_key: &SigningKey,
     providers: &[&dyn KeyProvider],
 ) -> Result<Envelope> {
+    seal_with_signer(payload, writer_device_id, signing_key, providers)
+}
+
+pub fn seal_with_signer(
+    payload: &VaultPayload,
+    writer_device_id: Uuid,
+    signer: &dyn EnvelopeSigner,
+    providers: &[&dyn KeyProvider],
+) -> Result<Envelope> {
     if providers.is_empty() {
         return Err(Error::InvalidStanza);
     }
@@ -233,7 +252,7 @@ pub fn seal(
     if ciphertext.len() != ciphertext_len {
         return Err(Error::EncryptionFailed);
     }
-    let signature = crypto::sign(&header, &ciphertext, signing_key);
+    let signature = signer.sign(&crypto::signature_digest(&header, &ciphertext))?;
     Ok(Envelope {
         vault_id: payload.vault_id,
         writer_device_id,

@@ -99,7 +99,7 @@ pub fn verify(
         .map_err(|_| Error::InvalidSignature)
 }
 
-fn signature_digest(header: &[u8], ciphertext: &[u8]) -> [u8; 32] {
+pub fn signature_digest(header: &[u8], ciphertext: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(SIGNATURE_LABEL);
     hash.update(header);

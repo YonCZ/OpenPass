@@ -6,14 +6,17 @@ use std::rc::Rc;
 use std::slice;
 use std::thread::{self, ThreadId};
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, HybridMaterial};
 use crate::error::Error;
-use crate::format::{self, KeyProvider, MAX_ENVELOPE_BYTES, RecipientStanza, StanzaKind};
-use crate::model::VaultPayload;
+use crate::format::{
+    self, EnvelopeSigner, KeyProvider, MAX_ENVELOPE_BYTES, RecipientStanza, StanzaKind,
+};
+use crate::model::{ConflictReason, SecretKind, VaultRecord};
+use crate::records::{Authorization, ConflictResolution, VaultRecords};
 
 pub const HYBRID_STANZA_VERSION: u16 = 1;
 pub const MLKEM768_PUBLIC_KEY_BYTES: usize = 1184;
@@ -45,6 +48,16 @@ pub enum OpStatus {
     Panic = 16,
     UnsupportedVersion = 17,
     InvalidRecord = 18,
+    GrantExpired = 19,
+    ProjectDenied = 20,
+    RecordDenied = 21,
+    RecordNotFound = 22,
+    RecordAlreadyExists = 23,
+    RecordDeleted = 24,
+    StaleRevision = 25,
+    ConflictNotFound = 26,
+    InvalidResolution = 27,
+    RevisionRollback = 28,
 }
 
 impl OpStatus {
@@ -62,6 +75,15 @@ impl OpStatus {
             Error::CallbackFailed => Self::CallbackFailed,
             Error::VaultIdMismatch => Self::VaultIdMismatch,
             Error::InvalidRecord => Self::InvalidRecord,
+            Error::GrantExpired => Self::GrantExpired,
+            Error::ProjectDenied => Self::ProjectDenied,
+            Error::RecordDenied => Self::RecordDenied,
+            Error::RecordNotFound => Self::RecordNotFound,
+            Error::RecordAlreadyExists => Self::RecordAlreadyExists,
+            Error::RecordDeleted => Self::RecordDeleted,
+            Error::StaleRevision => Self::StaleRevision,
+            Error::ConflictNotFound => Self::ConflictNotFound,
+            Error::InvalidResolution => Self::InvalidResolution,
             _ => Self::InternalError,
         }
     }
@@ -87,6 +109,16 @@ impl OpStatus {
             Self::Panic => b"panic contained\0",
             Self::UnsupportedVersion => b"unsupported version\0",
             Self::InvalidRecord => b"invalid record\0",
+            Self::GrantExpired => b"grant expired\0",
+            Self::ProjectDenied => b"project access denied\0",
+            Self::RecordDenied => b"record access denied\0",
+            Self::RecordNotFound => b"record not found\0",
+            Self::RecordAlreadyExists => b"record already exists\0",
+            Self::RecordDeleted => b"record is deleted\0",
+            Self::StaleRevision => b"stale revision\0",
+            Self::ConflictNotFound => b"conflict not found\0",
+            Self::InvalidResolution => b"invalid resolution\0",
+            Self::RevisionRollback => b"revision rollback\0",
         }
     }
 }
@@ -113,6 +145,79 @@ impl OpBuffer {
         Self { data, length }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct OpRecordMutation {
+    pub id: [u8; 16],
+    pub revision: u64,
+}
+
+impl OpRecordMutation {
+    fn empty() -> Self {
+        Self {
+            id: [0; 16],
+            revision: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct OpRecordMetadata {
+    pub id: [u8; 16],
+    pub project: OpBuffer,
+    pub name: OpBuffer,
+    pub kind: u32,
+    pub url: OpBuffer,
+    pub username: OpBuffer,
+    pub modified: u64,
+    pub revision: u64,
+}
+
+impl OpRecordMetadata {
+    fn empty() -> Self {
+        Self {
+            id: [0; 16],
+            project: OpBuffer::empty(),
+            name: OpBuffer::empty(),
+            kind: 0,
+            url: OpBuffer::empty(),
+            username: OpBuffer::empty(),
+            modified: 0,
+            revision: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct OpRecordList {
+    pub items: *mut OpRecordMetadata,
+    pub length: usize,
+}
+
+impl OpRecordList {
+    fn empty() -> Self {
+        Self {
+            items: ptr::null_mut(),
+            length: 0,
+        }
+    }
+
+    fn from_vec(mut records: Vec<OpRecordMetadata>) -> Self {
+        if records.is_empty() {
+            return Self::empty();
+        }
+        let items = records.as_mut_ptr();
+        let length = records.len();
+        std::mem::forget(records);
+        Self { items, length }
+    }
+}
+
+pub type OpSecretCallback =
+    unsafe extern "C" fn(context: *mut c_void, value: *const u8, value_length: usize) -> i32;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -172,6 +277,29 @@ pub type OpTrustedWriterCallback = unsafe extern "C" fn(
     public_key_length: usize,
 ) -> i32;
 
+pub type OpAuthorizeCallback = unsafe extern "C" fn(
+    context: *mut c_void,
+    project: *const u8,
+    project_length: usize,
+    name: *const u8,
+    name_length: usize,
+    now: u64,
+) -> i32;
+
+pub type OpClockCallback = unsafe extern "C" fn(context: *mut c_void, now: *mut u64) -> i32;
+
+pub type OpSignCallback = unsafe extern "C" fn(
+    context: *mut c_void,
+    writer_device_id: *const u8,
+    message: *const u8,
+    message_length: usize,
+    signature: *mut u8,
+    signature_length: usize,
+) -> i32;
+
+pub type OpRevisionCallback =
+    unsafe extern "C" fn(context: *mut c_void, vault_id: *const u8, revision: u64) -> i32;
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct OpCallbacks {
@@ -179,10 +307,16 @@ pub struct OpCallbacks {
     pub encapsulate: Option<OpEncapsulateCallback>,
     pub decapsulate: Option<OpDecapsulateCallback>,
     pub trusted_writer: Option<OpTrustedWriterCallback>,
+    pub authorize: Option<OpAuthorizeCallback>,
+    pub clock: Option<OpClockCallback>,
+    pub sign: Option<OpSignCallback>,
+    pub validate_revision: Option<OpRevisionCallback>,
+    pub advance_revision: Option<OpRevisionCallback>,
 }
 
 struct CoreState {
-    payload: Option<VaultPayload>,
+    records: Option<VaultRecords>,
+    device_id: Uuid,
     callbacks: OpCallbacks,
 }
 
@@ -210,10 +344,11 @@ impl Drop for ActiveGuard<'_> {
 }
 
 impl OpCore {
-    fn new(callbacks: OpCallbacks) -> Self {
+    fn new(device_id: Uuid, callbacks: OpCallbacks) -> Self {
         Self {
             state: CoreState {
-                payload: None,
+                records: None,
+                device_id,
                 callbacks,
             },
             owner: thread::current().id(),
@@ -482,6 +617,99 @@ impl KeyProvider for CallbackProvider {
     }
 }
 
+struct BrokerAuthorization {
+    callbacks: OpCallbacks,
+}
+
+impl Authorization for BrokerAuthorization {
+    fn authorize(&self, project: &str, name: &str, now: u64) -> crate::error::Result<()> {
+        let callback = self.callbacks.authorize.ok_or(Error::CallbackFailed)?;
+        let status = unsafe {
+            callback(
+                self.callbacks.context,
+                project.as_ptr(),
+                project.len(),
+                name.as_ptr(),
+                name.len(),
+                now,
+            )
+        };
+        match status {
+            status if status == OpStatus::Ok as i32 => Ok(()),
+            status if status == OpStatus::GrantExpired as i32 => Err(Error::GrantExpired),
+            status if status == OpStatus::ProjectDenied as i32 => Err(Error::ProjectDenied),
+            status if status == OpStatus::RecordDenied as i32 => Err(Error::RecordDenied),
+            _ => Err(Error::CallbackFailed),
+        }
+    }
+}
+
+struct CallbackSigner {
+    callbacks: OpCallbacks,
+    device_id: Uuid,
+}
+
+impl EnvelopeSigner for CallbackSigner {
+    fn sign(&self, message: &[u8]) -> crate::error::Result<[u8; 64]> {
+        let callback = self.callbacks.sign.ok_or(Error::CallbackFailed)?;
+        let mut signature = [0u8; 64];
+        let status = unsafe {
+            callback(
+                self.callbacks.context,
+                self.device_id.as_bytes().as_ptr(),
+                message.as_ptr(),
+                message.len(),
+                signature.as_mut_ptr(),
+                signature.len(),
+            )
+        };
+        if status == OpStatus::Ok as i32 {
+            Ok(signature)
+        } else {
+            Err(Error::CallbackFailed)
+        }
+    }
+}
+
+fn trusted_now(callbacks: OpCallbacks) -> crate::error::Result<u64> {
+    let callback = callbacks.clock.ok_or(Error::CallbackFailed)?;
+    let mut now = 0;
+    let status = unsafe { callback(callbacks.context, &mut now) };
+    if status == OpStatus::Ok as i32 {
+        Ok(now)
+    } else {
+        Err(Error::CallbackFailed)
+    }
+}
+
+fn revision_status(status: i32) -> std::result::Result<(), OpStatus> {
+    match status {
+        status if status == OpStatus::Ok as i32 => Ok(()),
+        status if status == OpStatus::RevisionRollback as i32 => Err(OpStatus::RevisionRollback),
+        _ => Err(OpStatus::CallbackFailed),
+    }
+}
+
+fn validate_revision(
+    callbacks: OpCallbacks,
+    vault_id: Uuid,
+    revision: u64,
+) -> std::result::Result<(), OpStatus> {
+    let callback = callbacks
+        .validate_revision
+        .ok_or(OpStatus::CallbackFailed)?;
+    revision_status(unsafe { callback(callbacks.context, vault_id.as_bytes().as_ptr(), revision) })
+}
+
+fn advance_revision(
+    callbacks: OpCallbacks,
+    vault_id: Uuid,
+    revision: u64,
+) -> std::result::Result<(), OpStatus> {
+    let callback = callbacks.advance_revision.ok_or(OpStatus::CallbackFailed)?;
+    revision_status(unsafe { callback(callbacks.context, vault_id.as_bytes().as_ptr(), revision) })
+}
+
 fn status_message(status: i32) -> &'static [u8] {
     match status {
         0 => OpStatus::Ok.message(),
@@ -503,6 +731,16 @@ fn status_message(status: i32) -> &'static [u8] {
         16 => OpStatus::Panic.message(),
         17 => OpStatus::UnsupportedVersion.message(),
         18 => OpStatus::InvalidRecord.message(),
+        19 => OpStatus::GrantExpired.message(),
+        20 => OpStatus::ProjectDenied.message(),
+        21 => OpStatus::RecordDenied.message(),
+        22 => OpStatus::RecordNotFound.message(),
+        23 => OpStatus::RecordAlreadyExists.message(),
+        24 => OpStatus::RecordDeleted.message(),
+        25 => OpStatus::StaleRevision.message(),
+        26 => OpStatus::ConflictNotFound.message(),
+        27 => OpStatus::InvalidResolution.message(),
+        28 => OpStatus::RevisionRollback.message(),
         _ => b"unknown status\0",
     }
 }
@@ -562,19 +800,29 @@ pub extern "C" fn op_status_message(status: i32) -> *const c_char {
 
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn op_core_create(callbacks: OpCallbacks, output: *mut *mut OpCore) -> i32 {
+pub unsafe extern "C" fn op_core_create(
+    device_id: *const u8,
+    callbacks: OpCallbacks,
+    output: *mut *mut OpCore,
+) -> i32 {
     if output.is_null() {
         return OpStatus::InvalidArgument as i32;
     }
     unsafe { output.write(ptr::null_mut()) };
     ffi_value(|| {
+        let device_id = unsafe { read_array::<16>(device_id) }.ok_or(OpStatus::InvalidArgument)?;
         if callbacks.encapsulate.is_none()
             || callbacks.decapsulate.is_none()
             || callbacks.trusted_writer.is_none()
+            || callbacks.authorize.is_none()
+            || callbacks.clock.is_none()
+            || callbacks.sign.is_none()
+            || callbacks.validate_revision.is_none()
+            || callbacks.advance_revision.is_none()
         {
             return Err(OpStatus::InvalidArgument);
         }
-        let core = Box::new(OpCore::new(callbacks));
+        let core = Box::new(OpCore::new(Uuid::from_bytes(device_id), callbacks));
         unsafe { output.write(Box::into_raw(core)) };
         Ok(OpStatus::Ok as i32)
     })
@@ -606,7 +854,13 @@ pub unsafe extern "C" fn op_core_destroy(core: *mut OpCore) -> i32 {
 pub unsafe extern "C" fn op_core_create_vault(core: *mut OpCore, vault_id: *const u8) -> i32 {
     core_value(core, |core| {
         let vault_id = unsafe { read_array::<16>(vault_id) }.ok_or(OpStatus::InvalidArgument)?;
-        core.payload = Some(VaultPayload::new(Uuid::from_bytes(vault_id)));
+        if core.records.is_some() {
+            return Err(OpStatus::InvalidState);
+        }
+        core.records = Some(VaultRecords::new(
+            Uuid::from_bytes(vault_id),
+            core.device_id,
+        ));
         Ok(OpStatus::Ok as i32)
     })
     .unwrap_or_else(|status| status as i32)
@@ -616,9 +870,7 @@ pub unsafe extern "C" fn op_core_create_vault(core: *mut OpCore, vault_id: *cons
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_core_seal(
     core: *mut OpCore,
-    writer_device_id: *const u8,
     recipient_id: *const u8,
-    writer_signing_key: *const u8,
     output: *mut OpBuffer,
 ) -> i32 {
     if output.is_null() {
@@ -626,26 +878,26 @@ pub unsafe extern "C" fn op_core_seal(
     }
     unsafe { output.write(OpBuffer::empty()) };
     core_value(core, |core| {
-        let writer_device_id =
-            unsafe { read_array::<16>(writer_device_id) }.ok_or(OpStatus::InvalidArgument)?;
         let recipient_id =
             unsafe { read_array::<16>(recipient_id) }.ok_or(OpStatus::InvalidArgument)?;
-        let signing_key_bytes =
-            unsafe { read_array::<32>(writer_signing_key) }.ok_or(OpStatus::InvalidArgument)?;
-        let signing_key_bytes = Zeroizing::new(signing_key_bytes);
-        let signing_key = SigningKey::from_bytes(&signing_key_bytes);
-        let payload = core.payload.as_ref().ok_or(OpStatus::InvalidState)?;
+        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
+        validate_revision(core.callbacks, records.vault_id(), records.revision())?;
         let provider = CallbackProvider {
             callbacks: core.callbacks,
             recipient_id: Uuid::from_bytes(recipient_id),
         };
-        let envelope = map_result(format::seal(
-            payload,
-            Uuid::from_bytes(writer_device_id),
-            &signing_key,
+        let signer = CallbackSigner {
+            callbacks: core.callbacks,
+            device_id: core.device_id,
+        };
+        let envelope = map_result(format::seal_with_signer(
+            records.payload(),
+            core.device_id,
+            &signer,
             &[&provider],
         ))?;
         let encoded = map_result(envelope.to_bytes())?;
+        advance_revision(core.callbacks, records.vault_id(), records.revision())?;
         unsafe { output.write(OpBuffer::from_vec(encoded)) };
         Ok(OpStatus::Ok as i32)
     })
@@ -700,10 +952,357 @@ pub unsafe extern "C" fn op_core_open(
                 VerifyingKey::from_bytes(&public_key).ok()
             },
         ))?;
-        core.payload = Some(payload);
+        let records = map_result(VaultRecords::from_payload(payload, core.device_id))?;
+        validate_revision(callbacks, records.vault_id(), records.revision())?;
+        advance_revision(callbacks, records.vault_id(), records.revision())?;
+        core.records = Some(records);
         Ok(OpStatus::Ok as i32)
     })
     .unwrap_or_else(|status| status as i32)
+}
+
+unsafe fn input_text<'a>(
+    pointer: *const u8,
+    length: usize,
+) -> std::result::Result<&'a str, OpStatus> {
+    if length > crate::model::MAX_PAYLOAD_BYTES {
+        return Err(OpStatus::LimitExceeded);
+    }
+    let bytes = if pointer.is_null() {
+        if length != 0 {
+            return Err(OpStatus::InvalidArgument);
+        }
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(pointer, length) }
+    };
+    std::str::from_utf8(bytes).map_err(|_| OpStatus::InvalidArgument)
+}
+
+fn read_record_id(pointer: *const u8) -> std::result::Result<Uuid, OpStatus> {
+    let bytes = unsafe { read_array::<16>(pointer) }.ok_or(OpStatus::InvalidArgument)?;
+    Ok(Uuid::from_bytes(bytes))
+}
+
+fn record_kind(kind: u32) -> std::result::Result<SecretKind, OpStatus> {
+    match kind {
+        0 => Ok(SecretKind::Env),
+        1 => Ok(SecretKind::ApiKey),
+        2 => Ok(SecretKind::Login),
+        3 => Ok(SecretKind::Note),
+        _ => Err(OpStatus::InvalidArgument),
+    }
+}
+
+fn conflict_reason(reason: u32) -> std::result::Result<ConflictReason, OpStatus> {
+    match reason {
+        0 => Ok(ConflictReason::ConcurrentEdit),
+        1 => Ok(ConflictReason::NameCollision),
+        _ => Err(OpStatus::InvalidArgument),
+    }
+}
+
+fn conflict_resolution(resolution: u32) -> std::result::Result<ConflictResolution, OpStatus> {
+    match resolution {
+        0 => Ok(ConflictResolution::KeepCurrent),
+        1 => Ok(ConflictResolution::UseCompeting),
+        _ => Err(OpStatus::InvalidResolution),
+    }
+}
+
+fn owned_text(value: &str) -> OpBuffer {
+    OpBuffer::from_vec(value.as_bytes().to_vec())
+}
+
+fn metadata(record: &VaultRecord, revision: u64) -> OpRecordMetadata {
+    OpRecordMetadata {
+        id: *record.id.as_bytes(),
+        project: owned_text(&record.project),
+        name: owned_text(&record.name),
+        kind: match record.kind {
+            SecretKind::Env => 0,
+            SecretKind::ApiKey => 1,
+            SecretKind::Login => 2,
+            SecretKind::Note => 3,
+        },
+        url: record
+            .url
+            .as_deref()
+            .map(owned_text)
+            .unwrap_or_else(OpBuffer::empty),
+        username: record
+            .username
+            .as_deref()
+            .map(owned_text)
+            .unwrap_or_else(OpBuffer::empty),
+        modified: record.modified,
+        revision,
+    }
+}
+
+fn mutation(id: Uuid, revision: u64) -> OpRecordMutation {
+    OpRecordMutation {
+        id: *id.as_bytes(),
+        revision,
+    }
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_record_create(
+    core: *mut OpCore,
+    project: *const u8,
+    project_length: usize,
+    name: *const u8,
+    name_length: usize,
+    kind: u32,
+    value: *const u8,
+    value_length: usize,
+    output: *mut OpRecordMutation,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpRecordMutation::empty()) };
+    core_value(core, |core| {
+        let project = unsafe { input_text(project, project_length)? };
+        let name = unsafe { input_text(name, name_length)? };
+        let value = unsafe { input_text(value, value_length)? };
+        let kind = record_kind(kind)?;
+        let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
+        let now = map_result(trusted_now(core.callbacks))?;
+        let authorization = BrokerAuthorization {
+            callbacks: core.callbacks,
+        };
+        let id =
+            map_result(records.create(project, name, kind, value.to_owned(), &authorization, now))?;
+        unsafe { output.write(mutation(id, records.revision())) };
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_record_update(
+    core: *mut OpCore,
+    record_id: *const u8,
+    base_revision: u64,
+    value: *const u8,
+    value_length: usize,
+    output: *mut OpRecordMutation,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpRecordMutation::empty()) };
+    core_value(core, |core| {
+        let record_id = read_record_id(record_id)?;
+        let value = unsafe { input_text(value, value_length)? };
+        let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
+        let now = map_result(trusted_now(core.callbacks))?;
+        let authorization = BrokerAuthorization {
+            callbacks: core.callbacks,
+        };
+        map_result(records.update(
+            record_id,
+            base_revision,
+            value.to_owned(),
+            &authorization,
+            now,
+        ))?;
+        unsafe { output.write(mutation(record_id, records.revision())) };
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_record_delete(
+    core: *mut OpCore,
+    record_id: *const u8,
+    base_revision: u64,
+    output: *mut OpRecordMutation,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpRecordMutation::empty()) };
+    core_value(core, |core| {
+        let record_id = read_record_id(record_id)?;
+        let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
+        let now = map_result(trusted_now(core.callbacks))?;
+        let authorization = BrokerAuthorization {
+            callbacks: core.callbacks,
+        };
+        map_result(records.delete(record_id, base_revision, &authorization, now))?;
+        unsafe { output.write(mutation(record_id, records.revision())) };
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_record_resolve(
+    core: *mut OpCore,
+    record_id: *const u8,
+    reason: u32,
+    competing_record_id: *const u8,
+    resolution: u32,
+    output: *mut OpRecordMutation,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpRecordMutation::empty()) };
+    core_value(core, |core| {
+        let record_id = read_record_id(record_id)?;
+        let competing_record_id = read_record_id(competing_record_id)?;
+        let reason = conflict_reason(reason)?;
+        let resolution = conflict_resolution(resolution)?;
+        let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
+        let now = map_result(trusted_now(core.callbacks))?;
+        let authorization = BrokerAuthorization {
+            callbacks: core.callbacks,
+        };
+        map_result(records.resolve_conflict(
+            record_id,
+            reason,
+            competing_record_id,
+            resolution,
+            &authorization,
+            now,
+        ))?;
+        unsafe { output.write(mutation(record_id, records.revision())) };
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_record_get(
+    core: *mut OpCore,
+    record_id: *const u8,
+    output: *mut OpRecordMetadata,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpRecordMetadata::empty()) };
+    core_value(core, |core| {
+        let record_id = read_record_id(record_id)?;
+        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
+        let now = map_result(trusted_now(core.callbacks))?;
+        let authorization = BrokerAuthorization {
+            callbacks: core.callbacks,
+        };
+        let record = map_result(records.get_by_id(record_id, &authorization, now))?;
+        unsafe { output.write(metadata(record, records.revision())) };
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_record_list(
+    core: *mut OpCore,
+    project: *const u8,
+    project_length: usize,
+    output: *mut OpRecordList,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpRecordList::empty()) };
+    core_value(core, |core| {
+        let project = unsafe { input_text(project, project_length)? };
+        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
+        let now = map_result(trusted_now(core.callbacks))?;
+        let authorization = BrokerAuthorization {
+            callbacks: core.callbacks,
+        };
+        let listed = map_result(records.try_list(project, &authorization, now))?;
+        let items = listed
+            .into_iter()
+            .map(|record| metadata(record, records.revision()))
+            .collect();
+        unsafe { output.write(OpRecordList::from_vec(items)) };
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_with_secret(
+    core: *mut OpCore,
+    record_id: *const u8,
+    context: *mut c_void,
+    callback: Option<OpSecretCallback>,
+) -> i32 {
+    core_value(core, |core| {
+        let callback = callback.ok_or(OpStatus::InvalidArgument)?;
+        let record_id = read_record_id(record_id)?;
+        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
+        let now = map_result(trusted_now(core.callbacks))?;
+        let authorization = BrokerAuthorization {
+            callbacks: core.callbacks,
+        };
+        let record = map_result(records.get_by_id(record_id, &authorization, now))?;
+        let value =
+            std::str::from_utf8(record.value().as_bytes()).map_err(|_| OpStatus::InvalidRecord)?;
+        let status = unsafe { callback(context, value.as_ptr(), value.len()) };
+        if status == OpStatus::Ok as i32 {
+            Ok(OpStatus::Ok as i32)
+        } else {
+            Err(OpStatus::CallbackFailed)
+        }
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_record_metadata_free(metadata: *mut OpRecordMetadata) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if metadata.is_null() {
+            return;
+        }
+        let mut owned = unsafe { metadata.replace(OpRecordMetadata::empty()) };
+        unsafe {
+            op_buffer_free(&mut owned.project);
+            op_buffer_free(&mut owned.name);
+            op_buffer_free(&mut owned.url);
+            op_buffer_free(&mut owned.username);
+        }
+    }));
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_record_list_free(list: *mut OpRecordList) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if list.is_null() {
+            return;
+        }
+        let owned = unsafe { list.replace(OpRecordList::empty()) };
+        if owned.items.is_null() {
+            return;
+        }
+        for index in 0..owned.length {
+            unsafe { op_record_metadata_free(owned.items.add(index)) };
+        }
+        unsafe {
+            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                owned.items,
+                owned.length,
+            )));
+        }
+    }));
 }
 
 #[allow(clippy::missing_safety_doc)]

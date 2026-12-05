@@ -2,7 +2,7 @@ use std::ffi::{CStr, c_void};
 use std::ptr;
 use std::slice;
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use openpass_core::crypto::{self, HybridMaterial};
 use openpass_core::ffi::*;
 use openpass_core::format::{self, Envelope, MAX_ENVELOPE_BYTES, RecipientStanza, StanzaKind};
@@ -27,6 +27,16 @@ struct State {
     fail_encapsulate: bool,
     fail_decapsulate: bool,
     reject_writer: bool,
+    authorization_status: i32,
+    denied_name: Option<String>,
+    now: u64,
+    fail_clock: bool,
+    fail_sign: bool,
+    fail_validate_revision: bool,
+    fail_advance_revision: bool,
+    signature_checks: usize,
+    revision: Option<(Uuid, u64)>,
+    revision_advances: usize,
     reenter: bool,
     reentrant_status: i32,
     core: *mut OpCore,
@@ -48,6 +58,16 @@ impl State {
             fail_encapsulate: false,
             fail_decapsulate: false,
             reject_writer: false,
+            authorization_status: OpStatus::Ok as i32,
+            denied_name: None,
+            now: 100,
+            fail_clock: false,
+            fail_sign: false,
+            fail_validate_revision: false,
+            fail_advance_revision: false,
+            signature_checks: 0,
+            revision: None,
+            revision_advances: 0,
             reenter: false,
             reentrant_status: -1,
             core: ptr::null_mut(),
@@ -68,9 +88,17 @@ impl Fixture {
             encapsulate: Some(encapsulate),
             decapsulate: Some(decapsulate),
             trusted_writer: Some(trusted_writer),
+            authorize: Some(authorize),
+            clock: Some(clock),
+            sign: Some(sign),
+            validate_revision: Some(validate_revision),
+            advance_revision: Some(advance_revision),
         };
         let mut core = ptr::null_mut();
-        assert_eq!(test_core_create(callbacks, &mut core), OpStatus::Ok as i32);
+        assert_eq!(
+            test_core_create(WRITER_ID.as_bytes().as_ptr(), callbacks, &mut core),
+            OpStatus::Ok as i32
+        );
         state.core = core;
         let mut fixture = Self { state, core };
         fixture.create_vault();
@@ -85,19 +113,12 @@ impl Fixture {
     }
 
     fn seal(&self) -> Vec<u8> {
-        let signing_key = self.state.signing_key.to_bytes();
         let mut output = OpBuffer {
             data: ptr::null_mut(),
             length: 0,
         };
         assert_eq!(
-            test_core_seal(
-                self.core,
-                WRITER_ID.as_bytes().as_ptr(),
-                RECIPIENT_ID.as_bytes().as_ptr(),
-                signing_key.as_ptr(),
-                &mut output,
-            ),
+            test_core_seal(self.core, RECIPIENT_ID.as_bytes().as_ptr(), &mut output,),
             OpStatus::Ok as i32
         );
         assert!(!output.data.is_null());
@@ -116,6 +137,72 @@ impl Fixture {
             encoded.len(),
             VAULT_ID.as_bytes().as_ptr(),
             RECIPIENT_ID.as_bytes().as_ptr(),
+        )
+    }
+
+    fn create_record(&self, name: &str, value: &str) -> OpRecordMutation {
+        let mut output = OpRecordMutation {
+            id: [0; 16],
+            revision: 0,
+        };
+        assert_eq!(
+            test_record_create(self.core, "acme", name, 1, value, &mut output,),
+            OpStatus::Ok as i32
+        );
+        assert_ne!(output.id, [0; 16]);
+        output
+    }
+
+    fn secret(&self, id: [u8; 16]) -> String {
+        let mut value = String::new();
+        assert_eq!(
+            test_with_secret(self.core, id, &mut value),
+            OpStatus::Ok as i32
+        );
+        value
+    }
+}
+
+struct SecretContext<'a> {
+    value: &'a mut String,
+    status: i32,
+    reentrant: bool,
+    reentrant_status: i32,
+    core: *mut OpCore,
+    record_id: [u8; 16],
+}
+
+unsafe extern "C" fn read_secret(
+    context: *mut c_void,
+    value: *const u8,
+    value_length: usize,
+) -> i32 {
+    let context = unsafe { &mut *context.cast::<SecretContext>() };
+    if context.reentrant {
+        let status = test_with_secret(context.core, context.record_id, context.value);
+        context.reentrant_status = status;
+        return OpStatus::Ok as i32;
+    }
+    let bytes = unsafe { slice::from_raw_parts(value, value_length) };
+    *context.value = std::str::from_utf8(bytes).unwrap().to_owned();
+    context.status
+}
+
+fn test_with_secret(core: *mut OpCore, id: [u8; 16], value: &mut String) -> i32 {
+    let mut context = SecretContext {
+        value,
+        status: OpStatus::Ok as i32,
+        reentrant: false,
+        reentrant_status: -1,
+        core,
+        record_id: id,
+    };
+    unsafe {
+        op_core_with_secret(
+            core,
+            id.as_ptr(),
+            (&mut context as *mut SecretContext).cast(),
+            Some(read_secret),
         )
     }
 }
@@ -314,8 +401,119 @@ unsafe extern "C" fn trusted_writer(
     }
 }
 
-fn test_core_create(callbacks: OpCallbacks, output: *mut *mut OpCore) -> i32 {
-    unsafe { op_core_create(callbacks, output) }
+unsafe extern "C" fn authorize(
+    context: *mut c_void,
+    _project: *const u8,
+    _project_length: usize,
+    name: *const u8,
+    name_length: usize,
+    now: u64,
+) -> i32 {
+    let state = unsafe { state(context) };
+    if state.authorization_status != OpStatus::Ok as i32 {
+        return state.authorization_status;
+    }
+    assert_eq!(now, state.now);
+    let name = unsafe { slice::from_raw_parts(name, name_length) };
+    if state
+        .denied_name
+        .as_ref()
+        .is_some_and(|denied| denied.as_bytes() == name)
+    {
+        OpStatus::RecordDenied as i32
+    } else {
+        OpStatus::Ok as i32
+    }
+}
+
+unsafe extern "C" fn clock(context: *mut c_void, now: *mut u64) -> i32 {
+    let state = unsafe { state(context) };
+    if state.fail_clock {
+        return OpStatus::CallbackFailed as i32;
+    }
+    unsafe { now.write(state.now) };
+    OpStatus::Ok as i32
+}
+
+unsafe extern "C" fn sign(
+    context: *mut c_void,
+    writer_device_id: *const u8,
+    message: *const u8,
+    message_length: usize,
+    signature: *mut u8,
+    signature_length: usize,
+) -> i32 {
+    let state = unsafe { state(context) };
+    state.signature_checks += 1;
+    if state.fail_sign
+        || unsafe { slice::from_raw_parts(writer_device_id, 16) } != WRITER_ID.as_bytes()
+        || message_length != 32
+        || signature_length != 64
+    {
+        return OpStatus::CallbackFailed as i32;
+    }
+    let signature_bytes = state
+        .signing_key
+        .sign(unsafe { slice::from_raw_parts(message, message_length) })
+        .to_bytes();
+    if unsafe { copy_output(signature, signature_length, &signature_bytes) } {
+        OpStatus::Ok as i32
+    } else {
+        OpStatus::InvalidArgument as i32
+    }
+}
+
+fn check_revision(state: &State, vault_id: Uuid, revision: u64) -> bool {
+    state
+        .revision
+        .is_none_or(|(current_vault, current_revision)| {
+            current_vault != vault_id || current_revision <= revision
+        })
+}
+
+unsafe extern "C" fn validate_revision(
+    context: *mut c_void,
+    vault_id: *const u8,
+    revision: u64,
+) -> i32 {
+    let state = unsafe { state(context) };
+    if state.fail_validate_revision {
+        return OpStatus::CallbackFailed as i32;
+    }
+    let vault_id = Uuid::from_bytes(unsafe { read_bytes(vault_id) });
+    if check_revision(state, vault_id, revision) {
+        OpStatus::Ok as i32
+    } else {
+        OpStatus::RevisionRollback as i32
+    }
+}
+
+unsafe extern "C" fn advance_revision(
+    context: *mut c_void,
+    vault_id: *const u8,
+    revision: u64,
+) -> i32 {
+    let state = unsafe { state(context) };
+    if state.fail_advance_revision {
+        return OpStatus::CallbackFailed as i32;
+    }
+    let vault_id = Uuid::from_bytes(unsafe { read_bytes(vault_id) });
+    if !check_revision(state, vault_id, revision) {
+        return OpStatus::RevisionRollback as i32;
+    }
+    state.revision = Some((vault_id, revision));
+    state.revision_advances += 1;
+    OpStatus::Ok as i32
+}
+
+unsafe fn read_bytes(pointer: *const u8) -> [u8; 16] {
+    unsafe { slice::from_raw_parts(pointer, 16) }
+        .try_into()
+        .unwrap()
+}
+
+fn test_core_create(device_id: *const u8, callbacks: OpCallbacks, output: *mut *mut OpCore) -> i32 {
+    unsafe { op_core_create(device_id, callbacks, output) }
 }
 
 fn test_core_destroy(core: *mut OpCore) -> i32 {
@@ -326,22 +524,8 @@ fn test_core_create_vault(core: *mut OpCore, vault_id: *const u8) -> i32 {
     unsafe { op_core_create_vault(core, vault_id) }
 }
 
-fn test_core_seal(
-    core: *mut OpCore,
-    writer_device_id: *const u8,
-    recipient_id: *const u8,
-    writer_signing_key: *const u8,
-    output: *mut OpBuffer,
-) -> i32 {
-    unsafe {
-        op_core_seal(
-            core,
-            writer_device_id,
-            recipient_id,
-            writer_signing_key,
-            output,
-        )
-    }
+fn test_core_seal(core: *mut OpCore, recipient_id: *const u8, output: *mut OpBuffer) -> i32 {
+    unsafe { op_core_seal(core, recipient_id, output) }
 }
 
 fn test_core_open(
@@ -362,6 +546,72 @@ fn test_core_open(
     }
 }
 
+fn test_record_create(
+    core: *mut OpCore,
+    project: &str,
+    name: &str,
+    kind: u32,
+    value: &str,
+    output: *mut OpRecordMutation,
+) -> i32 {
+    unsafe {
+        op_core_record_create(
+            core,
+            project.as_ptr(),
+            project.len(),
+            name.as_ptr(),
+            name.len(),
+            kind,
+            value.as_ptr(),
+            value.len(),
+            output,
+        )
+    }
+}
+
+fn test_record_update(
+    core: *mut OpCore,
+    id: [u8; 16],
+    base_revision: u64,
+    value: &str,
+    output: *mut OpRecordMutation,
+) -> i32 {
+    unsafe {
+        op_core_record_update(
+            core,
+            id.as_ptr(),
+            base_revision,
+            value.as_ptr(),
+            value.len(),
+            output,
+        )
+    }
+}
+
+fn test_record_delete(
+    core: *mut OpCore,
+    id: [u8; 16],
+    base_revision: u64,
+    output: *mut OpRecordMutation,
+) -> i32 {
+    unsafe { op_core_record_delete(core, id.as_ptr(), base_revision, output) }
+}
+
+fn test_record_get(core: *mut OpCore, id: [u8; 16], output: *mut OpRecordMetadata) -> i32 {
+    unsafe { op_core_record_get(core, id.as_ptr(), output) }
+}
+
+fn test_record_list(core: *mut OpCore, project: &str, output: *mut OpRecordList) -> i32 {
+    unsafe { op_core_record_list(core, project.as_ptr(), project.len(), output) }
+}
+
+fn buffer_text(buffer: &OpBuffer) -> &str {
+    if buffer.length == 0 {
+        return "";
+    }
+    std::str::from_utf8(unsafe { slice::from_raw_parts(buffer.data, buffer.length) }).unwrap()
+}
+
 fn test_buffer_free(buffer: *mut OpBuffer) {
     unsafe { op_buffer_free(buffer) }
 }
@@ -376,6 +626,376 @@ fn seal_open_reopen_without_plaintext_api() {
     assert_ne!(sealed, resealed);
     assert_eq!(fixture.open(&resealed), OpStatus::Ok as i32);
     assert_eq!(fixture.state.decapsulations, 2);
+}
+
+#[test]
+fn record_crud_authorization_and_metadata_redaction() {
+    let mut fixture = Fixture::new();
+    let canary = "OPENPASS-CANARY-9f42ad11";
+    let created = fixture.create_record("TOKEN", canary);
+    assert_eq!(created.revision, 1);
+    assert_eq!(fixture.secret(created.id), canary);
+
+    let mut metadata = OpRecordMetadata {
+        id: [0; 16],
+        project: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        name: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        kind: 0,
+        url: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        username: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        modified: 0,
+        revision: 0,
+    };
+    assert_eq!(
+        test_record_get(fixture.core, created.id, &mut metadata),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(metadata.id, created.id);
+    assert_eq!(buffer_text(&metadata.project), "acme");
+    assert_eq!(buffer_text(&metadata.name), "TOKEN");
+    assert_eq!(metadata.kind, 1);
+    assert!(metadata.url.data.is_null());
+    assert!(metadata.username.data.is_null());
+    assert_eq!(metadata.modified, 100);
+    assert_eq!(metadata.revision, 1);
+    for buffer in [
+        &metadata.project,
+        &metadata.name,
+        &metadata.url,
+        &metadata.username,
+    ] {
+        assert!(!buffer_text(buffer).contains(canary));
+    }
+    unsafe { op_record_metadata_free(&mut metadata) };
+    assert_eq!(metadata.id, [0; 16]);
+    assert_eq!(metadata.revision, 0);
+    assert!(metadata.project.data.is_null());
+
+    let mut list = OpRecordList {
+        items: ptr::null_mut(),
+        length: 0,
+    };
+    assert_eq!(
+        test_record_list(fixture.core, "acme", &mut list),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(list.length, 1);
+    let listed = unsafe { &*list.items };
+    assert_eq!(listed.id, created.id);
+    assert!(!buffer_text(&listed.project).contains(canary));
+    assert!(!buffer_text(&listed.name).contains(canary));
+    unsafe { op_record_list_free(&mut list) };
+    assert!(list.items.is_null());
+    assert_eq!(list.length, 0);
+
+    let mut denied_metadata = OpRecordMetadata {
+        id: [0; 16],
+        project: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        name: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        kind: 0,
+        url: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        username: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        modified: 0,
+        revision: 0,
+    };
+    fixture.state.denied_name = Some("TOKEN".to_owned());
+    assert_eq!(
+        test_record_get(fixture.core, created.id, &mut denied_metadata),
+        OpStatus::RecordDenied as i32
+    );
+    assert_eq!(denied_metadata.id, [0; 16]);
+    assert!(denied_metadata.project.data.is_null());
+    assert_eq!(
+        test_record_list(fixture.core, "acme", &mut list),
+        OpStatus::Ok as i32
+    );
+    assert!(list.items.is_null());
+    assert_eq!(list.length, 0);
+    let mut secret = String::new();
+    assert_eq!(
+        test_with_secret(fixture.core, created.id, &mut secret),
+        OpStatus::RecordDenied as i32
+    );
+    assert!(secret.is_empty());
+    fixture.state.denied_name = None;
+
+    for status in [
+        OpStatus::GrantExpired,
+        OpStatus::ProjectDenied,
+        OpStatus::RecordDenied,
+    ] {
+        fixture.state.authorization_status = status as i32;
+        assert_eq!(
+            test_with_secret(fixture.core, created.id, &mut secret),
+            status as i32
+        );
+    }
+    fixture.state.authorization_status = OpStatus::InternalError as i32;
+    assert_eq!(
+        test_record_list(fixture.core, "acme", &mut list),
+        OpStatus::CallbackFailed as i32
+    );
+    assert!(list.items.is_null());
+    assert_eq!(list.length, 0);
+    fixture.state.authorization_status = OpStatus::Ok as i32;
+
+    let mut updated = OpRecordMutation {
+        id: [0; 16],
+        revision: 0,
+    };
+    assert_eq!(
+        test_record_update(fixture.core, created.id, 1, "replacement", &mut updated),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(updated.id, created.id);
+    assert_eq!(updated.revision, 2);
+    assert_eq!(fixture.secret(created.id), "replacement");
+
+    let mut deleted = OpRecordMutation {
+        id: [0; 16],
+        revision: 0,
+    };
+    assert_eq!(
+        test_record_delete(fixture.core, created.id, 2, &mut deleted),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(deleted.revision, 3);
+    assert_eq!(
+        test_with_secret(fixture.core, created.id, &mut secret),
+        OpStatus::RecordNotFound as i32
+    );
+}
+
+#[test]
+fn denied_stale_and_failed_callback_mutations_preserve_state_and_empty_outputs() {
+    let mut fixture = Fixture::new();
+    let created = fixture.create_record("TOKEN", "original");
+    let mut output = OpRecordMutation {
+        id: [0; 16],
+        revision: 0,
+    };
+    assert_eq!(
+        test_record_update(fixture.core, created.id, 0, "stale", &mut output),
+        OpStatus::StaleRevision as i32
+    );
+    assert_eq!(output.id, [0; 16]);
+    assert_eq!(output.revision, 0);
+    assert_eq!(fixture.secret(created.id), "original");
+
+    fixture.state.authorization_status = OpStatus::RecordDenied as i32;
+    assert_eq!(
+        test_record_update(fixture.core, created.id, 1, "denied", &mut output),
+        OpStatus::RecordDenied as i32
+    );
+    assert_eq!(output.id, [0; 16]);
+    fixture.state.authorization_status = OpStatus::Ok as i32;
+
+    fixture.state.fail_clock = true;
+    assert_eq!(
+        test_record_update(fixture.core, created.id, 1, "clock", &mut output),
+        OpStatus::CallbackFailed as i32
+    );
+    assert_eq!(output.revision, 0);
+    fixture.state.fail_clock = false;
+    assert_eq!(fixture.secret(created.id), "original");
+
+    let mut duplicate = OpRecordMutation {
+        id: [0; 16],
+        revision: 0,
+    };
+    assert_eq!(
+        test_record_create(
+            fixture.core,
+            "acme",
+            "TOKEN",
+            1,
+            "duplicate",
+            &mut duplicate
+        ),
+        OpStatus::RecordAlreadyExists as i32
+    );
+    assert_eq!(duplicate.id, [0; 16]);
+    assert_eq!(duplicate.revision, 0);
+    assert_eq!(fixture.secret(created.id), "original");
+
+    assert_eq!(
+        unsafe {
+            op_core_record_create(
+                fixture.core,
+                "acme".as_ptr(),
+                4,
+                "INVALID".as_ptr(),
+                7,
+                1,
+                [0xff].as_ptr(),
+                1,
+                &mut duplicate,
+            )
+        },
+        OpStatus::InvalidArgument as i32
+    );
+    assert_eq!(duplicate.id, [0; 16]);
+    let second = fixture.create_record("OTHER", "valid");
+    assert_eq!(second.revision, 2);
+}
+
+#[test]
+fn secret_callback_failures_and_reentry_do_not_mutate_records() {
+    let fixture = Fixture::new();
+    let created = fixture.create_record("TOKEN", "original");
+    let mut secret = String::new();
+    let mut context = SecretContext {
+        value: &mut secret,
+        status: OpStatus::CallbackFailed as i32,
+        reentrant: false,
+        reentrant_status: -1,
+        core: fixture.core,
+        record_id: created.id,
+    };
+    assert_eq!(
+        unsafe {
+            op_core_with_secret(
+                fixture.core,
+                created.id.as_ptr(),
+                (&mut context as *mut SecretContext).cast(),
+                Some(read_secret),
+            )
+        },
+        OpStatus::CallbackFailed as i32
+    );
+    assert_eq!(context.value, "original");
+    assert_eq!(fixture.secret(created.id), "original");
+
+    let mut nested_value = String::new();
+    let mut nested = SecretContext {
+        value: &mut nested_value,
+        status: OpStatus::Ok as i32,
+        reentrant: true,
+        reentrant_status: -1,
+        core: fixture.core,
+        record_id: created.id,
+    };
+    assert_eq!(
+        unsafe {
+            op_core_with_secret(
+                fixture.core,
+                created.id.as_ptr(),
+                (&mut nested as *mut SecretContext).cast(),
+                Some(read_secret),
+            )
+        },
+        OpStatus::Ok as i32
+    );
+    assert_eq!(nested.reentrant_status, OpStatus::Reentrant as i32);
+}
+
+#[test]
+fn create_vault_rejects_replacement_and_seal_uses_fixed_identity() {
+    let fixture = Fixture::new();
+    let created = fixture.create_record("TOKEN", "original");
+    assert_eq!(
+        test_core_create_vault(fixture.core, VAULT_ID.as_bytes().as_ptr()),
+        OpStatus::InvalidState as i32
+    );
+    assert_eq!(fixture.secret(created.id), "original");
+    let sealed = fixture.seal();
+    assert_eq!(
+        Envelope::from_bytes(&sealed).unwrap().writer_device_id,
+        WRITER_ID
+    );
+    assert_eq!(fixture.state.signature_checks, 1);
+}
+
+#[test]
+fn seal_revision_and_signing_failures_return_empty_output() {
+    let mut fixture = Fixture::new();
+    let mut output = OpBuffer {
+        data: ptr::null_mut(),
+        length: 0,
+    };
+    fixture.state.fail_validate_revision = true;
+    assert_eq!(
+        test_core_seal(fixture.core, RECIPIENT_ID.as_bytes().as_ptr(), &mut output),
+        OpStatus::CallbackFailed as i32
+    );
+    assert!(output.data.is_null());
+    assert_eq!(output.length, 0);
+    assert_eq!(fixture.state.encapsulations, 0);
+    fixture.state.fail_validate_revision = false;
+
+    fixture.state.fail_sign = true;
+    assert_eq!(
+        test_core_seal(fixture.core, RECIPIENT_ID.as_bytes().as_ptr(), &mut output),
+        OpStatus::CallbackFailed as i32
+    );
+    assert!(output.data.is_null());
+    assert_eq!(output.length, 0);
+    assert_eq!(fixture.state.revision_advances, 0);
+    fixture.state.fail_sign = false;
+
+    fixture.state.fail_advance_revision = true;
+    assert_eq!(
+        test_core_seal(fixture.core, RECIPIENT_ID.as_bytes().as_ptr(), &mut output),
+        OpStatus::CallbackFailed as i32
+    );
+    assert!(output.data.is_null());
+    assert_eq!(output.length, 0);
+    assert_eq!(fixture.state.revision_advances, 0);
+    fixture.state.fail_advance_revision = false;
+    let _ = fixture.seal();
+    assert_eq!(fixture.state.revision_advances, 1);
+}
+
+#[test]
+fn rollback_and_failed_open_adoption_preserve_existing_records() {
+    let mut fixture = Fixture::new();
+    let empty = fixture.seal();
+    let created = fixture.create_record("TOKEN", "current");
+    let current = fixture.seal();
+    assert_eq!(fixture.open(&empty), OpStatus::RevisionRollback as i32);
+    assert_eq!(fixture.secret(created.id), "current");
+    assert_eq!(fixture.open(&current), OpStatus::Ok as i32);
+
+    fixture.state.fail_advance_revision = true;
+    fixture.state.revision = None;
+    assert_eq!(fixture.open(&empty), OpStatus::CallbackFailed as i32);
+    assert_eq!(fixture.secret(created.id), "current");
+}
+
+#[test]
+fn rejected_open_does_not_advance_revision() {
+    let fixture = Fixture::new();
+    let sealed = fixture.seal();
+    let before = fixture.state.revision_advances;
+    let mut tampered = sealed;
+    let signature_offset = tampered.len() - 1;
+    tampered[signature_offset] ^= 1;
+    assert_eq!(fixture.open(&tampered), OpStatus::InvalidSignature as i32);
+    assert_eq!(fixture.state.revision_advances, before);
 }
 
 #[test]
@@ -422,19 +1042,12 @@ fn rejects_null_truncated_and_oversized_buffers() {
 fn callback_failures_are_non_secret_statuses() {
     let mut fixture = Fixture::new();
     fixture.state.fail_encapsulate = true;
-    let signing_key = fixture.state.signing_key.to_bytes();
     let mut output = OpBuffer {
         data: ptr::null_mut(),
         length: 0,
     };
     assert_eq!(
-        test_core_seal(
-            fixture.core,
-            WRITER_ID.as_bytes().as_ptr(),
-            RECIPIENT_ID.as_bytes().as_ptr(),
-            signing_key.as_ptr(),
-            &mut output,
-        ),
+        test_core_seal(fixture.core, RECIPIENT_ID.as_bytes().as_ptr(), &mut output,),
         OpStatus::CallbackFailed as i32
     );
     assert!(output.data.is_null());
@@ -603,10 +1216,15 @@ fn active_panic_resets_state_and_allows_use_and_destroy() {
         op_core_test_active_panic(fixture.core),
         OpStatus::Panic as i32
     );
+    let mut list = OpRecordList {
+        items: ptr::null_mut(),
+        length: 0,
+    };
     assert_eq!(
-        test_core_create_vault(fixture.core, VAULT_ID.as_bytes().as_ptr()),
+        test_record_list(fixture.core, "acme", &mut list),
         OpStatus::Ok as i32
     );
+    unsafe { op_record_list_free(&mut list) };
     let sealed = fixture.seal();
     assert_eq!(fixture.open(&sealed), OpStatus::Ok as i32);
     assert_eq!(test_core_destroy(fixture.core), OpStatus::Ok as i32);
