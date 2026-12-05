@@ -129,6 +129,20 @@ The decoder rejects unknown or duplicate fields, duplicate record ids, empty pro
 | CBOR nesting depth | 32 |
 | CBOR items | 100,000 |
 
+## High-level record operations
+
+`VaultRecords` owns a payload and a writer device id. `from_payload` applies the payload decoder's validation to an already decoded value, rejects duplicate live `(project, name)` pairs, orphan or ambiguous conflict selectors, conflicts with inconsistent shapes, and oversized data. Adopting a payload scrubs the value of every tombstone, including tombstones in conflict copies.
+
+Every grant-authorized read and mutation accepts a caller-supplied `now`; the core does not read the wall clock. `get`, `create`, `set`, `update` and `delete` require a live exact `(project, key)` policy grant. `set` is the creation convenience operation and does not overwrite an existing live name. `list` returns only live records whose own exact grant is live. Missing, unauthorized and expired entries are omitted without failing the rest of the list or identifying which records were present.
+
+Creation generates a random record UUID and starts the writer's version-vector counter at 1. Updates replace the secret value of an existing live UUID and require `base_revision` to equal the current vault revision. Deletion has the same base-revision check, writes a tombstone and immediately empties its secret value. Repeating deletion or updating a tombstone fails. A failed operation does not change records, conflicts, clocks or revision.
+
+Each successful record mutation sets the writer counter to one greater than the maximum counter in the current record, sets `modified` to the supplied `now`, and advances vault revision once. Counter, clock-capacity and revision overflow are errors rather than wraparound or panic conditions.
+
+A conflict is selected by `(record_id, reason, competing_record.id)`. Resolution requires live exact grants for both current and competing records. `UseCompeting` copies its content onto the anchored current UUID, merges both clocks before advancing the writer counter, removes exactly that conflict and advances revision once. `resolve` selects this behavior. `KeepCurrent` leaves the record and its clock unchanged, removes exactly that conflict and advances revision once as an explicit conflict decision. Missing and already-resolved conflicts fail without mutation. Name-collision resolution retains one anchored live record, preventing duplicate live names. A tombstoned current or competing record cannot be selected as live content, so resolution cannot resurrect a deletion.
+
+`VaultRecords::merge` is immutable: it returns a new owned value and leaves the receiver unchanged. It uses the normal merge rule `max(local_revision, remote_revision) + 1`; an older remote cannot directly replace the receiver with stale bytes. The caller chooses the writer device id attached to the returned value. No distributed stale-envelope detection or rollback high-water mark is added by this wrapper.
+
 ## Merge rules
 
 Merge requires equal `vault_id`. Records are matched by `id`:

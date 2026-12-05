@@ -30,6 +30,18 @@ pub enum Error {
     ProjectDenied,
     #[error("record access denied")]
     RecordDenied,
+    #[error("record not found")]
+    RecordNotFound,
+    #[error("live record name already exists")]
+    RecordAlreadyExists,
+    #[error("record is deleted")]
+    RecordDeleted,
+    #[error("vault revision is stale")]
+    StaleRevision,
+    #[error("conflict not found")]
+    ConflictNotFound,
+    #[error("conflict resolution is invalid")]
+    InvalidResolution,
     #[error("audit chain is invalid")]
     InvalidAuditChain,
     #[error("invalid storage configuration")]
