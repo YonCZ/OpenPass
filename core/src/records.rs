@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use uuid::Uuid;
-use zeroize::Zeroize;
 
 use crate::error::{Error, Result};
 use crate::merge::merge_payloads;
@@ -297,7 +296,7 @@ impl VaultRecords {
         let vclock = advance_vclock(&current.vclock, None, self.device_id)?;
         let mut staged = self.payload.clone();
         let record = staged_record_mut(&mut staged, record_id)?;
-        record.value.zeroize();
+        record.scrub_secrets();
         record.deleted = true;
         record.vclock = vclock;
         record.modified = now;
@@ -342,14 +341,21 @@ impl VaultRecords {
                     && conflict.reason == reason
                     && conflict.competing_record.id == competing_record_id
             })
+            .cloned()
             .ok_or(Error::ConflictNotFound)?;
-        let current = self.record(record_id)?;
-        policy.authorize_record(current, now)?;
+        let current = self.record(record_id)?.clone();
+        policy.authorize_record(&current, now)?;
         policy.authorize_record(&conflict.competing_record, now)?;
         let revision = next_revision(self.payload.revision)?;
         let mut staged = self.payload.clone();
         if resolution == ConflictResolution::UseCompeting {
-            if current.deleted || conflict.competing_record.deleted {
+            if current.deleted
+                || conflict.competing_record.deleted
+                || staged
+                    .records
+                    .iter()
+                    .any(|record| record.id == competing_record_id && record.deleted)
+            {
                 return Err(Error::InvalidResolution);
             }
             if staged.records.iter().any(|record| {
@@ -360,22 +366,55 @@ impl VaultRecords {
             }) {
                 return Err(Error::RecordAlreadyExists);
             }
-            let vclock = advance_vclock(
-                &current.vclock,
-                Some(&conflict.competing_record.vclock),
+        }
+        let vclock = advance_vclock(
+            &current.vclock,
+            Some(&conflict.competing_record.vclock),
+            self.device_id,
+        )?;
+        let competing = conflict.competing_record.clone();
+        let record = staged_record_mut(&mut staged, record_id)?;
+        if resolution == ConflictResolution::UseCompeting {
+            record.project = competing.project.clone();
+            record.name = competing.name.clone();
+            record.kind = competing.kind;
+            record.url = competing.url.clone();
+            record.username = competing.username.clone();
+            record.value = competing.value.clone();
+            record.notes = competing.notes.clone();
+        }
+        record.vclock = vclock;
+        record.modified = now;
+        if reason == ConflictReason::NameCollision {
+            let existing = staged
+                .records
+                .iter()
+                .find(|record| record.id == competing_record_id)
+                .cloned();
+            let tombstone_vclock = advance_vclock(
+                &competing.vclock,
+                existing.as_ref().map(|record| &record.vclock),
                 self.device_id,
             )?;
-            let competing = conflict.competing_record.clone();
-            let record = staged_record_mut(&mut staged, record_id)?;
-            record.project = competing.project;
-            record.name = competing.name;
-            record.kind = competing.kind;
-            record.url = competing.url;
-            record.username = competing.username;
-            record.value = competing.value;
-            record.notes = competing.notes;
-            record.vclock = vclock;
-            record.modified = now;
+            let mut tombstone = existing.unwrap_or_else(|| competing.clone());
+            tombstone.scrub_secrets();
+            tombstone.deleted = true;
+            tombstone.vclock = tombstone_vclock;
+            tombstone.modified = now;
+            match staged
+                .records
+                .iter_mut()
+                .find(|record| record.id == competing_record_id)
+            {
+                Some(record) => *record = tombstone,
+                None => {
+                    if staged.records.len() >= MAX_RECORDS {
+                        return Err(Error::LimitExceeded);
+                    }
+                    staged.records.push(tombstone);
+                    staged.records.sort_by_key(|record| record.id);
+                }
+            }
         }
         let index = staged
             .conflicts
@@ -486,12 +525,12 @@ fn validate_payload(payload: &VaultPayload) -> Result<()> {
 fn scrub_tombstones(payload: &mut VaultPayload) {
     for record in &mut payload.records {
         if record.deleted {
-            record.value.zeroize();
+            record.scrub_secrets();
         }
     }
     for conflict in &mut payload.conflicts {
         if conflict.competing_record.deleted {
-            conflict.competing_record.value.zeroize();
+            conflict.competing_record.scrub_secrets();
         }
     }
 }
@@ -520,9 +559,8 @@ fn advance_vclock(
         return Err(Error::LimitExceeded);
     }
     let counter = merged
-        .values()
+        .get(&device_id)
         .copied()
-        .max()
         .unwrap_or(0)
         .checked_add(1)
         .ok_or(Error::LimitExceeded)?;
