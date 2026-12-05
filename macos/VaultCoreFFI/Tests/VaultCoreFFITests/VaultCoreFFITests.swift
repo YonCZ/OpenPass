@@ -48,15 +48,19 @@ private struct Fixture: Decodable {
 
 private final class FixtureHybrid: HybridCryptography {
     let fixture: Fixture
+    let recipientID: UUID
+    var encapsulations = 0
     var decapsulations = 0
 
-    init(fixture: Fixture) {
+    init(fixture: Fixture, recipientID: UUID? = nil) {
         self.fixture = fixture
+        self.recipientID = recipientID ?? fixture.recipientID
     }
 
     func encapsulate(vaultID: UUID, recipientID: UUID) throws -> HybridEncapsulation {
+        encapsulations += 1
         #expect(vaultID == fixture.vaultID)
-        #expect(recipientID == fixture.recipientID)
+        #expect(recipientID == self.recipientID)
         return HybridEncapsulation(
             mlkemCiphertext: fixture.mlkemCiphertext.data,
             mlkemPublicKey: fixture.mlkemPublicKey.data,
@@ -74,7 +78,7 @@ private final class FixtureHybrid: HybridCryptography {
     ) throws -> HybridSharedSecrets {
         decapsulations += 1
         #expect(vaultID == fixture.vaultID)
-        #expect(recipientID == fixture.recipientID)
+        #expect(recipientID == self.recipientID)
         #expect(ciphertext.mlkemCiphertext == fixture.mlkemCiphertext.data)
         #expect(ciphertext.mlkemPublicKey == fixture.mlkemPublicKey.data)
         #expect(ciphertext.p256Ciphertext == fixture.p256Ciphertext.data)
@@ -145,6 +149,9 @@ private final class TestRevisions: VaultRevisionStore {
     var values: [UUID: UInt64] = [:]
     var calls = 0
     var advances = 0
+    var mergeCalls = 0
+    var mergeAdvances = 0
+    var mergeInputs: [(remote: UInt64, merged: UInt64)] = []
     var fails = false
 
     struct Failure: Error {}
@@ -158,6 +165,25 @@ private final class TestRevisions: VaultRevisionStore {
         }
         values[vaultID] = revision
         advances += 1
+    }
+
+    func validateAndAdvance(
+        vaultID: UUID,
+        remoteRevision: UInt64,
+        mergedRevision: UInt64
+    ) throws {
+        mergeCalls += 1
+        mergeInputs.append((remoteRevision, mergedRevision))
+        if fails { throw Failure() }
+        let stored = values[vaultID] ?? 0
+        guard remoteRevision >= stored else {
+            throw KeychainStoreError.revisionRegression(stored: stored, requested: remoteRevision)
+        }
+        guard mergedRevision > max(remoteRevision, stored) else {
+            throw KeychainStoreError.invalidMergeRevision(remote: remoteRevision, merged: mergedRevision)
+        }
+        values[vaultID] = mergedRevision
+        mergeAdvances += 1
     }
 }
 
@@ -499,6 +525,118 @@ func vaultCoreUsesFakeBackedKeychainRevisionStore() throws {
     }
     #expect(secret == "current")
     try core.open(current, expectedVaultID: fixture.vaultID, recipientID: fixture.recipientID)
+}
+
+@Test
+func retainedRecipientsUseTheirOwnProvidersAndOpenMergedOutput() throws {
+    let fixture = try Fixture.load()
+    let otherRecipient = UUID()
+    let revisions = TestRevisions()
+
+    func makeCore(hybrids: [FixtureHybrid], revisions: TestRevisions = TestRevisions()) throws -> VaultCore {
+        let providers: [(UUID, any HybridCryptography)] = hybrids.map {
+            ($0.recipientID, $0)
+        }
+        return try VaultCore(
+            deviceID: fixture.writerDeviceID,
+            hybrid: HybridCryptographyRegistry(providers: providers),
+            writers: FixtureWriters(fixture: fixture),
+            authorization: TestAuthorization(),
+            clock: TestClock(),
+            signer: FixtureSigner(fixture: fixture),
+            revisions: revisions
+        )
+    }
+
+    func secret(core: VaultCore, id: UUID) throws -> String {
+        var value = ""
+        try core.withRecordSecret(id: id) { value = String(decoding: $0, as: UTF8.self) }
+        return value
+    }
+
+    let firstProvider = FixtureHybrid(fixture: fixture)
+    let secondProvider = FixtureHybrid(fixture: fixture, recipientID: otherRecipient)
+    let local = try makeCore(hybrids: [firstProvider, secondProvider], revisions: revisions)
+    try local.createVault(id: fixture.vaultID)
+    let localRecord = try local.createRecord(project: "acme", name: "LOCAL", kind: .apiKey, value: "local")
+    let remote = try makeCore(hybrids: [
+        FixtureHybrid(fixture: fixture),
+        FixtureHybrid(fixture: fixture, recipientID: otherRecipient),
+    ])
+    try remote.createVault(id: fixture.vaultID)
+    let remoteRecord = try remote.createRecord(project: "acme", name: "REMOTE", kind: .apiKey, value: "remote")
+    let remoteEnvelope = try remote.seal(recipientIDs: [otherRecipient])
+    let merged = try local.merge(
+        remoteEnvelope,
+        expectedVaultID: fixture.vaultID,
+        recipientIDs: [fixture.recipientID, otherRecipient, otherRecipient]
+    )
+    #expect(merged != remoteEnvelope)
+    #expect(merged[38] == 0 && merged[39] == 2)
+    #expect(secondProvider.encapsulations == 1)
+    #expect(revisions.mergeCalls == 1)
+    #expect(revisions.mergeAdvances == 1)
+    #expect(revisions.mergeInputs.map { [$0.remote, $0.merged] } == [[1, 2]])
+    #expect(try secret(core: local, id: localRecord.id) == "local")
+    #expect(try secret(core: local, id: remoteRecord.id) == "remote")
+
+    for recipientID in [fixture.recipientID, otherRecipient] {
+        let opener = try makeCore(hybrids: [FixtureHybrid(fixture: fixture, recipientID: recipientID)])
+        try opener.open(merged, expectedVaultID: fixture.vaultID, recipientID: recipientID)
+        #expect(try secret(core: opener, id: localRecord.id) == "local")
+        #expect(try secret(core: opener, id: remoteRecord.id) == "remote")
+    }
+
+    #expect(throws: VaultCoreError.operation(code: OP_STATUS_INVALID_STANZA, message: "invalid stanza")) {
+        _ = try local.merge(remoteEnvelope, expectedVaultID: fixture.vaultID, recipientIDs: [])
+    }
+    let oversized = (0..<17).map { _ in UUID() }
+    #expect(throws: VaultCoreError.operation(code: OP_STATUS_LIMIT_EXCEEDED, message: "limit exceeded")) {
+        _ = try local.merge(remoteEnvelope, expectedVaultID: fixture.vaultID, recipientIDs: oversized)
+    }
+}
+
+@Test
+func mergeFailuresPreserveSwiftCoreStateAndRegistryRejectsLostProviders() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    let local = try host.core.createRecord(project: "acme", name: "LOCAL", kind: .apiKey, value: "local")
+    let remoteHost = try FixtureHost()
+    try remoteHost.createVault()
+    _ = try remoteHost.core.createRecord(project: "acme", name: "REMOTE", kind: .apiKey, value: "remote")
+    let remote = try remoteHost.core.seal(recipientID: remoteHost.fixture.recipientID)
+
+    host.signer.fails = true
+    host.expectStatus(OP_STATUS_CALLBACK_FAILED) {
+        _ = try host.core.merge(remote, expectedVaultID: host.fixture.vaultID, recipientIDs: [host.fixture.recipientID])
+    }
+    #expect(host.revisions.mergeCalls == 0)
+    host.signer.fails = false
+    host.revisions.fails = true
+    host.expectStatus(OP_STATUS_CALLBACK_FAILED) {
+        _ = try host.core.merge(remote, expectedVaultID: host.fixture.vaultID, recipientIDs: [host.fixture.recipientID])
+    }
+    #expect(host.revisions.mergeCalls == 1)
+    #expect(host.revisions.mergeAdvances == 0)
+    host.revisions.fails = false
+    host.revisions.values[host.fixture.vaultID] = 99
+    host.expectStatus(OP_STATUS_REVISION_ROLLBACK) {
+        _ = try host.core.merge(remote, expectedVaultID: host.fixture.vaultID, recipientIDs: [host.fixture.recipientID])
+    }
+    #expect(try host.secret(id: local.id) == "local")
+
+    let fixture = host.fixture
+    let recipient = UUID()
+    #expect(throws: HybridCryptographyRegistryError.unknownRecipient(recipient)) {
+        _ = try HybridCryptographyRegistry(providers: [fixture.recipientID: host.hybrid])
+            .encapsulate(vaultID: fixture.vaultID, recipientID: recipient)
+    }
+    #expect(throws: HybridCryptographyRegistryError.duplicateRecipient(fixture.recipientID)) {
+        _ = try HybridCryptographyRegistry(providers: [
+            (fixture.recipientID, host.hybrid),
+            (fixture.recipientID, host.hybrid),
+        ])
+    }
 }
 
 @Test

@@ -160,6 +160,12 @@ typedef OpStatus (*OpRevisionCallback)(
     const uint8_t *vault_id,
     uint64_t revision);
 
+typedef OpStatus (*OpMergeRevisionCallback)(
+    void *context,
+    const uint8_t *vault_id,
+    uint64_t remote_revision,
+    uint64_t merged_revision);
+
 typedef OpStatus (*OpSecretCallback)(
     void *context,
     const uint8_t *value,
@@ -174,6 +180,7 @@ typedef struct OpCallbacks {
     OpClockCallback clock;
     OpSignCallback sign;
     OpRevisionCallback validate_and_advance;
+    OpMergeRevisionCallback validate_and_advance_merge;
 } OpCallbacks;
 
 const char *op_status_message(OpStatus status);
@@ -190,12 +197,35 @@ OpStatus op_core_seal(
     const uint8_t *recipient_id,
     OpBuffer *output);
 
+OpStatus op_core_seal_recipients(
+    OpCore *core,
+    const uint8_t *recipients,
+    size_t recipient_count,
+    OpBuffer *output);
+
 OpStatus op_core_open(
     OpCore *core,
     const uint8_t *encoded,
     size_t encoded_length,
     const uint8_t *expected_vault_id,
     const uint8_t *recipient_id);
+
+OpStatus op_core_open_recipients(
+    OpCore *core,
+    const uint8_t *encoded,
+    size_t encoded_length,
+    const uint8_t *expected_vault_id,
+    const uint8_t *recipients,
+    size_t recipient_count);
+
+OpStatus op_core_merge(
+    OpCore *core,
+    const uint8_t *encoded,
+    size_t encoded_length,
+    const uint8_t *expected_vault_id,
+    const uint8_t *recipients,
+    size_t recipient_count,
+    OpBuffer *output);
 
 OpStatus op_core_record_create(
     OpCore *core,

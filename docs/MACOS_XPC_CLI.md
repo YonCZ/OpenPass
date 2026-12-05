@@ -18,7 +18,7 @@ The executable is produced at:
 macos/VaultApp/.build/arm64-apple-macosx/debug/vault
 ```
 
-`VaultProtocolTests` exercise secure coding, interface class allowlists, invalid enums, invalid UTF-8, class substitution and size limits. `VaultBrokerCoreTests` use an authorization-aware in-memory serving double to test grants, reconnects, authorization scoping and durable failures. `VaultCLITests` use pipes and pseudo-terminals; they require no interactive prompt.
+`VaultProtocolTests` exercise secure coding, interface class allowlists, invalid enums, invalid UTF-8, class substitution and size limits. `VaultBrokerCoreTests` use an authorization-aware serving double and real `VaultCore` instances with test providers. They cover grants, reconnects, authorization scoping, retained-recipient commit and merge, and durable failures. `VaultCLITests` use pipes and pseudo-terminals; they require no interactive prompt.
 
 ## XPC contract
 
@@ -43,7 +43,9 @@ Both connection ends use `VaultWireInterface.make()`. It names each request, rep
 
 Each accepted connection creates a new session. Grants belong to the broker's `ConnectionGrantStore`, match one exact project/key pair, and expire at the injected clock's `expiry` boundary when `now >= expiry`. List returns only individually granted records. Interruption and invalidation deactivate the session and erase its grants. A restored old connection remains denied, and a new connection never inherits grants from an earlier session or process.
 
-One `SerializedVault` owns the serving instance on one serial queue. It installs the active session in the shared authorization callback with deferred cleanup for every operation return. Successful mutations must seal and write durably before returning. A seal or write failure closes that serving instance and leaves the broker in `reloadRequired`; the package does not continue from divergent memory and disk state.
+One `SerializedVault` owns the serving instance on one serial queue. It installs the active session in the shared authorization callback with deferred cleanup for every operation return. Successful mutations must seal for all retained recipients and write durably before returning. Remote merge and its durable write use the same queue. A seal or write failure during a local mutation closes that serving instance and leaves the broker in `reloadRequired`. A merge write can fail after in-process adoption and revision advancement, so that failure also requires reload instead of continuing from divergent memory and disk state.
+
+`SerializedVault.merge` accepts an encrypted envelope and the expected vault UUID from the future sync host. It is not an XPC client method and does not provide network transport, peer discovery or automatic sync.
 
 The public UI grant, export and pairing entry points return `uiUnavailable`. Tests inject grants directly into the broker store; this is not a hidden UI approval mechanism.
 
@@ -69,4 +71,4 @@ Piped stdin is read to EOF with a 4 MiB bound and is preserved byte-for-byte, in
 
 SwiftPM tests verify configuration order with a fake connection. They do not prove code-signing evaluation, signed-client admission, entitlements, Touch ID behavior or hardware isolation. The local CLI and test binaries are unsigned development artifacts and must not be treated as successful authentication probes.
 
-A production integration still needs an Xcode application, signed CLI/MCP/native-host helpers with one Team ID and hardened runtime, a registered Mach service, real provider callbacks, encrypted-envelope persistence, and a host composition root that loads `CoreVaultServing`. GUI grant minting, fresh-auth export/pairing, lifecycle locking, provisioning profiles and Data Protection Keychain entitlements remain open. Until that host exists, the CLI has no production broker to contact and `init` remains explicitly unavailable.
+A production integration still needs an Xcode application, signed CLI/MCP/native-host helpers with one Team ID and hardened runtime, a registered Mach service, real provider callbacks, atomic encrypted-file persistence, and a host composition root that loads `CoreVaultServing`. GUI grant minting, fresh-auth export and pairing, lifecycle locking, provisioning profiles and Data Protection Keychain entitlements remain open. Device add and remove commands, `vault.lock`, Syncthing service discovery and sync transport remain absent. Until that host exists, the CLI has no production broker to contact and `init` remains explicitly unavailable.

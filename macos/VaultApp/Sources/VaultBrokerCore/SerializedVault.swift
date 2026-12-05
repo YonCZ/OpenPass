@@ -2,6 +2,10 @@ import Foundation
 import VaultCoreFFI
 import VaultProtocol
 
+private struct EnvelopeWriteFailure: Error {
+    let underlying: any Error
+}
+
 public protocol VaultServing {
     func createRecord(
         project: String,
@@ -14,21 +18,30 @@ public protocol VaultServing {
     func listRecords(project: String) throws -> [VaultRecordMetadata]
     func withRecordSecret(id: UUID, _ body: (UnsafeRawBufferPointer) throws -> Void) throws
     func commit() throws
+    func merge(_ envelope: Data, vaultID: UUID) throws -> Data
     func close() throws
 }
 
 public final class CoreVaultServing: VaultServing {
     private let core: VaultCore
-    private let recipientID: UUID
+    private let recipientIDs: [UUID]
     private let writeEnvelope: (Data) throws -> Void
 
-    public init(
+    public convenience init(
         core: VaultCore,
         recipientID: UUID,
         writeEnvelope: @escaping (Data) throws -> Void
     ) {
+        self.init(core: core, recipientIDs: [recipientID], writeEnvelope: writeEnvelope)
+    }
+
+    public init(
+        core: VaultCore,
+        recipientIDs: [UUID],
+        writeEnvelope: @escaping (Data) throws -> Void
+    ) {
         self.core = core
-        self.recipientID = recipientID
+        self.recipientIDs = recipientIDs
         self.writeEnvelope = writeEnvelope
     }
 
@@ -61,7 +74,21 @@ public final class CoreVaultServing: VaultServing {
     }
 
     public func commit() throws {
-        try writeEnvelope(core.seal(recipientID: recipientID))
+        if recipientIDs.count == 1, let recipientID = recipientIDs.first {
+            try writeEnvelope(core.seal(recipientID: recipientID))
+        } else {
+            try writeEnvelope(core.seal(recipientIDs: recipientIDs))
+        }
+    }
+
+    public func merge(_ envelope: Data, vaultID: UUID) throws -> Data {
+        let merged = try core.merge(envelope, expectedVaultID: vaultID, recipientIDs: recipientIDs)
+        do {
+            try writeEnvelope(merged)
+        } catch {
+            throw EnvelopeWriteFailure(underlying: error)
+        }
+        return merged
     }
 
     public func close() throws {
@@ -101,6 +128,20 @@ public final class SerializedVault: @unchecked Sendable {
             let loaded = try makeCore(authorization)
             core = loaded
             state = .ready
+        }
+    }
+
+    public func merge(_ envelope: Data, vaultID: UUID) throws -> Data {
+        try queue.sync {
+            guard state == .ready, let core else { throw VaultCoreError.invalidBuffer }
+            do {
+                return try core.merge(envelope, vaultID: vaultID)
+            } catch let failure as EnvelopeWriteFailure {
+                requireReload(core)
+                throw failure.underlying
+            } catch {
+                throw error
+            }
         }
     }
 

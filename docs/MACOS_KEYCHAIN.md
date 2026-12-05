@@ -13,6 +13,11 @@ let revisions = KeychainVaultRevisionStore(
     accessGroup: "TEAMID.com.example.OpenPass"
 )
 try revisions.validateAndAdvance(vaultID: vaultID, to: nextRevision)
+try revisions.validateAndAdvance(
+    vaultID: vaultID,
+    remoteRevision: authenticatedRemoteRevision,
+    mergedRevision: max(localRevision, authenticatedRemoteRevision) + 1
+)
 ```
 
 Only the trusted writer broker should call `addPublicKey`, `replacePublicKey`, or `revokePublicKey`. VaultCore receives the read-only `WriterTrustStore` interface.
@@ -21,7 +26,7 @@ Every Security.framework operation sets the Data Protection Keychain flag, disab
 
 ## Atomicity limits
 
-Revision advancement serializes its read, check, and write within one `KeychainVaultRevisionStore` instance. Security.framework has no compare-and-swap operation. Use one broker for all revision writers, and external mutual exclusion if other instances or processes can access the same items.
+Revision advancement serializes its read, check, and write within one `KeychainVaultRevisionStore` instance. The merge method checks the authenticated remote revision and writes the merged revision under that same lock. Security.framework has no compare-and-swap operation. Use one broker for all revision writers, and external mutual exclusion if other instances or processes can access the same items. This is not a cross-instance or cross-process atomicity guarantee.
 
 Call `validateAndAdvance` only after authenticating the writer. Filesystem and Keychain updates are not transactional. If a crash occurs after advancement but before the corresponding file is durable, the stored revision can intentionally reject an older recovered file.
 
@@ -29,7 +34,7 @@ Call `validateAndAdvance` only after authenticating the writer. Filesystem and K
 
 A missing trusted writer returns `nil` only from `publicKey(for:)`. Adding a duplicate writer, replacing or revoking a missing writer, and every other unexpected `OSStatus` throw `KeychainStoreError`. Stored public keys that are not exactly 32 bytes throw instead of being returned.
 
-A missing vault revision means zero. A lower requested revision throws `revisionRegression`, while an equal revision returns without adding or updating an item. Higher revisions add a missing item or update the existing item. Stored revision data must be exactly eight bytes. Malformed data and Keychain failures are never treated as an empty store.
+A missing vault revision means zero. A lower requested revision throws `revisionRegression`, while an equal revision returns without adding or updating an item. Higher revisions add a missing item or update the existing item. Merge rejects a remote revision below the stored revision, requires the merged revision to exceed both the remote and stored revisions, and advances once to that merged value. Stored revision data must be exactly eight bytes. Malformed data and Keychain failures are never treated as an empty store.
 
 ## Tests
 

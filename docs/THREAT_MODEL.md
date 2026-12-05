@@ -4,7 +4,7 @@ This document describes what the current `openpass-core` slice does and does not
 
 ## Scope
 
-The repository contains a portable Rust crate, development C ABI, SwiftPM fixture and application packages, deterministic test vectors and tests. It includes a development broker and thin CLI but no signed macOS application host, Secure Enclave production integration, MCP server, browser extension, network listener or sync transport. Outbound typed HTTPS exists only as a Rust core API and is not exposed through the C ABI or XPC.
+The repository contains a portable Rust crate, development C ABI, SwiftPM packages, a development XPC broker and CLI, plus deterministic test vectors and tests. Keychain adapters issue Security.framework queries, but tests use fake backends and no signed host establishes their entitlements. There is no production macOS application, Secure Enclave provider, MCP server, browser extension, network listener or sync transport. Outbound typed HTTPS exists only as a Rust core API and is not exposed through the C ABI or XPC.
 
 The test software key providers and Swift callback doubles use deterministic fixture material and provide no hardware-backed security. The C ABI adapts host callbacks to the hybrid provider, but no production host provider exists. The passphrase provider is private to offline recovery and cannot unlock the daily vault through the C ABI or Swift.
 
@@ -43,7 +43,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 - A stanza wraps the same DEK for one recipient. Daily unlock has no production provider. Offline recovery implements a private passphrase provider whose wrapping key and derived output are held in zeroizing memory.
 - Recovery uses fresh salts and nonzero wrapping nonces, domain-separated HMAC-SHA-256 and fixed-width stanza encoding. Wrong passphrases and modified HMAC tags fail before trust resolution.
 - The `combine_hybrid_secrets` helper implements the documented SHA3-256 combiner and is covered by a published vector.
-- The C ABI combines callback-produced shared secrets, wraps the DEK in Rust and encodes a bounded hybrid stanza. Sealed envelopes cross the boundary without the DEK or CBOR payload. Metadata reads exclude values, notes and conflict bodies. Only the authorized synchronous secret callback exposes a plaintext value, as borrowed UTF-8 bytes that the host must not retain. The fixture host does not perform real ML-KEM or P-256 key agreement.
+- The C ABI combines callback-produced shared secrets, wraps the DEK in Rust and encodes a bounded hybrid stanza. Sealed and merged envelopes cross the boundary without the DEK or CBOR payload. Recipient lists contain only UUIDs, and each callback receives its operation's recipient UUID. Metadata reads exclude values, notes and conflict bodies. Only the authorized synchronous secret callback exposes a plaintext value, as borrowed UTF-8 bytes that the host must not retain. The fixture host does not perform real ML-KEM or P-256 key agreement.
 
 ### Parsing and canonicalization
 
@@ -77,7 +77,9 @@ The test software key providers and Swift callback doubles use deterministic fix
 - Tombstones always win against the same record id, so a stale live copy cannot resurrect a deleted record.
 - Concurrent edits and duplicate live `(project, name)` pairs keep a deterministic winner and preserve the other version as a conflict copy.
 - Existing conflict copies are retained and deduplicated.
-- The output is deterministic, so two peers merging the same pair in either order get identical bytes.
+- The output is deterministic, so two peers merging the same pair in either order get identical payload bytes.
+- Authenticated merge opens the remote envelope before using its payload, validates its records, computes the deterministic merge, and seals to every retained recipient before revision validation and adoption. Failed authentication, decryption, validation, recipient resolution, sealing or revision advancement does not adopt the merged records or return encrypted output.
+- Recipient lists are deduplicated and limited to 16 unique UUIDs before KEM calls. Removing a recipient seals only the retained set, so that recipient gets `MissingRecipient` from the result. The narrow internal device plan refuses removal of its current writer, so its removal path cannot delete the final writer. There is no pairing approval flow.
 
 ### Policy and scrubbing
 
@@ -89,7 +91,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 - The C ABI resolves authorization through its narrow `Authorization` trait and host callbacks. Record calls do not accept grants, `Policy`, caller time or caller-selected writer identities. Exact project denial, record denial and expiry remain distinct statuses.
 - The broker device UUID is fixed when the C handle is created. Seals use that identity and an Ed25519 signing callback; no Ed25519 seed crosses the C ABI.
 - Metadata getters and lists include only id, project, name, kind, URL, username, modification time and vault revision. `op_core_with_secret` requires fresh authorization and invokes a synchronous borrowed-byte callback. Invalid UTF-8, reentry and callback failure leave records unchanged.
-- Failed open leaves the previous `VaultRecords` unchanged, including after signature, decode, payload-validation and rollback failures. Create-vault rejects state replacement. Mutation, seal and metadata outputs start empty on every path.
+- Failed open or merge leaves the previous `VaultRecords` unchanged, including after signature, decode, payload-validation, sealing and rollback failures. Create-vault rejects state replacement. Mutation, seal, merge and metadata outputs start empty on every path.
 - Tombstone values are zeroized on deletion and when a payload is adopted by `VaultRecords`. Mutation arithmetic is checked so revision or counter overflow cannot wrap.
 - Scrubbing removes every occurrence of each non-empty supplied secret, choosing the longest match at the earliest position, and ignores empty secrets.
 - The redaction marker is `[REDACTED]`. A secret whose text is itself a substring of that marker is not a supported case.
@@ -110,8 +112,9 @@ The test software key providers and Swift callback doubles use deterministic fix
 
 ### Rollback checks
 
-- The C ABI delegates atomic revision validation and advancement to one trusted host callback. Open invokes it only after authenticated payload decoding and before state adoption. Seal invokes it only after encoding the complete envelope and before returning bytes.
-- Rejected rollback and failed advancement preserve existing records and produce empty outputs. This does not supply durable revision storage. The host must still serialize different revision-store instances and processes.
+- Ordinary open and seal delegate revision validation and advancement to one trusted host callback after authenticated payload decoding or complete envelope encoding. Merge uses a separate two-revision callback after recipient sealing and before adoption. Its remote revision is checked against the stored high-water mark, and the host advances once to the merged revision.
+- Rejected rollback and failed advancement preserve existing records and produce empty outputs. `KeychainVaultRevisionStore` holds one instance lock across each read, check and write. Security.framework has no compare-and-swap operation, so the host must still serialize different revision-store instances and processes.
+- A disk write occurs after in-process adoption and revision advancement. A durable write failure can therefore leave divergent memory, Keychain and disk state. `SerializedVault` closes the serving instance and requires reload instead of continuing from that state.
 
 ### Audit
 
@@ -122,10 +125,11 @@ The test software key providers and Swift callback doubles use deterministic fix
 
 ## Not implemented and not protected
 
-- No Secure Enclave, production ML-KEM-768 or P-256 provider, Data Protection Keychain, Touch ID, `LAContext`, XPC or code-signing boundary. The Swift P-256 probe uses a software key and checks only its X9.63 encoding width.
-- No macOS broker to connect applications to these record operations. Hardware attestation, broker authentication, grant issuance and lifetime management remain host responsibilities and are not established by this core API.
+- No Secure Enclave, production ML-KEM-768 or P-256 provider, signed Data Protection Keychain host, Touch ID, `LAContext` or enforced code-signing boundary. The XPC and Keychain code is a development integration. The Swift P-256 probe uses a software key and checks only its X9.63 encoding width.
+- No production macOS broker. Hardware attestation, broker authentication, grant issuance and lifetime management remain host responsibilities and are not established by this core API.
 - No production daily-unlock `KeyProvider`, hardware-backed writer signer, persistent recovery writer allowlist or DEK rotation.
-- No durable rollback high-water mark. An older valid envelope can be replayed if the host does not track one, or if the host's validation and advancement are not atomic.
+- No cross-instance or cross-process high-water-mark atomicity. An older valid envelope can be replayed if the host does not track the high-water mark or coordinate all store instances.
+- No device pairing or removal commands, fresh-auth device approval, verification-code flow, Syncthing discovery, `vault.lock`, automatic sync or sync transport. The internal recipient plan does not establish device trust.
 - No protection against a compromised host, root attacker, malicious provider, debugger, memory scraper, cold-boot attack or side channel.
 - No memory locking, no swap encryption control and no guarantee that every transient copy outside `zeroize` is wiped.
 - No network listener, cloud sync or browser integration. Agent HTTP has no stdio MCP, C ABI or XPC execution entry point.
