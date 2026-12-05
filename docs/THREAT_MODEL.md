@@ -66,6 +66,10 @@ The test software key providers exist only inside test code. They derive wrappin
 
 - Grants match exact project and key strings and expire at `now >= expires_at`.
 - Empty projects, empty keys and zero TTL grants are rejected.
+- `VaultRecords` checks a live exact grant on every single-record read or mutation. Listing filters each record independently and does not turn denial or expiry into a list-wide error.
+- Updates and deletions require the current vault revision as their base, preventing an obsolete snapshot from overwriting a newer mutation in the same owned value. This is optimistic local concurrency control, not protection against replaying an older valid envelope.
+- Conflict selection requires authorization for both sides. Resolution never converts a tombstone into a live record and rejected or repeated resolution leaves the payload unchanged.
+- Tombstone values are zeroized on deletion and when a payload is adopted by `VaultRecords`. Mutation arithmetic is checked so revision or counter overflow cannot wrap.
 - Scrubbing removes every occurrence of each non-empty supplied secret, choosing the longest match at the earliest position, and ignores empty secrets.
 - The redaction marker is `[REDACTED]`. A secret whose text is itself a substring of that marker is not a supported case.
 
@@ -79,6 +83,7 @@ The test software key providers exist only inside test code. They derive wrappin
 ## Not implemented and not protected
 
 - No Secure Enclave, ML-KEM-768, P-256, Data Protection Keychain, Touch ID, `LAContext`, XPC or code-signing boundary.
+- No macOS broker to connect applications to these record operations. Hardware attestation, broker authentication, grant issuance and lifetime management remain host responsibilities and are not established by this core API.
 - No production `KeyProvider`, passphrase provider, recovery export, device allowlist persistence or DEK rotation.
 - No rollback high-water mark. An older valid envelope can be replayed if the host does not track one.
 - No protection against a compromised host, root attacker, malicious provider, debugger, memory scraper, cold-boot attack or side channel.
