@@ -616,6 +616,8 @@ impl<T: Transport> AgentGateway<T> {
             )
             .map_err(|_| AgentError::Denied)?;
         let secret = record.value();
+        validate_header_value(secret, MAX_HEADER_VALUE_BYTES)
+            .map_err(|_| AgentError::InvalidArguments)?;
         if service
             .binding
             .prefix

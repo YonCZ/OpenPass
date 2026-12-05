@@ -595,12 +595,54 @@ fn oversized_bodies_and_invalid_statuses_fail_without_leaking_data() {
 }
 
 #[test]
-fn oversized_injected_headers_fail_before_transport() {
-    let (records, policy) = records_with_secret(&"x".repeat(1_024));
+fn invalid_stored_header_content_fails_before_transport_without_leaks() {
+    for secret in [
+        "secret-with-cr\rsuffix".to_owned(),
+        "secret-with-lf\nsuffix".to_owned(),
+        "secret-with-nul\0suffix".to_owned(),
+        "x".repeat(1_024),
+        "x".repeat(1_025),
+    ] {
+        let (records, policy) = records_with_secret(&secret);
+        let service = custom_service(Method::Get, "Bearer ");
+        let mut gateway = make_gateway(FakeTransport::default());
+        let error = gateway
+            .execute(
+                &records,
+                &service,
+                "test.read",
+                &arguments(&[("id", "abc")]),
+                None,
+                &policy,
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(error, AgentError::InvalidArguments);
+        assert_eq!(gateway.transport().calls, 0);
+        assert_eq!(gateway.audit().events().len(), 1);
+        let event = gateway.audit().events().last().unwrap();
+        assert_eq!(event.kind(), AuditKind::AgentRequest);
+        assert!(event.detail().contains("outcome=denied"));
+        for rendered in [
+            error.to_string(),
+            format!("{error:?}"),
+            event.detail().to_owned(),
+            format!("{event:?}"),
+            format!("{:?}", gateway.audit()),
+        ] {
+            assert!(!rendered.contains(&secret));
+        }
+    }
+}
+
+#[test]
+fn horizontal_tab_remains_valid_in_stored_header_content() {
+    let secret = "valid\tsecret";
+    let (records, policy) = records_with_secret(secret);
     let service = custom_service(Method::Get, "Bearer ");
-    let mut gateway = make_gateway(FakeTransport::default());
-    assert_eq!(
-        gateway.execute(
+    let mut gateway = make_gateway(FakeTransport::responding(200, secret));
+    let response = gateway
+        .execute(
             &records,
             &service,
             "test.read",
@@ -608,10 +650,14 @@ fn oversized_injected_headers_fail_before_transport() {
             None,
             &policy,
             1,
-        ),
-        Err(AgentError::InvalidArguments)
+        )
+        .unwrap();
+    assert_eq!(response.body(), "[REDACTED]");
+    assert_eq!(gateway.transport().calls, 1);
+    assert_eq!(
+        gateway.transport().observations[0].authorization.as_deref(),
+        Some("Bearer valid\tsecret")
     );
-    assert_eq!(gateway.transport().calls, 0);
 }
 
 #[test]

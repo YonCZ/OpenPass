@@ -11,7 +11,7 @@ Execution follows this order:
 1. Validate the service, route, typed arguments, body policy and sizes.
 2. Construct the target only from the configured origin and matched route template.
 3. Resolve the single project/record pair in the service's injection binding through `VaultRecords::get`, which requires an exact live grant.
-4. Add the fixed service headers and the injected header.
+4. Validate the stored secret as header content, then add the fixed service headers and the injected header.
 5. Call `Transport` with an `AgentRequest`.
 6. Refuse invalid responses and every 3xx status.
 7. Scrub raw response bytes before lossy UTF-8 conversion.
@@ -27,7 +27,7 @@ A `ServiceSpec` has a bounded name, one exact HTTPS origin, bounded routes and o
 
 A `PathTemplate` contains literal, typed segment and numeric-id segments. Empty segments, repeated argument names, absolute URLs, `.` and `..`, encoded separators, slashes, backslashes, controls and unsupported characters are rejected. Typed arguments must exactly cover the template plus optionally supplied route-allowlisted query keys. Unknown or missing arguments fail closed. Query values are percent encoded by the gateway, with uppercase hexadecimal escapes.
 
-Header names must already be canonical lowercase HTTP token names. Fixed values and injection prefixes reject CR, LF, NUL, disallowed controls and excessive lengths. A fixed header cannot collide with the one injection binding. Duplicate operations, duplicate query keys and duplicate fixed headers are rejected. There is no regex route matching.
+Header names must already be canonical lowercase HTTP token names. Fixed values and injection prefixes reject CR, LF, NUL, disallowed controls and excessive lengths. After the exact grant succeeds, the stored secret is validated with the same header-content rules, and prefix plus secret must fit the combined 1,024-byte header-value limit. Horizontal tab remains valid in fixed values, prefixes and secrets; all other controls are rejected. A fixed header cannot collide with the one injection binding. Duplicate operations, duplicate query keys and duplicate fixed headers are rejected. There is no regex route matching.
 
 `BodyPolicy::Forbidden` rejects every nonempty caller body. `BodyPolicy::Optional` permits a body only on that configured route. Request bodies are limited to 65,536 bytes. Request targets are limited to 8,192 bytes. Route, segment, argument, query-key and fixed-header counts and sizes also have explicit limits in `agent.rs`.
 
