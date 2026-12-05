@@ -116,15 +116,19 @@ private final class MockVault: VaultServing {
     }
 
     private let authorization: any VaultAuthorization
+    private let clock: TestClock
     private var records: [Record] = []
     private var revision: UInt64 = 0
+    private var githubBinding: (project: String, record: String)?
     private(set) var commitCount = 0
+    private(set) var agentCalls = 0
     private(set) var closed = false
     var failUpdate: (any Error)?
     var failCommit: (any Error)?
 
-    init(authorization: any VaultAuthorization) {
+    init(authorization: any VaultAuthorization, clock: TestClock = TestClock()) {
         self.authorization = authorization
+        self.clock = clock
     }
 
     func createRecord(
@@ -182,7 +186,7 @@ private final class MockVault: VaultServing {
             switch try authorization.authorize(
                 project: project,
                 name: record.metadata.name,
-                now: 100
+                now: clock.value
             ) {
             case .allowed: output.append(record.metadata)
             case .grantExpired: throw VaultCoreError.operation(code: 19, message: "expired")
@@ -213,12 +217,35 @@ private final class MockVault: VaultServing {
         return envelope
     }
 
+    func configureGitHub(project: String, record: String) throws {
+        githubBinding = (project, record)
+    }
+
+    func agentRequest(
+        service: String,
+        operation: String,
+        arguments: [String: String],
+        body: String?
+    ) throws -> VaultAgentResponse {
+        guard service == "github",
+              let githubBinding,
+              operation == "issues.list",
+              arguments["owner"] == "acme",
+              arguments["repo"] == "vault",
+              arguments["url"] == nil,
+              body == nil
+        else { throw VaultCoreError.operation(code: 29, message: "denied") }
+        try require(project: githubBinding.project, key: githubBinding.record)
+        agentCalls += 1
+        return VaultAgentResponse(status: 200, body: "sanitized")
+    }
+
     func close() throws {
         closed = true
     }
 
     private func require(project: String, key: String) throws {
-        switch try authorization.authorize(project: project, name: key, now: 100) {
+        switch try authorization.authorize(project: project, name: key, now: clock.value) {
         case .allowed: return
         case .grantExpired: throw VaultCoreError.operation(code: 19, message: "expired")
         case .projectDenied: throw VaultCoreError.operation(code: 20, message: "denied")
@@ -254,7 +281,7 @@ private final class BrokerFixture {
     func load() throws {
         try broker.vault.load { authorization in
             self.loads += 1
-            let core = MockVault(authorization: authorization)
+            let core = MockVault(authorization: authorization, clock: self.clock)
             self.core = core
             return core
         }
@@ -269,8 +296,8 @@ private final class BrokerFixture {
     }
 }
 
-private func response(_ operation: (@escaping (VaultReply) -> Void) -> Void) -> VaultReply {
-    var output: VaultReply?
+private func response<T>(_ operation: (@escaping (T) -> Void) -> Void) -> T {
+    var output: T?
     operation { output = $0 }
     return output!
 }
@@ -454,13 +481,14 @@ func diskFailureAfterSerializedMergeRequiresReload() throws {
     let deviceID = UUID()
     let recipientID = UUID()
     let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 9, count: 32))
-    let core = try servingCore(deviceID: deviceID, recipientIDs: [recipientID], signingKey: signingKey)
-    try core.createVault(id: vaultID)
-    let serving = CoreVaultServing(core: core, recipientID: recipientID) { _ in
-        throw VaultCoreError.invalidBuffer
-    }
     let vault = SerializedVault()
-    try vault.load { _ in serving }
+    try vault.load { _ in
+        let core = try servingCore(deviceID: deviceID, recipientIDs: [recipientID], signingKey: signingKey)
+        try core.createVault(id: vaultID)
+        return CoreVaultServing(core: core, recipientID: recipientID) { _ in
+            throw VaultCoreError.invalidBuffer
+        }
+    }
 
     let remote = try servingCore(deviceID: deviceID, recipientIDs: [recipientID], signingKey: signingKey)
     try remote.createVault(id: vaultID)
@@ -493,6 +521,61 @@ func invalidationErasesGrantsAndUIEntryPointsRemainUnavailable() throws {
     #expect(fixture.broker.requestUIGrant(project: "acme", key: "TOKEN", expiresAt: 200) == .uiUnavailable)
     #expect(fixture.broker.requestUIExport() == .uiUnavailable)
     #expect(fixture.broker.requestUIPairing() == .uiUnavailable)
+}
+
+@Test
+func agentUsesSessionGrantAndRejectsInvalidRoutesWithoutTransport() throws {
+    let fixture = try BrokerFixture()
+    try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
+    let (service, session) = fixture.connection()
+    let arguments = ["owner": "acme", "repo": "vault"]
+    let request = VaultAgentRequest(service: "github", operation: "issues.list", arguments: arguments)
+    #expect(response { service.agent(request, reply: $0) }.status == .denied)
+    #expect(fixture.core.agentCalls == 0)
+
+    fixture.grant(session, expiry: 200)
+    fixture.clock.value = 200
+    #expect(response { service.agent(request, reply: $0) }.status == .grantExpired)
+    #expect(fixture.core.agentCalls == 0)
+    fixture.clock.value = 100
+    let allowed = response { service.agent(request, reply: $0) }
+    #expect(allowed.status == .ok)
+    #expect(allowed.httpStatus == 200)
+    #expect(allowed.body == "sanitized")
+    #expect(fixture.core.agentCalls == 1)
+
+    let other = VaultAgentRequest(service: "github", operation: "unknown", arguments: arguments)
+    #expect(response { service.agent(other, reply: $0) }.status == .denied)
+    let injected = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: arguments.merging(["url": "https://invalid.example"]) { _, _ in fatalError() }
+    )
+    #expect(response { service.agent(injected, reply: $0) }.status == .denied)
+    #expect(fixture.core.agentCalls == 1)
+}
+
+@Test
+func serializedVaultCreatesUsesReloadsAndClosesRealCoresOnOneThread() throws {
+    let vaultID = UUID()
+    let deviceID = UUID()
+    let recipientID = UUID()
+    let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 11, count: 32))
+    let vault = SerializedVault()
+    for _ in 0..<64 {
+        try vault.load { _ in
+            let core = try servingCore(
+                deviceID: deviceID,
+                recipientIDs: [recipientID],
+                signingKey: signingKey
+            )
+            try core.createVault(id: vaultID)
+            return CoreVaultServing(core: core, recipientID: recipientID) { _ in }
+        }
+        try vault.configureGitHub(project: "acme", record: "TOKEN")
+        #expect(vault.status().status == .ok)
+    }
+    try vault.close()
 }
 
 private final class FakeConnection: XPCConnectionManaging {

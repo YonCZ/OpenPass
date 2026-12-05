@@ -169,6 +169,18 @@ final class VaultConnection: NSObject, VaultServiceProtocol, @unchecked Sendable
         }
         reply(broker.vault.remove(session: session, project: request.project, key: request.key))
     }
+
+    func agent(_ request: VaultAgentRequest, reply: @escaping (VaultAgentReply) -> Void) {
+        guard session.isActive else {
+            reply(VaultAgentReply(status: .denied))
+            return
+        }
+        if let failure = request.validationFailure() {
+            reply(VaultAgentReply(status: failure))
+            return
+        }
+        reply(broker.vault.agent(session: session, request: request))
+    }
 }
 
 final class ConnectionAdmission {

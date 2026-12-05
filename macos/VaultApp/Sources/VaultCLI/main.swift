@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import VaultProtocol
 
 var coreLimit = rlimit(rlim_cur: 0, rlim_max: 0)
 setrlimit(RLIMIT_CORE, &coreLimit)

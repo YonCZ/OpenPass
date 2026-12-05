@@ -41,6 +41,15 @@ private final class MockRemote: VaultRemote {
         calls.append("remove")
         return VaultReply(status: .ok)
     }
+
+    func agent(
+        service: String,
+        operation: String,
+        arguments: [String: String],
+        body: String?
+    ) -> VaultAgentReply {
+        VaultAgentReply(status: .unavailable)
+    }
 }
 
 private final class MockSecrets: SecretReading {

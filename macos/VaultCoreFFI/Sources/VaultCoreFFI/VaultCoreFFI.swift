@@ -170,6 +170,16 @@ public struct VaultRecordMetadata: Equatable {
     public let revision: UInt64
 }
 
+public struct VaultAgentResponse: Equatable, Sendable {
+    public let status: UInt16
+    public let body: String
+
+    public init(status: UInt16, body: String) {
+        self.status = status
+        self.body = body
+    }
+}
+
 public enum VaultCoreError: Error, Equatable {
     case invalidBuffer
     case operation(code: Int32, message: String)
@@ -444,6 +454,70 @@ public final class VaultCore {
         }
     }
 
+    public func configureGitHub(project: String, record: String) throws {
+        let handle = try currentHandle()
+        try withStringBytes(project) { projectPointer, projectLength in
+            try withStringBytes(record) { recordPointer, recordLength in
+                try Self.check(
+                    op_core_register_github(
+                        handle,
+                        projectPointer,
+                        projectLength,
+                        recordPointer,
+                        recordLength
+                    )
+                )
+            }
+        }
+    }
+
+    public func agentRequest(
+        service: String,
+        operation: String,
+        arguments: [String: String],
+        body: String?
+    ) throws -> VaultAgentResponse {
+        let handle = try currentHandle()
+        let encoded = arguments.map {
+            (name: Array($0.key.utf8), value: Array($0.value.utf8))
+        }
+        var pairs = [OpAgentArgument](
+            repeating: OpAgentArgument(name: nil, name_length: 0, value: nil, value_length: 0),
+            count: encoded.count
+        )
+        return try withStringBytes(service) { servicePointer, serviceLength in
+            try withStringBytes(operation) { operationPointer, operationLength in
+                func invoke(index: Int) throws -> VaultAgentResponse {
+                    if index == encoded.count {
+                        return try pairs.withUnsafeBufferPointer { pairBuffer in
+                            try invokeAgent(
+                                handle: handle,
+                                service: servicePointer,
+                                serviceLength: serviceLength,
+                                operation: operationPointer,
+                                operationLength: operationLength,
+                                pairs: pairBuffer,
+                                body: body
+                            )
+                        }
+                    }
+                    return try encoded[index].name.withUnsafeBytes { nameBytes in
+                        try encoded[index].value.withUnsafeBytes { valueBytes in
+                            pairs[index] = OpAgentArgument(
+                                name: nameBytes.bindMemory(to: UInt8.self).baseAddress,
+                                name_length: nameBytes.count,
+                                value: valueBytes.bindMemory(to: UInt8.self).baseAddress,
+                                value_length: valueBytes.count
+                            )
+                            return try invoke(index: index + 1)
+                        }
+                    }
+                }
+                return try invoke(index: 0)
+            }
+        }
+    }
+
     public func close() throws {
         guard let handle else { return }
         try Self.check(op_core_destroy(handle))
@@ -468,11 +542,48 @@ public final class VaultCore {
         return handle
     }
 
-    private static func check(_ status: OpStatus) throws {
+    fileprivate static func check(_ status: OpStatus) throws {
         guard status == OP_STATUS_OK else {
             let message = op_status_message(status).map { String(cString: $0) } ?? "unknown status"
             throw VaultCoreError.operation(code: status, message: message)
         }
+    }
+}
+
+private func invokeAgent(
+    handle: OpaquePointer,
+    service: UnsafePointer<UInt8>?,
+    serviceLength: Int,
+    operation: UnsafePointer<UInt8>?,
+    operationLength: Int,
+    pairs: UnsafeBufferPointer<OpAgentArgument>,
+    body: String?
+) throws -> VaultAgentResponse {
+    func execute(bodyPointer: UnsafePointer<UInt8>?, bodyLength: Int) throws -> VaultAgentResponse {
+        var output = OpAgentResponse(status: 0, body: OpBuffer(data: nil, length: 0))
+        defer { op_agent_response_free(&output) }
+        try VaultCore.check(
+            op_core_agent_execute(
+                handle,
+                service,
+                serviceLength,
+                operation,
+                operationLength,
+                pairs.baseAddress,
+                pairs.count,
+                bodyPointer,
+                bodyLength,
+                &output
+            )
+        )
+        return VaultAgentResponse(status: output.status, body: try requiredString(from: output.body))
+    }
+    guard let body else { return try execute(bodyPointer: nil, bodyLength: 0) }
+    return try Array(body.utf8).withUnsafeBytes { bytes in
+        try execute(
+            bodyPointer: bytes.bindMemory(to: UInt8.self).baseAddress,
+            bodyLength: bytes.count
+        )
     }
 }
 

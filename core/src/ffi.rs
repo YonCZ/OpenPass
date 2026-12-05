@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_void};
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -11,6 +11,12 @@ use ed25519_dalek::VerifyingKey;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[cfg(not(feature = "ffi-test-fixtures"))]
+use crate::agent::UreqTransport;
+use crate::agent::{self, AgentError, AgentGateway, ServiceSpec, TypedArguments};
+#[cfg(feature = "ffi-test-fixtures")]
+use crate::agent::{AgentRequest, Transport, TransportError, TransportResponse};
+use crate::audit::AuditLog;
 use crate::crypto::{self, HybridMaterial};
 use crate::error::Error;
 use crate::format::{
@@ -59,6 +65,11 @@ pub enum OpStatus {
     ConflictNotFound = 26,
     InvalidResolution = 27,
     RevisionRollback = 28,
+    AgentDenied = 29,
+    AgentTransportFailure = 30,
+    AgentRedirectRefused = 31,
+    AgentInvalidResponse = 32,
+    AgentAuditFailure = 33,
 }
 
 impl OpStatus {
@@ -121,6 +132,11 @@ impl OpStatus {
             Self::ConflictNotFound => b"conflict not found\0",
             Self::InvalidResolution => b"invalid resolution\0",
             Self::RevisionRollback => b"revision rollback\0",
+            Self::AgentDenied => b"agent operation denied\0",
+            Self::AgentTransportFailure => b"agent transport failure\0",
+            Self::AgentRedirectRefused => b"agent redirect refused\0",
+            Self::AgentInvalidResponse => b"invalid agent response\0",
+            Self::AgentAuditFailure => b"agent audit failure\0",
         }
     }
 }
@@ -220,6 +236,66 @@ impl OpRecordList {
 
 pub type OpSecretCallback =
     unsafe extern "C" fn(context: *mut c_void, value: *const u8, value_length: usize) -> i32;
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct OpAgentArgument {
+    pub name: *const u8,
+    pub name_length: usize,
+    pub value: *const u8,
+    pub value_length: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct OpAgentResponse {
+    pub status: u16,
+    pub body: OpBuffer,
+}
+
+impl OpAgentResponse {
+    fn empty() -> Self {
+        Self {
+            status: 0,
+            body: OpBuffer::empty(),
+        }
+    }
+}
+
+#[cfg(not(feature = "ffi-test-fixtures"))]
+type CoreTransport = UreqTransport;
+
+#[cfg(feature = "ffi-test-fixtures")]
+type CoreTransport = FixtureTransport;
+
+struct RegisteredAgent {
+    service: ServiceSpec,
+    gateway: AgentGateway<CoreTransport>,
+}
+
+#[cfg(feature = "ffi-test-fixtures")]
+#[derive(Default)]
+struct FixtureTransport;
+
+#[cfg(feature = "ffi-test-fixtures")]
+static FIXTURE_TRANSPORT_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "ffi-test-fixtures")]
+impl Transport for FixtureTransport {
+    fn execute(&mut self, request: AgentRequest) -> Result<TransportResponse, TransportError> {
+        use std::fmt::Write;
+        use std::sync::atomic::Ordering;
+
+        FIXTURE_TRANSPORT_CALLS.fetch_add(1, Ordering::SeqCst);
+        let mut body = format!("{} {}\n", request.method().as_str(), request.url());
+        for header in request.headers() {
+            let _ = writeln!(body, "{}: {}", header.name(), header.value());
+        }
+        body.push_str(std::str::from_utf8(request.body()).unwrap_or("invalid body"));
+        Ok(TransportResponse::new(200, body.into_bytes()))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -325,6 +401,7 @@ pub struct OpCallbacks {
 
 struct CoreState {
     records: Option<VaultRecords>,
+    agents: BTreeMap<String, RegisteredAgent>,
     device_id: Uuid,
     callbacks: OpCallbacks,
 }
@@ -357,6 +434,7 @@ impl OpCore {
         Self {
             state: CoreState {
                 records: None,
+                agents: BTreeMap::new(),
                 device_id,
                 callbacks,
             },
@@ -777,6 +855,11 @@ fn status_message(status: i32) -> &'static [u8] {
         26 => OpStatus::ConflictNotFound.message(),
         27 => OpStatus::InvalidResolution.message(),
         28 => OpStatus::RevisionRollback.message(),
+        29 => OpStatus::AgentDenied.message(),
+        30 => OpStatus::AgentTransportFailure.message(),
+        31 => OpStatus::AgentRedirectRefused.message(),
+        32 => OpStatus::AgentInvalidResponse.message(),
+        33 => OpStatus::AgentAuditFailure.message(),
         _ => b"unknown status\0",
     }
 }
@@ -813,6 +896,17 @@ fn core_value<T>(
 
 fn map_result<T>(result: crate::error::Result<T>) -> std::result::Result<T, OpStatus> {
     result.map_err(OpStatus::from_error)
+}
+
+fn agent_status(error: AgentError) -> OpStatus {
+    match error {
+        AgentError::InvalidArguments | AgentError::InvalidService => OpStatus::InvalidArgument,
+        AgentError::Denied => OpStatus::AgentDenied,
+        AgentError::TransportFailure => OpStatus::AgentTransportFailure,
+        AgentError::RedirectRefused(_) => OpStatus::AgentRedirectRefused,
+        AgentError::InvalidResponse => OpStatus::AgentInvalidResponse,
+        AgentError::AuditFailure => OpStatus::AgentAuditFailure,
+    }
 }
 
 unsafe fn read_array<const N: usize>(pointer: *const u8) -> Option<[u8; N]> {
@@ -1429,6 +1523,167 @@ pub unsafe extern "C" fn op_core_with_secret(
     .unwrap_or_else(|status| status as i32)
 }
 
+fn agent_text<'a>(
+    pointer: *const u8,
+    length: usize,
+    maximum: usize,
+) -> std::result::Result<&'a str, OpStatus> {
+    if length > maximum {
+        return Err(OpStatus::LimitExceeded);
+    }
+    if pointer.is_null() {
+        if length != 0 {
+            return Err(OpStatus::InvalidArgument);
+        }
+        return Ok("");
+    }
+    std::str::from_utf8(unsafe { slice::from_raw_parts(pointer, length) })
+        .map_err(|_| OpStatus::InvalidArgument)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_register_github(
+    core: *mut OpCore,
+    project: *const u8,
+    project_length: usize,
+    record: *const u8,
+    record_length: usize,
+) -> i32 {
+    core_value(core, |core| {
+        let project = agent_text(project, project_length, 256)?;
+        let record = agent_text(record, record_length, 256)?;
+        let service = agent::github_service(project, record).map_err(agent_status)?;
+        if core.agents.contains_key(service.name()) {
+            return Err(OpStatus::InvalidState);
+        }
+        let registered = RegisteredAgent {
+            gateway: AgentGateway::new(CoreTransport::default(), core.device_id, AuditLog::new()),
+            service,
+        };
+        core.agents
+            .insert(registered.service.name().to_owned(), registered);
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_agent_execute(
+    core: *mut OpCore,
+    service: *const u8,
+    service_length: usize,
+    operation: *const u8,
+    operation_length: usize,
+    arguments: *const OpAgentArgument,
+    argument_count: usize,
+    body: *const u8,
+    body_length: usize,
+    output: *mut OpAgentResponse,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpAgentResponse::empty()) };
+    core_value(core, |core| {
+        if service_length > agent::MAX_SERVICE_NAME_BYTES
+            || operation_length > agent::MAX_OPERATION_BYTES
+            || argument_count > agent::MAX_ARGUMENTS
+            || body_length > agent::MAX_REQUEST_BODY_BYTES
+        {
+            return Err(OpStatus::LimitExceeded);
+        }
+        if argument_count != 0 && arguments.is_null() {
+            return Err(OpStatus::InvalidArgument);
+        }
+        let raw_arguments = if argument_count == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(arguments, argument_count) }
+        };
+        for argument in raw_arguments {
+            if argument.name_length > agent::MAX_ARGUMENT_BYTES
+                || argument.value_length > agent::MAX_ARGUMENT_BYTES
+            {
+                return Err(OpStatus::LimitExceeded);
+            }
+            if (argument.name.is_null() && argument.name_length != 0)
+                || (argument.value.is_null() && argument.value_length != 0)
+            {
+                return Err(OpStatus::InvalidArgument);
+            }
+        }
+        if body.is_null() && body_length != 0 {
+            return Err(OpStatus::InvalidArgument);
+        }
+        let service = agent_text(service, service_length, agent::MAX_SERVICE_NAME_BYTES)?;
+        let operation = agent_text(operation, operation_length, agent::MAX_OPERATION_BYTES)?;
+        let mut typed_arguments = TypedArguments::new();
+        for argument in raw_arguments {
+            let name = agent_text(
+                argument.name,
+                argument.name_length,
+                agent::MAX_ARGUMENT_BYTES,
+            )?;
+            let value = agent_text(
+                argument.value,
+                argument.value_length,
+                agent::MAX_ARGUMENT_BYTES,
+            )?;
+            if typed_arguments
+                .insert(name.to_owned(), value.to_owned())
+                .is_some()
+            {
+                return Err(OpStatus::InvalidArgument);
+            }
+        }
+        let registered = core.agents.get_mut(service).ok_or(OpStatus::AgentDenied)?;
+        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
+        let now = map_result(trusted_now(core.callbacks))?;
+        let authorization = BrokerAuthorization {
+            callbacks: core.callbacks,
+        };
+        let body = if body.is_null() {
+            None
+        } else {
+            Some(unsafe { slice::from_raw_parts(body, body_length) })
+        };
+        let response = registered
+            .gateway
+            .execute(
+                records,
+                &registered.service,
+                operation,
+                &typed_arguments,
+                body,
+                &authorization,
+                now,
+            )
+            .map_err(agent_status)?;
+        unsafe {
+            output.write(OpAgentResponse {
+                status: response.status(),
+                body: OpBuffer::from_vec(response.body().as_bytes().to_vec()),
+            })
+        };
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_agent_response_free(response: *mut OpAgentResponse) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if response.is_null() {
+            return;
+        }
+        let mut owned = unsafe { response.replace(OpAgentResponse::empty()) };
+        unsafe { op_buffer_free(&mut owned.body) };
+    }));
+}
+
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_record_metadata_free(metadata: *mut OpRecordMetadata) {
@@ -1486,6 +1741,12 @@ pub unsafe extern "C" fn op_buffer_free(buffer: *mut OpBuffer) {
             }
         }
     }));
+}
+
+#[cfg(feature = "ffi-test-fixtures")]
+#[unsafe(no_mangle)]
+pub extern "C" fn op_core_test_agent_transport_count() -> usize {
+    FIXTURE_TRANSPORT_CALLS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(feature = "ffi-test-fixtures")]
