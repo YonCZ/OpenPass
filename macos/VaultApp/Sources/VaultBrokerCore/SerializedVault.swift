@@ -1,0 +1,327 @@
+import Foundation
+import VaultCoreFFI
+import VaultProtocol
+
+public protocol VaultServing {
+    func createRecord(
+        project: String,
+        name: String,
+        kind: VaultSecretKind,
+        value: String
+    ) throws -> VaultRecordMutation
+    func updateRecord(id: UUID, baseRevision: UInt64, value: String) throws -> VaultRecordMutation
+    func deleteRecord(id: UUID, baseRevision: UInt64) throws -> VaultRecordMutation
+    func listRecords(project: String) throws -> [VaultRecordMetadata]
+    func withRecordSecret(id: UUID, _ body: (UnsafeRawBufferPointer) throws -> Void) throws
+    func commit() throws
+    func close() throws
+}
+
+public final class CoreVaultServing: VaultServing {
+    private let core: VaultCore
+    private let recipientID: UUID
+    private let writeEnvelope: (Data) throws -> Void
+
+    public init(
+        core: VaultCore,
+        recipientID: UUID,
+        writeEnvelope: @escaping (Data) throws -> Void
+    ) {
+        self.core = core
+        self.recipientID = recipientID
+        self.writeEnvelope = writeEnvelope
+    }
+
+    public func createRecord(
+        project: String,
+        name: String,
+        kind: VaultSecretKind,
+        value: String
+    ) throws -> VaultRecordMutation {
+        try core.createRecord(project: project, name: name, kind: kind, value: value)
+    }
+
+    public func updateRecord(id: UUID, baseRevision: UInt64, value: String) throws -> VaultRecordMutation {
+        try core.updateRecord(id: id, baseRevision: baseRevision, value: value)
+    }
+
+    public func deleteRecord(id: UUID, baseRevision: UInt64) throws -> VaultRecordMutation {
+        try core.deleteRecord(id: id, baseRevision: baseRevision)
+    }
+
+    public func listRecords(project: String) throws -> [VaultRecordMetadata] {
+        try core.listRecords(project: project)
+    }
+
+    public func withRecordSecret(
+        id: UUID,
+        _ body: (UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        try core.withRecordSecret(id: id, body)
+    }
+
+    public func commit() throws {
+        try writeEnvelope(core.seal(recipientID: recipientID))
+    }
+
+    public func close() throws {
+        try core.close()
+    }
+}
+
+public final class SerializedVault: @unchecked Sendable {
+    private enum State {
+        case locked
+        case ready
+        case reloadRequired
+    }
+
+    private let queue = DispatchQueue(label: "com.openpass.vault.serialized")
+    private let grants: ConnectionGrantStore
+    private let authorization: ScopedVaultAuthorization
+    private var core: (any VaultServing)?
+    private var state = State.locked
+
+    public convenience init(clock: any VaultClock = SystemVaultClock()) {
+        let grants = ConnectionGrantStore(clock: clock)
+        self.init(grants: grants)
+    }
+
+    init(grants: ConnectionGrantStore) {
+        self.grants = grants
+        authorization = ScopedVaultAuthorization(grants: grants)
+    }
+
+    public func load(_ makeCore: @escaping (any VaultAuthorization) throws -> any VaultServing) throws {
+        try queue.sync {
+            if state == .reloadRequired { throw VaultCoreError.invalidBuffer }
+            try? core?.close()
+            core = nil
+            state = .locked
+            let loaded = try makeCore(authorization)
+            core = loaded
+            state = .ready
+        }
+    }
+
+    public func status() -> VaultReply {
+        queue.sync {
+            switch state {
+            case .locked: VaultReply(status: .locked)
+            case .ready: VaultReply(status: .ok)
+            case .reloadRequired: VaultReply(status: .reloadRequired)
+            }
+        }
+    }
+
+    public func lock() -> VaultReply {
+        queue.sync {
+            if state != .reloadRequired {
+                try? core?.close()
+                core = nil
+                state = .locked
+            }
+            return VaultReply(status: state == .reloadRequired ? .reloadRequired : .ok)
+        }
+    }
+
+    func set(
+        session: ConnectionSession,
+        project: String,
+        key: String,
+        kind: VaultWireSecretKind,
+        value: Data
+    ) -> VaultReply {
+        queue.sync {
+            guard let core = usableCore(session) else { return stateReply() }
+            switch grants.decision(session: session.id, project: project, key: key) {
+            case .allowed: break
+            case .grantExpired: return VaultReply(status: .grantExpired)
+            case .projectDenied, .recordDenied: return VaultReply(status: .denied)
+            }
+            guard let value = String(data: value, encoding: .utf8) else {
+                return VaultReply(status: .invalidRequest)
+            }
+            authorization.scope(to: session.id)
+            defer { authorization.clearScope() }
+            do {
+                let existing = try core.listRecords(project: project).first { $0.name == key }
+                let mutation = try existing.map {
+                    try core.updateRecord(id: $0.id, baseRevision: $0.revision, value: value)
+                } ?? core.createRecord(
+                    project: project,
+                    name: key,
+                    kind: Self.kind(kind),
+                    value: value
+                )
+                do {
+                    try core.commit()
+                } catch {
+                    requireReload(core)
+                    return VaultReply(status: .reloadRequired)
+                }
+                guard session.isActive else { return VaultReply(status: .denied) }
+                return VaultReply(
+                    status: .ok,
+                    mutation: VaultMutation(id: mutation.id, revision: mutation.revision)
+                )
+            } catch {
+                return Self.reply(for: error)
+            }
+        }
+    }
+
+    func get(session: ConnectionSession, project: String, key: String) -> VaultReply {
+        queue.sync {
+            guard let core = usableCore(session) else { return stateReply() }
+            switch grants.decision(session: session.id, project: project, key: key) {
+            case .allowed: break
+            case .grantExpired: return VaultReply(status: .grantExpired)
+            case .projectDenied, .recordDenied: return VaultReply(status: .denied)
+            }
+            authorization.scope(to: session.id)
+            defer { authorization.clearScope() }
+            do {
+                guard let record = try core.listRecords(project: project).first(where: { $0.name == key }) else {
+                    return VaultReply(status: .notFound)
+                }
+                var secret: Data?
+                try core.withRecordSecret(id: record.id) { bytes in
+                    guard bytes.count <= VaultWireLimits.secretBytes else { throw InputFailure.limit }
+                    let data = Data(bytes)
+                    guard String(data: data, encoding: .utf8) != nil else { throw InputFailure.invalid }
+                    secret = data
+                }
+                guard session.isActive else { return VaultReply(status: .denied) }
+                guard let secret else { return VaultReply(status: .unavailable) }
+                return VaultReply(status: .ok, secret: secret)
+            } catch InputFailure.limit {
+                return VaultReply(status: .limitExceeded)
+            } catch InputFailure.invalid {
+                return VaultReply(status: .invalidRequest)
+            } catch {
+                return Self.reply(for: error)
+            }
+        }
+    }
+
+    func list(session: ConnectionSession, project: String) -> VaultReply {
+        queue.sync {
+            guard let core = usableCore(session) else { return stateReply() }
+            switch grants.projectDecision(session: session.id, project: project) {
+            case .allowed: break
+            case .grantExpired: return VaultReply(status: .grantExpired)
+            case .projectDenied, .recordDenied: return VaultReply(status: .denied)
+            }
+            authorization.scope(to: session.id)
+            defer { authorization.clearScope() }
+            do {
+                let records = try core.listRecords(project: project)
+                guard records.count <= VaultWireLimits.metadataCount else {
+                    return VaultReply(status: .limitExceeded)
+                }
+                let metadata = try records.map { record in
+                    guard let kind = VaultWireSecretKind(rawValue: Int32(record.kind.rawValue)) else {
+                        throw InputFailure.invalid
+                    }
+                    return VaultMetadata(
+                        id: record.id,
+                        project: record.project,
+                        key: record.name,
+                        kind: kind,
+                        url: record.url,
+                        username: record.username,
+                        modified: record.modified,
+                        revision: record.revision
+                    )
+                }
+                guard session.isActive else { return VaultReply(status: .denied) }
+                return VaultReply(status: .ok, metadata: metadata)
+            } catch InputFailure.invalid {
+                return VaultReply(status: .unavailable)
+            } catch {
+                return Self.reply(for: error)
+            }
+        }
+    }
+
+    func remove(session: ConnectionSession, project: String, key: String) -> VaultReply {
+        queue.sync {
+            guard let core = usableCore(session) else { return stateReply() }
+            switch grants.decision(session: session.id, project: project, key: key) {
+            case .allowed: break
+            case .grantExpired: return VaultReply(status: .grantExpired)
+            case .projectDenied, .recordDenied: return VaultReply(status: .denied)
+            }
+            authorization.scope(to: session.id)
+            defer { authorization.clearScope() }
+            do {
+                guard let record = try core.listRecords(project: project).first(where: { $0.name == key }) else {
+                    return VaultReply(status: .notFound)
+                }
+                let mutation = try core.deleteRecord(id: record.id, baseRevision: record.revision)
+                do {
+                    try core.commit()
+                } catch {
+                    requireReload(core)
+                    return VaultReply(status: .reloadRequired)
+                }
+                guard session.isActive else { return VaultReply(status: .denied) }
+                return VaultReply(
+                    status: .ok,
+                    mutation: VaultMutation(id: mutation.id, revision: mutation.revision)
+                )
+            } catch {
+                return Self.reply(for: error)
+            }
+        }
+    }
+
+    private func usableCore(_ session: ConnectionSession) -> (any VaultServing)? {
+        guard session.isActive, state == .ready else { return nil }
+        return core
+    }
+
+    private func stateReply() -> VaultReply {
+        switch state {
+        case .locked: VaultReply(status: .locked)
+        case .reloadRequired: VaultReply(status: .reloadRequired)
+        case .ready: VaultReply(status: .denied)
+        }
+    }
+
+    private func requireReload(_ core: any VaultServing) {
+        try? core.close()
+        self.core = nil
+        state = .reloadRequired
+    }
+
+    private static func kind(_ kind: VaultWireSecretKind) -> VaultSecretKind {
+        switch kind {
+        case .env: .env
+        case .apiKey: .apiKey
+        case .login: .login
+        case .note: .note
+        }
+    }
+
+    private static func reply(for error: any Error) -> VaultReply {
+        guard case VaultCoreError.operation(let code, _) = error else {
+            return VaultReply(status: .unavailable)
+        }
+        return switch code {
+        case 1: VaultReply(status: .invalidRequest)
+        case 8: VaultReply(status: .limitExceeded)
+        case 19: VaultReply(status: .grantExpired)
+        case 20, 21: VaultReply(status: .denied)
+        case 22: VaultReply(status: .notFound)
+        case 23, 24, 25: VaultReply(status: .conflict)
+        default: VaultReply(status: .unavailable)
+        }
+    }
+
+    private enum InputFailure: Error {
+        case invalid
+        case limit
+    }
+}

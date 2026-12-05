@@ -147,7 +147,7 @@ OPENPASS_REGENERATE_FFI_VECTOR=1 cargo test -p openpass-core --test ffi determin
 
 ## Hardware and residual risks
 
-This slice does not implement Secure Enclave execution, ML-KEM, Keychain storage, entitlement checks, Touch ID, XPC or a production broker. The test host has no production provider and the tests make no hardware claims.
+This slice does not implement Secure Enclave execution, ML-KEM, Keychain storage, entitlement checks, Touch ID or a production broker. The separate transport and CLI plumbing is documented in [MACOS_XPC_CLI.md](MACOS_XPC_CLI.md); it is not a signed application or production unlock flow. The test host has no production provider and the tests make no hardware claims.
 
 Swift `Data` retains callback-produced shared secrets outside Rust's zeroizing arrays. Secret closure copies have the same ownership boundary. A malicious callback or compromised host can retain returned secrets and callback inputs. The ABI does not defend against a compromised process.
 
