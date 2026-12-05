@@ -29,7 +29,7 @@ All output structures start with zero ids, zero revisions, null pointers and zer
 
 `op_core_with_secret` is the only plaintext read operation. Its pointer remains valid only during the callback. Callers must not retain it. Copying the bytes into Swift `String`, `Data`, another buffer or a log moves that copy beyond Rust's wiping. Swift exposes this operation as `withRecordSecret` with an `UnsafeRawBufferPointer` closure and no plaintext return value.
 
-The caller must provide readable input storage for the full stated length and writable output storage with C-compatible alignment. Rust cannot verify the actual allocation behind a raw pointer. Callers must not pass dangling, misaligned, forged or already-freed pointers. Record text and secret inputs above 4 MiB return `OP_STATUS_LIMIT_EXCEEDED`; invalid UTF-8 returns `OP_STATUS_INVALID_ARGUMENT`.
+The caller must provide readable input storage for the full stated length and writable output storage with C-compatible alignment. Rust cannot verify the actual allocation behind a raw pointer. Callers must not pass dangling, misaligned, forged or already-freed pointers. Record text and secret inputs above 4 MiB return `OP_STATUS_LIMIT_EXCEEDED`; invalid UTF-8 returns `OP_STATUS_INVALID_ARGUMENT`. Explicit lengths preserve embedded U+0000 characters, and empty UTF-8 inputs retain zero length. The Swift wrapper passes the entire UTF-8 representation rather than a NUL-terminated C string.
 
 `OpCore` is confined to the thread that created it. Calls from another thread return `OP_STATUS_WRONG_THREAD`. Reentrant calls on a handle already executing an operation return `OP_STATUS_REENTRANT`, including calls made by a secret callback. The Swift wrapper has the same restriction. Its `close()` method clears its local handle after success, so repeated `close()` calls do not destroy the Rust handle twice.
 
@@ -37,9 +37,9 @@ C entry points catch Rust panics. The release profile uses `panic = "unwind"` so
 
 ## Trusted callbacks
 
-`OpCallbacks` contains one unowned `context` pointer and eight required function pointers. The core copies the structure at creation. The context and callback functions must remain valid until `op_core_destroy` returns. Rust invokes callbacks synchronously on the creating thread and never retains callback arguments after the callback returns.
+`OpCallbacks` contains one unowned `context` pointer and seven required function pointers. The core copies the structure at creation. The context and callback functions must remain valid until `op_core_destroy` returns. Rust invokes callbacks synchronously on the creating thread and never retains callback arguments after the callback returns.
 
-A callback must return `OP_STATUS_OK` only after completely filling every output. Hybrid and signer failures return `OP_STATUS_CALLBACK_FAILED`. A failed trusted-writer lookup or unusable Ed25519 public key returns `OP_STATUS_UNTRUSTED_WRITER`. Authorization accepts only `OK`, `GRANT_EXPIRED`, `PROJECT_DENIED` and `RECORD_DENIED` as deliberate decisions; any other nonzero result maps to `CALLBACK_FAILED`. Revision callbacks may return `REVISION_ROLLBACK`; other failures map to `CALLBACK_FAILED`. Status messages never include callback-provided text.
+A callback must return `OP_STATUS_OK` only after completely filling every output. Hybrid and signer failures return `OP_STATUS_CALLBACK_FAILED`. A failed trusted-writer lookup or unusable Ed25519 public key returns `OP_STATUS_UNTRUSTED_WRITER`. Authorization accepts only `OK`, `GRANT_EXPIRED`, `PROJECT_DENIED` and `RECORD_DENIED` as deliberate decisions; any other nonzero result maps to `CALLBACK_FAILED`. The revision callback may return `REVISION_ROLLBACK`; other failures map to `CALLBACK_FAILED`. The Swift bridge maps `KeychainStoreError.revisionRegression` to `REVISION_ROLLBACK` and other persistence errors to `CALLBACK_FAILED`. Status messages never include callback-provided text.
 
 | Callback | Inputs owned by Rust | Outputs owned and initialized by Rust |
 | :--- | :--- | :--- |
@@ -49,8 +49,7 @@ A callback must return `OP_STATUS_OK` only after completely filling every output
 | `authorize` | Borrowed project and name UTF-8 bytes, plus broker time | An authorization status |
 | `clock` | No caller-supplied time | One `uint64_t` timestamp |
 | `sign` | Fixed writer UUID and the 32-byte signature digest | One 64-byte Ed25519 signature |
-| `validate_revision` | Vault UUID and decoded or current revision | Acceptance, rollback or callback failure |
-| `advance_revision` | The same vault UUID and revision after validation | Stored high-water-mark update or failure |
+| `validate_and_advance` | Vault UUID and decoded or current revision | One atomic high-water-mark check and update, rollback or callback failure |
 
 Each shared-secret output has a fixed length of 32 bytes. Rust stores both in `Zeroizing` arrays, uses them in `combine_hybrid_secrets`, and wipes its arrays when they leave scope. A successful callback must not write beyond an output or retain a borrowed pointer. A failed callback may have written partial data, so Rust wipes the secret buffers on that path too. The host remains responsible for copies it makes in its own language or allocator.
 
@@ -58,7 +57,7 @@ The signing callback receives `SHA-256("LVLT-SIG-v1" || header || ciphertext)`. 
 
 During open, `format::open` parses the envelope, checks the expected vault UUID, calls `trusted_writer`, and verifies the Ed25519 signature before selecting or unwrapping a stanza. Rejected writers and invalid signatures do not call `decapsulate` or advance revision state. After authenticated decryption, `VaultRecords::from_payload` validates record structure before rollback callbacks and adoption.
 
-Seal validates the current revision before encryption, creates and encodes the complete envelope, then advances the revision before returning bytes. Advance failure discards the encoded envelope and returns empty output. Host revision storage must be atomic across validation and advancement in the real broker. The fixture callbacks are only test doubles.
+Seal creates and encodes the complete envelope, then invokes `validate_and_advance` exactly once. It returns bytes only after that callback succeeds. Failure discards the encoded envelope and returns empty output. Open likewise invokes the callback exactly once after authenticated payload decoding and before adoption. The callback must perform its revision check and update as one locked operation. The fixture callback is only a test double.
 
 ## Hybrid stanza encoding
 
@@ -120,11 +119,11 @@ Status text comes only from fixed Rust strings. Callback errors and secret value
 
 ## Swift package
 
-`VaultCore` owns one `OpCore`. Its initializer takes the fixed device UUID and implementations of `HybridCryptography`, `WriterTrustStore`, `VaultAuthorization`, `VaultClock`, `VaultWriterSigner` and `VaultRevisionTracker`. The last two protocols are local to this package and do not depend on a keychain implementation. Grant ownership stays in these host objects, not in record call arguments.
+`VaultCore` owns one `OpCore`. Its initializer takes the fixed device UUID and implementations of `HybridCryptography`, `WriterTrustStore`, `VaultAuthorization`, `VaultClock`, `VaultWriterSigner` and `VaultRevisionStore`. `KeychainVaultRevisionStore` implements that existing public protocol and can be passed directly. The Swift bridge calls its `validateAndAdvance` method once per completed seal or authenticated open. Each instance locks its read, regression check and write together. [MACOS_KEYCHAIN.md](MACOS_KEYCHAIN.md) describes the remaining cross-instance limits. Grant ownership stays in host objects, not in record call arguments.
 
 The Swift record API returns `VaultRecordMutation` and `VaultRecordMetadata`. It supports create, base-revision update, tombstone deletion, conflict resolution, metadata get and project list. `VaultRecordMetadata` has no `value`, `notes` or conflict-body properties. Only `withRecordSecret` invokes a synchronous `UnsafeRawBufferPointer` closure for plaintext access.
 
-The package links the debug static archive at `target/debug/libopenpass_core.a`, so the Rust build must run first. Tests use deterministic hybrid material and software Ed25519 fixture keys. The hybrid test double does not perform ML-KEM or P-256 key agreement. A separate probe creates a software `P256.KeyAgreement.PrivateKey` and checks that its X9.63 public key is 65 bytes. No test invokes a Secure Enclave API.
+The package links the debug static archive at `target/debug/libopenpass_core.a`, so the Rust build must run first. Tests use deterministic hybrid material and software Ed25519 fixture keys. The hybrid test double does not perform ML-KEM or P-256 key agreement. Core integration tests pass a fake-backed `KeychainVaultRevisionStore` directly to `VaultCore`; they do not access real Keychain items. A separate probe creates a software `P256.KeyAgreement.PrivateKey` and checks that its X9.63 public key is 65 bytes. No test invokes a Secure Enclave API.
 
 ## Build and test
 

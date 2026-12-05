@@ -82,8 +82,8 @@ The test software key providers and Swift callback doubles use deterministic fix
 
 ### Rollback checks
 
-- The C ABI delegates revision validation and advancement to trusted host callbacks. Open runs them only after authenticated payload decoding and before state adoption. Seal validates before encryption and advances only after the complete envelope is encoded.
-- Rejected rollback and failed advancement preserve existing records and produce empty outputs. This does not supply durable revision storage or make a host's storage atomic.
+- The C ABI delegates atomic revision validation and advancement to one trusted host callback. Open invokes it only after authenticated payload decoding and before state adoption. Seal invokes it only after encoding the complete envelope and before returning bytes.
+- Rejected rollback and failed advancement preserve existing records and produce empty outputs. This does not supply durable revision storage. The host must still serialize different revision-store instances and processes.
 
 ### Audit
 

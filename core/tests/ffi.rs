@@ -32,10 +32,10 @@ struct State {
     now: u64,
     fail_clock: bool,
     fail_sign: bool,
-    fail_validate_revision: bool,
-    fail_advance_revision: bool,
+    fail_revision: bool,
     signature_checks: usize,
     revision: Option<(Uuid, u64)>,
+    revision_calls: usize,
     revision_advances: usize,
     reenter: bool,
     reentrant_status: i32,
@@ -63,10 +63,10 @@ impl State {
             now: 100,
             fail_clock: false,
             fail_sign: false,
-            fail_validate_revision: false,
-            fail_advance_revision: false,
+            fail_revision: false,
             signature_checks: 0,
             revision: None,
+            revision_calls: 0,
             revision_advances: 0,
             reenter: false,
             reentrant_status: -1,
@@ -91,8 +91,7 @@ impl Fixture {
             authorize: Some(authorize),
             clock: Some(clock),
             sign: Some(sign),
-            validate_revision: Some(validate_revision),
-            advance_revision: Some(advance_revision),
+            validate_and_advance: Some(validate_and_advance),
         };
         let mut core = ptr::null_mut();
         assert_eq!(
@@ -471,30 +470,14 @@ fn check_revision(state: &State, vault_id: Uuid, revision: u64) -> bool {
         })
 }
 
-unsafe extern "C" fn validate_revision(
+unsafe extern "C" fn validate_and_advance(
     context: *mut c_void,
     vault_id: *const u8,
     revision: u64,
 ) -> i32 {
     let state = unsafe { state(context) };
-    if state.fail_validate_revision {
-        return OpStatus::CallbackFailed as i32;
-    }
-    let vault_id = Uuid::from_bytes(unsafe { read_bytes(vault_id) });
-    if check_revision(state, vault_id, revision) {
-        OpStatus::Ok as i32
-    } else {
-        OpStatus::RevisionRollback as i32
-    }
-}
-
-unsafe extern "C" fn advance_revision(
-    context: *mut c_void,
-    vault_id: *const u8,
-    revision: u64,
-) -> i32 {
-    let state = unsafe { state(context) };
-    if state.fail_advance_revision {
+    state.revision_calls += 1;
+    if state.fail_revision {
         return OpStatus::CallbackFailed as i32;
     }
     let vault_id = Uuid::from_bytes(unsafe { read_bytes(vault_id) });
@@ -933,19 +916,22 @@ fn create_vault_rejects_replacement_and_seal_uses_fixed_identity() {
 #[test]
 fn seal_revision_and_signing_failures_return_empty_output() {
     let mut fixture = Fixture::new();
+    let created = fixture.create_record("TOKEN", "original");
     let mut output = OpBuffer {
         data: ptr::null_mut(),
         length: 0,
     };
-    fixture.state.fail_validate_revision = true;
+    fixture.state.fail_revision = true;
     assert_eq!(
         test_core_seal(fixture.core, RECIPIENT_ID.as_bytes().as_ptr(), &mut output),
         OpStatus::CallbackFailed as i32
     );
     assert!(output.data.is_null());
     assert_eq!(output.length, 0);
-    assert_eq!(fixture.state.encapsulations, 0);
-    fixture.state.fail_validate_revision = false;
+    assert_eq!(fixture.state.revision_calls, 1);
+    assert_eq!(fixture.state.revision_advances, 0);
+    assert_eq!(fixture.secret(created.id), "original");
+    fixture.state.fail_revision = false;
 
     fixture.state.fail_sign = true;
     assert_eq!(
@@ -954,19 +940,24 @@ fn seal_revision_and_signing_failures_return_empty_output() {
     );
     assert!(output.data.is_null());
     assert_eq!(output.length, 0);
+    assert_eq!(fixture.state.revision_calls, 1);
     assert_eq!(fixture.state.revision_advances, 0);
     fixture.state.fail_sign = false;
 
-    fixture.state.fail_advance_revision = true;
+    fixture.state.revision = Some((VAULT_ID, 2));
     assert_eq!(
         test_core_seal(fixture.core, RECIPIENT_ID.as_bytes().as_ptr(), &mut output),
-        OpStatus::CallbackFailed as i32
+        OpStatus::RevisionRollback as i32
     );
     assert!(output.data.is_null());
     assert_eq!(output.length, 0);
+    assert_eq!(fixture.state.revision_calls, 2);
     assert_eq!(fixture.state.revision_advances, 0);
-    fixture.state.fail_advance_revision = false;
+    assert_eq!(fixture.secret(created.id), "original");
+
+    fixture.state.revision = None;
     let _ = fixture.seal();
+    assert_eq!(fixture.state.revision_calls, 3);
     assert_eq!(fixture.state.revision_advances, 1);
 }
 
@@ -976,13 +967,17 @@ fn rollback_and_failed_open_adoption_preserve_existing_records() {
     let empty = fixture.seal();
     let created = fixture.create_record("TOKEN", "current");
     let current = fixture.seal();
+    assert_eq!(fixture.state.revision_calls, 2);
     assert_eq!(fixture.open(&empty), OpStatus::RevisionRollback as i32);
+    assert_eq!(fixture.state.revision_calls, 3);
     assert_eq!(fixture.secret(created.id), "current");
     assert_eq!(fixture.open(&current), OpStatus::Ok as i32);
+    assert_eq!(fixture.state.revision_calls, 4);
 
-    fixture.state.fail_advance_revision = true;
+    fixture.state.fail_revision = true;
     fixture.state.revision = None;
     assert_eq!(fixture.open(&empty), OpStatus::CallbackFailed as i32);
+    assert_eq!(fixture.state.revision_calls, 5);
     assert_eq!(fixture.secret(created.id), "current");
 }
 
@@ -990,12 +985,12 @@ fn rollback_and_failed_open_adoption_preserve_existing_records() {
 fn rejected_open_does_not_advance_revision() {
     let fixture = Fixture::new();
     let sealed = fixture.seal();
-    let before = fixture.state.revision_advances;
+    let before = fixture.state.revision_calls;
     let mut tampered = sealed;
     let signature_offset = tampered.len() - 1;
     tampered[signature_offset] ^= 1;
     assert_eq!(fixture.open(&tampered), OpStatus::InvalidSignature as i32);
-    assert_eq!(fixture.state.revision_advances, before);
+    assert_eq!(fixture.state.revision_calls, before);
 }
 
 #[test]

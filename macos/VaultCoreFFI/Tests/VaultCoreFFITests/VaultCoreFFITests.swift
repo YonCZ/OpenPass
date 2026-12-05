@@ -2,7 +2,7 @@ import CryptoKit
 import CVaultCore
 import Foundation
 import Testing
-import VaultCoreFFI
+@testable import VaultCoreFFI
 
 private struct ByteRun: Decodable {
     let byte: UInt8
@@ -141,25 +141,20 @@ private final class FixtureSigner: VaultWriterSigner {
     }
 }
 
-private final class TestRevisions: VaultRevisionTracker {
+private final class TestRevisions: VaultRevisionStore {
     var values: [UUID: UInt64] = [:]
+    var calls = 0
     var advances = 0
-    var failValidation = false
-    var failAdvance = false
+    var fails = false
 
     struct Failure: Error {}
 
-    func validate(vaultID: UUID, revision: UInt64) throws {
-        if failValidation { throw Failure() }
-        if let current = values[vaultID], current > revision {
-            throw VaultRevisionError.rollback
-        }
-    }
-
-    func advance(vaultID: UUID, revision: UInt64) throws {
-        if failAdvance { throw Failure() }
-        if let current = values[vaultID], current > revision {
-            throw VaultRevisionError.rollback
+    func validateAndAdvance(vaultID: UUID, to revision: UInt64) throws {
+        calls += 1
+        if fails { throw Failure() }
+        let stored = values[vaultID] ?? 0
+        if stored > revision {
+            throw KeychainStoreError.revisionRegression(stored: stored, requested: revision)
         }
         values[vaultID] = revision
         advances += 1
@@ -368,13 +363,15 @@ func sealingUsesFixedWriterAndSigningAndRevisionFailuresReturnNoEnvelope() throw
         _ = try host.core.seal(recipientID: host.fixture.recipientID)
     }
     #expect(host.revisions.advances == 0)
+    #expect(host.revisions.calls == 0)
     host.signer.fails = false
-    host.revisions.failAdvance = true
+    host.revisions.fails = true
     host.expectStatus(OP_STATUS_CALLBACK_FAILED) {
         _ = try host.core.seal(recipientID: host.fixture.recipientID)
     }
     #expect(host.revisions.advances == 0)
-    host.revisions.failAdvance = false
+    #expect(host.revisions.calls == 1)
+    host.revisions.fails = false
 
     let sealed = try host.core.seal(recipientID: host.fixture.recipientID)
     let writerBytes = sealed.subdata(in: 22..<38)
@@ -390,6 +387,7 @@ func sealingUsesFixedWriterAndSigningAndRevisionFailuresReturnNoEnvelope() throw
     #expect(host.signer.writerIDs.allSatisfy { $0 == host.fixture.writerDeviceID })
     #expect(host.signer.messageLengths == [32, 32, 32])
     #expect(host.revisions.advances == 1)
+    #expect(host.revisions.calls == 2)
 }
 
 @Test
@@ -399,18 +397,53 @@ func rollbackAndFailedOpenAdoptionPreserveCurrentRecords() throws {
     let empty = try host.core.seal(recipientID: host.fixture.recipientID)
     let created = try host.core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: "current")
     let current = try host.core.seal(recipientID: host.fixture.recipientID)
+    #expect(host.revisions.calls == 2)
     host.expectStatus(OP_STATUS_REVISION_ROLLBACK) {
         try host.core.open(empty, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
     }
+    #expect(host.revisions.calls == 3)
     #expect(try host.secret(id: created.id) == "current")
     try host.core.open(current, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
+    #expect(host.revisions.calls == 4)
 
     host.revisions.values = [:]
-    host.revisions.failAdvance = true
+    host.revisions.fails = true
     host.expectStatus(OP_STATUS_CALLBACK_FAILED) {
         try host.core.open(empty, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
     }
+    #expect(host.revisions.calls == 5)
     #expect(try host.secret(id: created.id) == "current")
+    #expect(try host.secret(id: created.id) == "current")
+}
+
+@Test
+func utf8InputsPreserveEmbeddedNulAndEmptySecrets() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    let project = "acme\u{0}broker"
+    let name = "TOKEN\u{0}CANARY-NAME"
+    let canary = "before\u{0}OPENPASS-CANARY-9f42ad11\u{0}after"
+    let created = try host.core.createRecord(
+        project: project,
+        name: name,
+        kind: .apiKey,
+        value: canary
+    )
+    #expect(try host.secret(id: created.id) == canary)
+    let metadata = try host.core.recordMetadata(id: created.id)
+    #expect(metadata.project == project)
+    #expect(metadata.name == name)
+    #expect(try host.core.listRecords(project: project).map(\.name) == [name])
+
+    let emptied = try host.core.updateRecord(id: created.id, baseRevision: 1, value: "")
+    #expect(emptied.revision == 2)
+    #expect(try host.secret(id: created.id).isEmpty)
+
+    let replacement = "replacement\u{0}OPENPASS-CANARY-9f42ad11"
+    let updated = try host.core.updateRecord(id: created.id, baseRevision: 2, value: replacement)
+    #expect(updated.revision == 3)
+    #expect(try host.secret(id: created.id) == replacement)
+    #expect(try host.core.recordMetadata(id: created.id).name == name)
 }
 
 @Test
@@ -426,6 +459,46 @@ func createVaultCannotReplaceOpenStateAndInvalidBuffersFail() throws {
         try host.core.open(Data(), expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
     }
     #expect(host.hybrid.decapsulations == 0)
+}
+
+@Test
+func vaultCoreUsesFakeBackedKeychainRevisionStore() throws {
+    let backend = FakeSecurityBackend()
+    let accessGroup = "ABCDE12345.com.openpass.tests"
+    let revisions = KeychainVaultRevisionStore(accessGroup: accessGroup, backend: backend)
+    let fixture = try Fixture.load()
+    let hybrid = FixtureHybrid(fixture: fixture)
+    let core = try VaultCore(
+        deviceID: fixture.writerDeviceID,
+        hybrid: hybrid,
+        writers: FixtureWriters(fixture: fixture),
+        authorization: TestAuthorization(),
+        clock: TestClock(),
+        signer: FixtureSigner(fixture: fixture),
+        revisions: revisions
+    )
+    try core.createVault(id: fixture.vaultID)
+    let empty = try core.seal(recipientID: fixture.recipientID)
+    let created = try core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: "current")
+    let current = try core.seal(recipientID: fixture.recipientID)
+
+    let stored = backend.value(
+        service: "com.openpass.vault-revision",
+        account: fixture.vaultID.uuidString,
+        accessGroup: accessGroup
+    )
+    #expect(stored?.count == 8)
+    #expect(stored?.reduce(UInt64.zero) { ($0 << 8) | UInt64($1) } == 1)
+    #expect(throws: VaultCoreError.operation(code: OP_STATUS_REVISION_ROLLBACK, message: "revision rollback")) {
+        try core.open(empty, expectedVaultID: fixture.vaultID, recipientID: fixture.recipientID)
+    }
+
+    var secret = ""
+    try core.withRecordSecret(id: created.id) { bytes in
+        secret = String(decoding: bytes, as: UTF8.self)
+    }
+    #expect(secret == "current")
+    try core.open(current, expectedVaultID: fixture.vaultID, recipientID: fixture.recipientID)
 }
 
 @Test

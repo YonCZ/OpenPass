@@ -310,8 +310,7 @@ pub struct OpCallbacks {
     pub authorize: Option<OpAuthorizeCallback>,
     pub clock: Option<OpClockCallback>,
     pub sign: Option<OpSignCallback>,
-    pub validate_revision: Option<OpRevisionCallback>,
-    pub advance_revision: Option<OpRevisionCallback>,
+    pub validate_and_advance: Option<OpRevisionCallback>,
 }
 
 struct CoreState {
@@ -690,23 +689,14 @@ fn revision_status(status: i32) -> std::result::Result<(), OpStatus> {
     }
 }
 
-fn validate_revision(
+fn validate_and_advance(
     callbacks: OpCallbacks,
     vault_id: Uuid,
     revision: u64,
 ) -> std::result::Result<(), OpStatus> {
     let callback = callbacks
-        .validate_revision
+        .validate_and_advance
         .ok_or(OpStatus::CallbackFailed)?;
-    revision_status(unsafe { callback(callbacks.context, vault_id.as_bytes().as_ptr(), revision) })
-}
-
-fn advance_revision(
-    callbacks: OpCallbacks,
-    vault_id: Uuid,
-    revision: u64,
-) -> std::result::Result<(), OpStatus> {
-    let callback = callbacks.advance_revision.ok_or(OpStatus::CallbackFailed)?;
     revision_status(unsafe { callback(callbacks.context, vault_id.as_bytes().as_ptr(), revision) })
 }
 
@@ -817,8 +807,7 @@ pub unsafe extern "C" fn op_core_create(
             || callbacks.authorize.is_none()
             || callbacks.clock.is_none()
             || callbacks.sign.is_none()
-            || callbacks.validate_revision.is_none()
-            || callbacks.advance_revision.is_none()
+            || callbacks.validate_and_advance.is_none()
         {
             return Err(OpStatus::InvalidArgument);
         }
@@ -881,7 +870,6 @@ pub unsafe extern "C" fn op_core_seal(
         let recipient_id =
             unsafe { read_array::<16>(recipient_id) }.ok_or(OpStatus::InvalidArgument)?;
         let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
-        validate_revision(core.callbacks, records.vault_id(), records.revision())?;
         let provider = CallbackProvider {
             callbacks: core.callbacks,
             recipient_id: Uuid::from_bytes(recipient_id),
@@ -897,7 +885,7 @@ pub unsafe extern "C" fn op_core_seal(
             &[&provider],
         ))?;
         let encoded = map_result(envelope.to_bytes())?;
-        advance_revision(core.callbacks, records.vault_id(), records.revision())?;
+        validate_and_advance(core.callbacks, records.vault_id(), records.revision())?;
         unsafe { output.write(OpBuffer::from_vec(encoded)) };
         Ok(OpStatus::Ok as i32)
     })
@@ -953,8 +941,7 @@ pub unsafe extern "C" fn op_core_open(
             },
         ))?;
         let records = map_result(VaultRecords::from_payload(payload, core.device_id))?;
-        validate_revision(callbacks, records.vault_id(), records.revision())?;
-        advance_revision(callbacks, records.vault_id(), records.revision())?;
+        validate_and_advance(callbacks, records.vault_id(), records.revision())?;
         core.records = Some(records);
         Ok(OpStatus::Ok as i32)
     })

@@ -87,15 +87,6 @@ public protocol VaultWriterSigner {
     func sign(writerDeviceID: UUID, message: UnsafeRawBufferPointer) throws -> Data
 }
 
-public enum VaultRevisionError: Error {
-    case rollback
-}
-
-public protocol VaultRevisionTracker {
-    func validate(vaultID: UUID, revision: UInt64) throws
-    func advance(vaultID: UUID, revision: UInt64) throws
-}
-
 public enum VaultSecretKind: UInt32 {
     case env = 0
     case apiKey = 1
@@ -145,7 +136,7 @@ public final class VaultCore {
         authorization: any VaultAuthorization,
         clock: any VaultClock,
         signer: any VaultWriterSigner,
-        revisions: any VaultRevisionTracker
+        revisions: any VaultRevisionStore
     ) throws {
         let bridge = CallbackBridge(
             hybrid: hybrid,
@@ -163,8 +154,7 @@ public final class VaultCore {
         callbacks.authorize = vaultAuthorize
         callbacks.clock = vaultClock
         callbacks.sign = vaultSign
-        callbacks.validate_revision = vaultValidateRevision
-        callbacks.advance_revision = vaultAdvanceRevision
+        callbacks.validate_and_advance = vaultValidateAndAdvance
         var handle: OpaquePointer?
         try withUUIDBytes(deviceID) { deviceID in
             try Self.check(op_core_create(deviceID, callbacks, &handle))
@@ -370,7 +360,7 @@ private final class CallbackBridge {
     let authorization: any VaultAuthorization
     let clock: any VaultClock
     let signer: any VaultWriterSigner
-    let revisions: any VaultRevisionTracker
+    let revisions: any VaultRevisionStore
 
     init(
         hybrid: any HybridCryptography,
@@ -378,7 +368,7 @@ private final class CallbackBridge {
         authorization: any VaultAuthorization,
         clock: any VaultClock,
         signer: any VaultWriterSigner,
-        revisions: any VaultRevisionTracker
+        revisions: any VaultRevisionStore
     ) {
         self.hybrid = hybrid
         self.writers = writers
@@ -434,13 +424,10 @@ private func withUUIDBytes<Result>(
 
 private func withStringBytes<Result>(
     _ value: String,
-    _ body: (UnsafePointer<UInt8>, Int) throws -> Result
+    _ body: (UnsafePointer<UInt8>?, Int) throws -> Result
 ) rethrows -> Result {
-    try value.withCString { string in
-        try body(
-            UnsafeRawPointer(string).assumingMemoryBound(to: UInt8.self),
-            strlen(string)
-        )
+    try Array(value.utf8).withUnsafeBytes { bytes in
+        try body(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
     }
 }
 
@@ -637,37 +624,22 @@ private func vaultSign(
     }
 }
 
-private func revisionStatus(_ operation: () throws -> Void) -> OpStatus {
+private func vaultValidateAndAdvance(
+    context: UnsafeMutableRawPointer?,
+    vaultID: UnsafePointer<UInt8>?,
+    revision: UInt64
+) -> OpStatus {
+    guard let bridge = bridge(context), let vaultID = uuid(from: vaultID) else {
+        return OP_STATUS_CALLBACK_FAILED
+    }
     do {
-        try operation()
+        try bridge.revisions.validateAndAdvance(vaultID: vaultID, to: revision)
         return OP_STATUS_OK
-    } catch VaultRevisionError.rollback {
+    } catch KeychainStoreError.revisionRegression(_, _) {
         return OP_STATUS_REVISION_ROLLBACK
     } catch {
         return OP_STATUS_CALLBACK_FAILED
     }
-}
-
-private func vaultValidateRevision(
-    context: UnsafeMutableRawPointer?,
-    vaultID: UnsafePointer<UInt8>?,
-    revision: UInt64
-) -> OpStatus {
-    guard let bridge = bridge(context), let vaultID = uuid(from: vaultID) else {
-        return OP_STATUS_CALLBACK_FAILED
-    }
-    return revisionStatus { try bridge.revisions.validate(vaultID: vaultID, revision: revision) }
-}
-
-private func vaultAdvanceRevision(
-    context: UnsafeMutableRawPointer?,
-    vaultID: UnsafePointer<UInt8>?,
-    revision: UInt64
-) -> OpStatus {
-    guard let bridge = bridge(context), let vaultID = uuid(from: vaultID) else {
-        return OP_STATUS_CALLBACK_FAILED
-    }
-    return revisionStatus { try bridge.revisions.advance(vaultID: vaultID, revision: revision) }
 }
 
 private func vaultSecret(
