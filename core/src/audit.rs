@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use ciborium::value::{Integer, Value};
 use sha2::{Digest, Sha256};
@@ -111,6 +114,11 @@ impl AuditEntry {
         self.detail = detail.into();
         self
     }
+}
+
+pub trait AuditSink {
+    fn check_ready(&mut self, entry: &AuditEntry, timestamp: u64) -> Result<()>;
+    fn append(&mut self, entry: AuditEntry, timestamp: u64) -> Result<()>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -263,6 +271,129 @@ impl AuditLog {
         }
         Ok(log)
     }
+}
+
+impl AuditSink for AuditLog {
+    fn check_ready(&mut self, entry: &AuditEntry, _timestamp: u64) -> Result<()> {
+        validate_entry(entry)?;
+        if self.events.len() >= MAX_EVENTS
+            || self
+                .events
+                .last()
+                .is_some_and(|event| event.seq == u64::MAX)
+        {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, entry: AuditEntry, timestamp: u64) -> Result<()> {
+        AuditLog::append(self, entry, timestamp)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PersistentAuditLog {
+    path: PathBuf,
+    log: AuditLog,
+}
+
+impl PersistentAuditLog {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        if path.as_os_str().is_empty() || path.file_name().is_none() {
+            return Err(Error::InvalidStorageConfig);
+        }
+        let log = match File::open(&path) {
+            Ok(file) => {
+                let mut encoded = Vec::new();
+                file.take(MAX_AUDIT_BYTES as u64 + 1)
+                    .read_to_end(&mut encoded)?;
+                AuditLog::from_deterministic_cbor(&encoded)?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => AuditLog::new(),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self { path, log })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn events(&self) -> &[AuditEvent] {
+        self.log.events()
+    }
+
+    pub fn log(&self) -> &AuditLog {
+        &self.log
+    }
+}
+
+impl AuditSink for PersistentAuditLog {
+    fn check_ready(&mut self, entry: &AuditEntry, timestamp: u64) -> Result<()> {
+        let mut candidate = self.log.clone();
+        candidate.append(entry.clone(), timestamp)?;
+        candidate.to_deterministic_cbor()?;
+        let encoded = self.log.to_deterministic_cbor()?;
+        persist_atomic(&self.path, &encoded)
+    }
+
+    fn append(&mut self, entry: AuditEntry, timestamp: u64) -> Result<()> {
+        let mut candidate = self.log.clone();
+        candidate.append(entry, timestamp)?;
+        let encoded = candidate.to_deterministic_cbor()?;
+        persist_atomic(&self.path, &encoded)?;
+        self.log = candidate;
+        Ok(())
+    }
+}
+
+fn persist_atomic(path: &Path, encoded: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().ok_or(Error::InvalidStorageConfig)?;
+    let mut temporary_name = file_name.to_os_string();
+    temporary_name.push(".tmp");
+    let temporary = path.with_file_name(temporary_name);
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(encoded)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        sync_directory(parent)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn validate_entry(entry: &AuditEntry) -> Result<()> {
@@ -508,6 +639,42 @@ mod tests {
         let mut log = sample_log();
         log.events[0].seq = 5;
         assert!(matches!(log.verify(), Err(Error::InvalidAuditChain)));
+    }
+
+    #[test]
+    fn persistent_sink_survives_recreation_and_readiness_checks() {
+        let directory = std::env::temp_dir().join(format!("openpass-audit-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("agent.cbor");
+        let first = AuditEntry::new(AuditKind::AgentRequest, actor()).with_detail(
+            "service=github operation=issues.list method=GET outcome=success status=200",
+        );
+        let second = AuditEntry::new(AuditKind::AgentRequest, actor()).with_detail(
+            "service=github operation=issues.detail method=GET outcome=denied status=none",
+        );
+        let expected = {
+            let mut sink = PersistentAuditLog::open(&path).unwrap();
+            sink.check_ready(&first, 10).unwrap();
+            sink.append(first, 10).unwrap();
+            sink.log().clone()
+        };
+        {
+            let mut sink = PersistentAuditLog::open(&path).unwrap();
+            assert_eq!(sink.log(), &expected);
+            sink.check_ready(&second, 11).unwrap();
+            assert_eq!(sink.log(), &expected);
+            sink.append(second, 11).unwrap();
+            assert_eq!(sink.events()[1].seq(), 1);
+            sink.log().verify().unwrap();
+        }
+        let reopened = PersistentAuditLog::open(&path).unwrap();
+        assert_eq!(reopened.events().len(), 2);
+        assert_eq!(
+            reopened.log().to_deterministic_cbor().unwrap(),
+            fs::read(&path).unwrap()
+        );
+        assert!(!directory.join("agent.cbor.tmp").exists());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

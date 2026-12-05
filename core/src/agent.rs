@@ -5,7 +5,7 @@ use std::time::Duration;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::audit::{AuditEntry, AuditKind, AuditLog};
+use crate::audit::{AuditEntry, AuditKind, AuditLog, AuditSink};
 use crate::policy::REDACTED;
 use crate::records::{Authorization, VaultRecords};
 
@@ -541,13 +541,13 @@ impl AgentResponse {
     }
 }
 
-pub struct AgentGateway<T> {
+pub struct AgentGateway<T, A = AuditLog> {
     transport: T,
     actor: Uuid,
-    audit: AuditLog,
+    audit: A,
 }
 
-impl<T: Transport> AgentGateway<T> {
+impl<T: Transport> AgentGateway<T, AuditLog> {
     pub fn new(transport: T, actor: Uuid, audit: AuditLog) -> Self {
         Self {
             transport,
@@ -555,12 +555,22 @@ impl<T: Transport> AgentGateway<T> {
             audit,
         }
     }
+}
 
-    pub fn audit(&self) -> &AuditLog {
+impl<T: Transport, A: AuditSink> AgentGateway<T, A> {
+    pub fn with_audit_sink(transport: T, actor: Uuid, audit: A) -> Self {
+        Self {
+            transport,
+            actor,
+            audit,
+        }
+    }
+
+    pub fn audit(&self) -> &A {
         &self.audit
     }
 
-    pub fn audit_mut(&mut self) -> &mut AuditLog {
+    pub fn audit_mut(&mut self) -> &mut A {
         &mut self.audit
     }
 
@@ -587,10 +597,14 @@ impl<T: Transport> AgentGateway<T> {
             .routes
             .iter()
             .find(|route| route.operation == operation);
+        let audit_service = audit_label(&service.name, MAX_SERVICE_NAME_BYTES);
         let audit_method = route.map_or("UNKNOWN", |route| route.method.as_str());
-        let audit_operation = route.map_or("UNKNOWN", |route| route.operation.as_str());
+        let audit_operation = route.map_or("UNKNOWN", |route| {
+            audit_label(&route.operation, MAX_OPERATION_BYTES)
+        });
+        self.audit_preflight(audit_service, audit_operation, audit_method, now)?;
         let result = self.execute_inner(records, service, route, typed_args, body, policy, now);
-        self.finish(&service.name, audit_operation, audit_method, result, now)
+        self.finish(audit_service, audit_operation, audit_method, result, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -616,8 +630,7 @@ impl<T: Transport> AgentGateway<T> {
             )
             .map_err(|_| AgentError::Denied)?;
         let secret = record.value();
-        validate_header_value(secret, MAX_HEADER_VALUE_BYTES)
-            .map_err(|_| AgentError::InvalidArguments)?;
+        validate_header_value(secret, MAX_HEADER_VALUE_BYTES).map_err(|_| AgentError::Denied)?;
         if service
             .binding
             .prefix
@@ -625,7 +638,7 @@ impl<T: Transport> AgentGateway<T> {
             .checked_add(secret.len())
             .is_none_or(|length| length > MAX_HEADER_VALUE_BYTES)
         {
-            return Err(AgentError::InvalidArguments);
+            return Err(AgentError::Denied);
         }
         let mut injected = Zeroizing::new(String::with_capacity(
             service.binding.prefix.len() + secret.len(),
@@ -659,6 +672,26 @@ impl<T: Transport> AgentGateway<T> {
         })
     }
 
+    fn audit_preflight(
+        &mut self,
+        service: &str,
+        operation: &str,
+        method: &str,
+        now: u64,
+    ) -> AgentResult<()> {
+        let entry = agent_audit_entry(
+            self.actor,
+            service,
+            operation,
+            method,
+            "transport_failure",
+            "invalid",
+        );
+        self.audit
+            .check_ready(&entry, now)
+            .map_err(|_| AgentError::AuditFailure)
+    }
+
     fn finish(
         &mut self,
         service: &str,
@@ -680,17 +713,50 @@ impl<T: Transport> AgentGateway<T> {
             Err(AgentError::InvalidResponse) => "invalid".to_owned(),
             Err(_) => "none".to_owned(),
         };
-        let detail = format!(
-            "service={service} operation={operation} method={method} outcome={outcome} status={status}"
-        );
+        let entry = agent_audit_entry(self.actor, service, operation, method, outcome, &status);
         self.audit
-            .append(
-                AuditEntry::new(AuditKind::AgentRequest, self.actor).with_detail(detail),
-                now,
-            )
+            .append(entry, now)
             .map_err(|_| AgentError::AuditFailure)?;
         result
     }
+}
+
+pub fn reject_unknown_service<A: AuditSink + ?Sized>(
+    audit: &mut A,
+    actor: Uuid,
+    service: &str,
+    now: u64,
+) -> AgentError {
+    let service = audit_label(service, MAX_SERVICE_NAME_BYTES);
+    let entry = agent_audit_entry(actor, service, "UNKNOWN", "UNKNOWN", "denied", "none");
+    match audit
+        .check_ready(&entry, now)
+        .and_then(|()| audit.append(entry, now))
+    {
+        Ok(()) => AgentError::Denied,
+        Err(_) => AgentError::AuditFailure,
+    }
+}
+
+fn audit_label(value: &str, maximum: usize) -> &str {
+    if validate_operation_name(value, maximum).is_ok() {
+        value
+    } else {
+        "INVALID"
+    }
+}
+
+fn agent_audit_entry(
+    actor: Uuid,
+    service: &str,
+    operation: &str,
+    method: &str,
+    outcome: &str,
+    status: &str,
+) -> AuditEntry {
+    AuditEntry::new(AuditKind::AgentRequest, actor).with_detail(format!(
+        "service={service} operation={operation} method={method} outcome={outcome} status={status}"
+    ))
 }
 
 fn build_request(
@@ -789,6 +855,11 @@ fn validate_origin(origin: &str) -> AgentResult<()> {
     let port = pieces.next();
     if pieces.next().is_some()
         || host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || url::Url::parse(origin)
+            .ok()
+            .is_some_and(|url| matches!(url.host(), Some(url::Host::Ipv4(_))))
         || host.starts_with('.')
         || host.ends_with('.')
         || host.starts_with('-')
@@ -807,6 +878,7 @@ fn validate_origin(origin: &str) -> AgentResult<()> {
     if let Some(port) = port {
         if port.is_empty()
             || port.len() > 5
+            || (port.len() > 1 && port.starts_with('0'))
             || !port.bytes().all(|byte| byte.is_ascii_digit())
             || port.parse::<u16>().ok().is_none_or(|port| port == 0)
         {
@@ -933,11 +1005,7 @@ fn validate_header_name(name: &str) -> AgentResult<()> {
 }
 
 fn validate_header_value(value: &str, maximum: usize) -> AgentResult<()> {
-    if value.len() > maximum
-        || value
-            .bytes()
-            .any(|byte| matches!(byte, b'\r' | b'\n') || (byte.is_ascii_control() && byte != b'\t'))
-    {
+    if value.len() > maximum || value.bytes().any(|byte| !(b' '..=b'~').contains(&byte)) {
         return Err(AgentError::InvalidService);
     }
     Ok(())
@@ -969,6 +1037,116 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+#[derive(Clone, Copy)]
+enum SecretEncoding {
+    Json,
+    Percent,
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decoded_hex(left: u8, right: u8) -> Option<u8> {
+    Some(hex_value(left)? << 4 | hex_value(right)?)
+}
+
+fn encoded_widths(input: &[u8], expected: u8, encoding: SecretEncoding) -> ([usize; 3], usize) {
+    let mut widths = [0; 3];
+    let mut count = 0;
+    if input.first() == Some(&expected) {
+        widths[count] = 1;
+        count += 1;
+    }
+    match encoding {
+        SecretEncoding::Percent => {
+            if input.len() >= 3
+                && input[0] == b'%'
+                && decoded_hex(input[1], input[2]) == Some(expected)
+            {
+                widths[count] = 3;
+                count += 1;
+            }
+        }
+        SecretEncoding::Json => {
+            let short_escape = matches!(
+                (expected, input.get(1)),
+                (b'"', Some(b'"'))
+                    | (b'\\', Some(b'\\'))
+                    | (b'/', Some(b'/'))
+                    | (0x08, Some(b'b'))
+                    | (b'\t', Some(b't'))
+                    | (b'\n', Some(b'n'))
+                    | (0x0c, Some(b'f'))
+                    | (b'\r', Some(b'r'))
+            );
+            if input.first() == Some(&b'\\') && short_escape {
+                widths[count] = 2;
+                count += 1;
+            }
+            if expected <= 0x7f
+                && input.len() >= 6
+                && input[..4] == *b"\\u00"
+                && decoded_hex(input[4], input[5]) == Some(expected)
+            {
+                widths[count] = 6;
+                count += 1;
+            }
+        }
+    }
+    widths[..count].sort_unstable_by(|left, right| right.cmp(left));
+    (widths, count)
+}
+
+fn match_encoded_from(
+    input: &[u8],
+    secret: &[u8],
+    encoding: SecretEncoding,
+    input_index: usize,
+    secret_index: usize,
+    failed: &mut BTreeSet<(usize, usize)>,
+) -> Option<usize> {
+    if secret_index == secret.len() {
+        return Some(input_index);
+    }
+    if !failed.insert((input_index, secret_index)) {
+        return None;
+    }
+    let (widths, count) = encoded_widths(&input[input_index..], secret[secret_index], encoding);
+    for width in &widths[..count] {
+        if let Some(end) = match_encoded_from(
+            input,
+            secret,
+            encoding,
+            input_index + width,
+            secret_index + 1,
+            failed,
+        ) {
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn find_encoded(
+    haystack: &[u8],
+    needle: &[u8],
+    encoding: SecretEncoding,
+) -> Option<(usize, usize)> {
+    for start in 0..haystack.len() {
+        let mut failed = BTreeSet::new();
+        if let Some(end) = match_encoded_from(haystack, needle, encoding, start, 0, &mut failed) {
+            return Some((start, end - start));
+        }
+    }
+    None
+}
+
 fn scrub_bytes(input: &[u8], secrets: &[&[u8]], maximum: usize) -> Vec<u8> {
     let mut secrets = secrets
         .iter()
@@ -982,14 +1160,23 @@ fn scrub_bytes(input: &[u8], secrets: &[&[u8]], maximum: usize) -> Vec<u8> {
     while !remaining.is_empty() && output.len() < maximum {
         let mut best: Option<(usize, usize)> = None;
         for secret in &secrets {
-            let Some(index) = find_bytes(remaining, secret) else {
-                continue;
-            };
-            match best {
-                Some((best_index, best_length))
-                    if best_index < index
-                        || (best_index == index && best_length >= secret.len()) => {}
-                _ => best = Some((index, secret.len())),
+            let raw = find_bytes(remaining, secret).map(|index| (index, secret.len()));
+            let json = remaining
+                .contains(&b'\\')
+                .then(|| find_encoded(remaining, secret, SecretEncoding::Json))
+                .flatten();
+            let percent = remaining
+                .contains(&b'%')
+                .then(|| find_encoded(remaining, secret, SecretEncoding::Percent))
+                .flatten();
+            for found in [raw, json, percent].into_iter().flatten() {
+                let (index, length) = found;
+                match best {
+                    Some((best_index, best_length))
+                        if best_index < index || (best_index == index && best_length >= length) => {
+                    }
+                    _ => best = Some(found),
+                }
             }
         }
         let (index, length) = best.unwrap_or((remaining.len(), 0));
@@ -1172,5 +1359,28 @@ impl Transport for UreqTransport {
             .read_to_end(&mut body)
             .map_err(|_| TransportError::new("response read failed"))?;
         Ok(TransportResponse::new(status, body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_bytes;
+    use crate::policy::REDACTED;
+
+    #[test]
+    fn scrubber_covers_json_control_escapes_and_raw_invalid_utf8() {
+        let secret = b"left\tmiddle\nright";
+        for encoded in [
+            &b"left\\tmiddle\\nright"[..],
+            &b"left\\u0009middle\\u000Aright"[..],
+        ] {
+            let mut input = vec![0xff];
+            input.extend_from_slice(encoded);
+            input.push(0xfe);
+            let mut expected = vec![0xff];
+            expected.extend_from_slice(REDACTED.as_bytes());
+            expected.push(0xfe);
+            assert_eq!(scrub_bytes(&input, &[secret], 1024), expected);
+        }
     }
 }

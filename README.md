@@ -13,9 +13,9 @@ Implemented in `core`:
 - ChaCha20-Poly1305 payload encryption and the documented hybrid KEK combiner helper with published test vectors.
 - Atomic `vault.bin` storage with `fsync`, atomic rename and ten rotating backups outside the sync directory.
 - Offline `LVRC` v1 recovery archives with Argon2id passphrase wrapping, a one-writer HMAC-authenticated manifest, bounded import and atomic owner-only export. Recovery defaults and KDF ceilings are 65,536 KiB memory, three iterations and one lane; archives are limited to 8,454,668 bytes.
-- Hash-chained audit events with chain verification and tamper detection.
+- Hash-chained audit events with chain verification, tamper detection and an optional file-backed sink.
 - Exact project/key/TTL grants and secret scrubbing.
-- Grant-authorized typed outbound HTTPS with immutable service routes, strict origin validation, zero redirects, bounded responses, sanitized errors and structured agent audit events. A read-only GitHub template and a ureq/rustls adapter are included; public execution is not exposed through the C ABI, XPC or an MCP server.
+- Grant-authorized typed outbound HTTPS with immutable service routes, strict origin and header validation, preflight audit capacity checks, encoded-secret scrubbing, zero redirects, bounded responses and sanitized errors. A read-only GitHub template and a ureq/rustls adapter are included.
 - `zeroize`-backed secret values, redacted record debug output and a macOS core-dump limit helper.
 - Authenticated remote-envelope merge with deterministic records, retained-recipient sealing, two-revision validation and adoption only after successful advancement.
 - Opaque C handles with a fixed broker device identity, trusted authorization, clock, signing and revision callbacks.
