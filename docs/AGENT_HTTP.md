@@ -1,6 +1,6 @@
 # Grant-authorized agent HTTP
 
-The `openpass_core::agent` module provides typed outbound HTTP execution for trusted service specifications. It is development-only and is not production-ready. It does not start a listener, expose a C ABI, add an XPC method, or provide a stdio MCP server.
+The `openpass_core::agent` module provides typed outbound HTTP execution for trusted service specifications. The C ABI, Mach-XPC broker and `VaultMCP` stdio executable expose the same gateway. This work is not production-ready. It starts no TCP or Unix-domain listener and provides no free-form HTTP request method.
 
 ## Execution model
 
@@ -30,6 +30,24 @@ A `PathTemplate` contains literal, typed segment and numeric-id segments. Empty 
 Header names must already be canonical lowercase HTTP token names. Fixed values and injection prefixes reject CR, LF, NUL, disallowed controls and excessive lengths. After the exact grant succeeds, the stored secret is validated with the same header-content rules, and prefix plus secret must fit the combined 1,024-byte header-value limit. Horizontal tab remains valid in fixed values, prefixes and secrets; all other controls are rejected. A fixed header cannot collide with the one injection binding. Duplicate operations, duplicate query keys and duplicate fixed headers are rejected. There is no regex route matching.
 
 `BodyPolicy::Forbidden` rejects every nonempty caller body. `BodyPolicy::Optional` permits a body only on that configured route. Request bodies are limited to 65,536 bytes. Request targets are limited to 8,192 bytes. Route, segment, argument, query-key and fixed-header counts and sizes also have explicit limits in `agent.rs`.
+
+## C registration and execution
+
+`op_core_register_github(core, project, project_length, record, record_length)` builds the GitHub specification, a `UreqTransport` gateway and an independent `AuditLog` inside `CoreState`. Only the trusted host calls registration. It stores the project and record names used for later grant checks, not the record value. Registering the same service twice returns `OP_STATUS_INVALID_STATE`.
+
+`op_core_agent_execute` accepts only a service name, operation name, an array of `OpAgentArgument` pairs and an optional bounded body. The array contains typed names and values, not methods, URLs, origins, projects, records or headers. Service and operation names are limited to 64 and 128 UTF-8 bytes. There are at most 32 arguments. Argument names and values are limited to 1,024 bytes each, and bodies are limited to 65,536 bytes. The ABI checks every length before allocating decoded strings. Invalid UTF-8, duplicate pairs, null pointers and limit failures return no response body.
+
+Execution obtains `trusted_now`, constructs `BrokerAuthorization` and calls the registered `AgentGateway::execute` unchanged. Exact record grants, route arguments, body policy, redirects, response checks, sanitization and audit behavior therefore match direct Rust calls. Unknown services and operations, expired or wrong grants, invalid arguments and invalid bodies make no transport call.
+
+`OpAgentResponse` contains only a `uint16_t status` and an `OpBuffer body`. Success returns upstream status and sanitized UTF-8 text. Errors leave status zero and body empty. Call `op_agent_response_free` after every call. Response headers, redirect targets, raw adapter errors, audit entries and service registration data are not returned. Agent statuses 29 through 33 cover denial, transport failure, redirect refusal, invalid response and audit failure with fixed messages.
+
+## Swift and XPC boundary
+
+`VaultCore.configureGitHub` wraps trusted registration. `VaultCore.agentRequest` wraps execution and returns `VaultAgentResponse`. `CoreVaultServing` forwards both operations. The host composition root calls `SerializedVault.configureGitHub`; XPC has no registration selector.
+
+`VaultAgentRequest` carries only immutable service, operation, string-to-string arguments and optional body bytes. Secure coding uses explicitly allowlisted classes and copies bridged collections into Swift value types. The DTO checks UTF-8, argument counts and the same external byte limits before the broker call. Argument names are limited to 64 bytes at this boundary. `VaultAgentReply` carries a fixed wire outcome plus HTTP status and sanitized body only on success. Its descriptions never include request or response content.
+
+`SerializedVault.agent` installs the active connection scope before entering the same authorization callback used by record operations. No request carries a session grant, timestamp, project or record binding. Session invalidation erases grants, and inactive sessions receive a fixed denial.
 
 ## Responses and scrubbing
 
@@ -68,10 +86,22 @@ It exposes only these GET operations:
 
 `owner` and `repo` are single validated path segments. `number` must contain only ASCII digits. List, detail and comments routes use explicit per-route query allowlists. There is no POST, PUT, PATCH or DELETE route, arbitrary subpath, caller header, or caller body.
 
+## Stdio MCP boundary
+
+`VaultMCP` reads newline-delimited JSON-RPC 2.0 from stdin and writes only JSON-RPC responses to stdout. It owns one `XPCVaultClient`, which retains one Mach connection until explicit close. Standard input and output are the only channels. There is no TCP, HTTP or Unix-socket server, second Rust broker or alternate HTTP policy.
+
+The server supports `initialize`, `notifications/initialized`, `tools/list` and `tools/call`. Initialization must complete before tools are available. Batches and notifications with side effects are rejected without client execution. `tools/list` exposes only `http_request`. Its arguments contain `service`, `operation`, optional `arguments` as an object of string values, and optional `body` as a string. Current execution accepts only `github` and the six documented operations. Any other method, tool, service or operation fails with a fixed error.
+
+The parser accepts valid UTF-8 only, rejects duplicate keys at every object depth and limits nesting. Input lines are limited to 262,144 bytes. Overlong input is discarded through the next newline, after which parsing resumes. Unterminated input at EOF produces a parse error. Unknown request fields, nonstring argument values, excessive fields and bodies above 65,536 bytes fail before XPC. Error responses use fixed messages and never include supplied methods, arguments, secrets or transport errors. Stderr is limited to static I/O failure text.
+
+Successful tool results contain `structuredContent.status` and `structuredContent.body`, plus the same sanitized body as MCP text content. No tool result contains response headers, grant details, project or record bindings, raw transport errors or audit values.
+
+The test transport is compiled only with the existing `ffi-test-fixtures` feature. It echoes request details to exercise typed execution and puts the injected credential in its fake response so the real scrubber must remove it. Production builds use `UreqTransport`. Tests also use authorization and XPC doubles and make no internet request.
+
 ## Real transport and remaining boundaries
 
 `UreqTransport` uses ureq 3.1.0 with default features disabled and rustls enabled. It configures HTTPS-only requests, zero redirects, no environment proxy, a five-second connect timeout, a fifteen-second global timeout and the response-header cap before request execution. The gateway independently refuses all 3xx statuses. Unit and integration tests use fake transports and do not need the internet.
 
 TLS uses rustls and the compiled WebPKI root set. There is no certificate pinning, application-specific revocation policy, DNS rebinding defense, private-address filtering, protocol capture, packet-inspection guarantee or independent TLS interoperability test in this slice. Enforcement is limited to the configured ureq behavior covered by code inspection and compilation; no live-network claim is made.
 
-A record grant does not approve an individual operation or request body. Any caller holding the grant, service specification and gateway can execute every configured operation until the grant expires at `now >= expires_at`. Fresh Touch ID approval, per-prompt consent, operation-specific grant issuance, caller authentication, rate limiting, replay prevention and broker mediation remain host responsibilities. These controls are not implemented here.
+A record grant does not approve an individual operation or request body. A live exact grant permits every configured operation for its bound record until `now >= expires_at`. XPC connection grants already belong to one persistent session and are erased on interruption or invalidation. Fresh Touch ID approval, per-operation GUI consent, operation-specific grants and rate limiting do not exist. macOS code-signing requirements are configured, but unsigned SwiftPM tests do not prove signed-client admission. Grant issuance still uses test injection rather than UI.

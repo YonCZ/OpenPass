@@ -698,6 +698,193 @@ fn test_buffer_free(buffer: *mut OpBuffer) {
     unsafe { op_buffer_free(buffer) }
 }
 
+fn test_register_github(fixture: &Fixture, project: &str, record: &str) -> i32 {
+    unsafe {
+        op_core_register_github(
+            fixture.core,
+            project.as_ptr(),
+            project.len(),
+            record.as_ptr(),
+            record.len(),
+        )
+    }
+}
+
+fn test_agent_execute(
+    fixture: &Fixture,
+    service: &str,
+    operation: &str,
+    arguments: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> (i32, u16, String) {
+    let arguments = arguments
+        .iter()
+        .map(|(name, value)| OpAgentArgument {
+            name: name.as_ptr(),
+            name_length: name.len(),
+            value: value.as_ptr(),
+            value_length: value.len(),
+        })
+        .collect::<Vec<_>>();
+    let mut output = OpAgentResponse {
+        status: 0,
+        body: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+    };
+    let status = unsafe {
+        op_core_agent_execute(
+            fixture.core,
+            service.as_ptr(),
+            service.len(),
+            operation.as_ptr(),
+            operation.len(),
+            arguments.as_ptr(),
+            arguments.len(),
+            body.map_or(ptr::null(), |body| body.as_ptr()),
+            body.map_or(0, |body| body.len()),
+            &mut output,
+        )
+    };
+    let response_status = output.status;
+    let text = buffer_text(&output.body).to_owned();
+    unsafe { op_agent_response_free(&mut output) };
+    assert_eq!(output.status, 0);
+    assert!(output.body.data.is_null());
+    (status, response_status, text)
+}
+
+#[test]
+fn agent_registration_and_invalid_requests_return_no_response() {
+    let fixture = Fixture::new();
+    fixture.create_record("TOKEN", "value");
+    assert_eq!(
+        test_register_github(&fixture, "", "TOKEN"),
+        OpStatus::InvalidArgument as i32
+    );
+    assert_eq!(
+        test_register_github(&fixture, "acme", "TOKEN"),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(
+        test_register_github(&fixture, "acme", "TOKEN"),
+        OpStatus::InvalidState as i32
+    );
+    for (service, operation, arguments, body, expected) in [
+        (
+            "unknown",
+            "issues.list",
+            vec![],
+            None,
+            OpStatus::AgentDenied,
+        ),
+        ("github", "unknown", vec![], None, OpStatus::AgentDenied),
+        (
+            "github",
+            "issues.list",
+            vec![],
+            None,
+            OpStatus::InvalidArgument,
+        ),
+        (
+            "github",
+            "issues.list",
+            vec![("owner", "acme"), ("owner", "other"), ("repo", "vault")],
+            None,
+            OpStatus::InvalidArgument,
+        ),
+        (
+            "github",
+            "issues.list",
+            vec![("owner", "acme"), ("repo", "vault")],
+            Some(&b"forbidden"[..]),
+            OpStatus::InvalidArgument,
+        ),
+    ] {
+        let (status, http_status, body_text) =
+            test_agent_execute(&fixture, service, operation, &arguments, body);
+        assert_eq!(status, expected as i32);
+        assert_eq!(http_status, 0);
+        assert!(body_text.is_empty());
+    }
+}
+
+#[cfg(feature = "ffi-test-fixtures")]
+#[test]
+fn agent_c_abi_uses_gateway_scrubbing_and_rejects_before_transport() {
+    let mut fixture = Fixture::new();
+    let canary = "OPENPASS-AGENT-FFI-CANARY-9f42ad11";
+    fixture.create_record("TOKEN", canary);
+    assert_eq!(
+        test_register_github(&fixture, "acme", "TOKEN"),
+        OpStatus::Ok as i32
+    );
+    let initial_calls = op_core_test_agent_transport_count();
+    let (status, http_status, body) = test_agent_execute(
+        &fixture,
+        "github",
+        "issues.list",
+        &[("owner", "acme"), ("repo", "vault"), ("state", "open")],
+        None,
+    );
+    assert_eq!(status, OpStatus::Ok as i32);
+    assert_eq!(http_status, 200);
+    assert_eq!(op_core_test_agent_transport_count(), initial_calls + 1);
+    assert!(body.contains("GET https://api.github.com/repos/acme/vault/issues?state=open"));
+    assert!(body.contains("accept: application/vnd.github+json"));
+    assert!(!body.contains(canary));
+
+    for (index, (state_authorization, service, operation, arguments, body)) in [
+        (OpStatus::Ok, "unknown", "issues.list", vec![], None),
+        (OpStatus::Ok, "github", "unknown", vec![], None),
+        (
+            OpStatus::RecordDenied,
+            "github",
+            "issues.list",
+            vec![("owner", "acme"), ("repo", "vault")],
+            None,
+        ),
+        (
+            OpStatus::GrantExpired,
+            "github",
+            "issues.list",
+            vec![("owner", "acme"), ("repo", "vault")],
+            None,
+        ),
+        (
+            OpStatus::Ok,
+            "github",
+            "issues.list",
+            vec![("owner", "acme"), ("repo", "vault"), ("url", canary)],
+            None,
+        ),
+        (
+            OpStatus::Ok,
+            "github",
+            "issues.list",
+            vec![("owner", "acme"), ("repo", "vault")],
+            Some(&b"forbidden"[..]),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture.state.authorization_status = state_authorization as i32;
+        let before = op_core_test_agent_transport_count();
+        let (_, response_status, response_body) =
+            test_agent_execute(&fixture, service, operation, &arguments, body);
+        assert_eq!(response_status, 0, "case {index}");
+        assert!(response_body.is_empty(), "case {index}");
+        assert_eq!(op_core_test_agent_transport_count(), before, "case {index}");
+    }
+    fixture.state.authorization_status = OpStatus::Ok as i32;
+    assert_eq!(
+        fixture.secret(fixture.create_record("OTHER", "other").id),
+        "other"
+    );
+}
+
 #[test]
 fn seal_open_reopen_without_plaintext_api() {
     let fixture = Fixture::new();
@@ -1391,7 +1578,7 @@ fn deterministic_ffi_envelope_matches_published_vector() {
 #[test]
 fn status_messages_never_contain_callback_canaries() {
     let canary = "OPENPASS-CANARY-9f42ad11";
-    for status in -1..=20 {
+    for status in -1..=OpStatus::AgentAuditFailure as i32 {
         let message = unsafe { CStr::from_ptr(op_status_message(status)) }
             .to_str()
             .unwrap();

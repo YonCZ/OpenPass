@@ -250,6 +250,9 @@ private func statusMessage(_ status: OpStatus) -> String {
     case OP_STATUS_GRANT_EXPIRED: "grant expired"
     case OP_STATUS_INVALID_STATE: "invalid state"
     case OP_STATUS_RECORD_NOT_FOUND: "record not found"
+    case OP_STATUS_AGENT_DENIED: "agent operation denied"
+    case OP_STATUS_INVALID_ARGUMENT: "invalid argument"
+    case OP_STATUS_LIMIT_EXCEEDED: "limit exceeded"
     case OP_STATUS_REENTRANT: "reentrant call"
     default: "unexpected status"
     }
@@ -636,6 +639,86 @@ func mergeFailuresPreserveSwiftCoreStateAndRegistryRejectsLostProviders() throws
             (fixture.recipientID, host.hybrid),
             (fixture.recipientID, host.hybrid),
         ])
+    }
+}
+
+@Test
+func agentUsesFixtureTransportWithoutExposingSecretEcho() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    let canary = "OPENPASS-AGENT-SWIFT-CANARY-29ca64e1"
+    _ = try host.core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: canary)
+    try host.core.configureGitHub(project: "acme", record: "TOKEN")
+    host.expectStatus(OP_STATUS_INVALID_STATE) {
+        try host.core.configureGitHub(project: "acme", record: "TOKEN")
+    }
+    let response = try host.core.agentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: ["owner": "acme", "repo": "vault", "state": "open"],
+        body: nil
+    )
+    #expect(response.status == 200)
+    #expect(response.body.contains("GET https://api.github.com/repos/acme/vault/issues?state=open"))
+    #expect(response.body.contains("[REDACTED]"))
+    #expect(!response.body.contains(canary))
+
+    host.expectStatus(OP_STATUS_AGENT_DENIED) {
+        _ = try host.core.agentRequest(
+            service: "unknown",
+            operation: "issues.list",
+            arguments: [:],
+            body: nil
+        )
+    }
+    host.expectStatus(OP_STATUS_AGENT_DENIED) {
+        _ = try host.core.agentRequest(
+            service: "github",
+            operation: "unknown",
+            arguments: [:],
+            body: nil
+        )
+    }
+    host.expectStatus(OP_STATUS_INVALID_ARGUMENT) {
+        _ = try host.core.agentRequest(
+            service: "github",
+            operation: "issues.list",
+            arguments: ["owner": "acme", "repo": "vault", "url": canary],
+            body: nil
+        )
+    }
+    host.authorization.defaultDecision = .grantExpired
+    host.expectStatus(OP_STATUS_AGENT_DENIED) {
+        _ = try host.core.agentRequest(
+            service: "github",
+            operation: "issues.list",
+            arguments: ["owner": "acme", "repo": "vault"],
+            body: nil
+        )
+    }
+}
+
+@Test
+func agentRejectsOversizedAndMalformedInputsWithoutResponseBuffers() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    _ = try host.core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: "value")
+    try host.core.configureGitHub(project: "acme", record: "TOKEN")
+    host.expectStatus(OP_STATUS_LIMIT_EXCEEDED) {
+        _ = try host.core.agentRequest(
+            service: "github",
+            operation: "issues.list",
+            arguments: ["owner": "acme", "repo": "vault"],
+            body: String(repeating: "x", count: 65_537)
+        )
+    }
+    host.expectStatus(OP_STATUS_INVALID_ARGUMENT) {
+        _ = try host.core.agentRequest(
+            service: "github",
+            operation: "issues.list",
+            arguments: ["owner": "acme", "repo": "vault"],
+            body: "forbidden"
+        )
     }
 }
 

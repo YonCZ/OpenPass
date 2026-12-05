@@ -130,6 +130,72 @@ func interfaceAllowlistsRequestsRepliesAndCollections() {
     #expect(!includesClass(replies, NSObject.self))
 }
 
+@Test
+func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
+    let canary = "OPENPASS-XPC-CANARY-8f242ac4"
+    let request = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: ["owner": "acme", "repo": "vault", "url": canary],
+        body: Data(canary.utf8)
+    )
+    let decoded = try #require(try NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultAgentRequest.self,
+        from: archive(request)
+    ))
+    #expect(decoded.validationFailure() == nil)
+    #expect(decoded.arguments["owner"] == "acme")
+    #expect(!decoded.description.contains(canary))
+
+    let reply = VaultAgentReply(status: .ok, httpStatus: 200, body: "sanitized")
+    let decodedReply = try #require(try NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultAgentReply.self,
+        from: archive(reply)
+    ))
+    #expect(decodedReply.validationFailure() == nil)
+    #expect(decodedReply.httpStatus == 200)
+    #expect(decodedReply.body == "sanitized")
+    let largeReply = VaultAgentReply(
+        status: .ok,
+        httpStatus: 200,
+        body: String(repeating: "s", count: VaultWireLimits.agentBodyBytes)
+    )
+    #expect(try NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultAgentReply.self,
+        from: archive(largeReply)
+    )?.validationFailure() == nil)
+    #expect(VaultAgentReply(status: .denied, httpStatus: 200, body: canary).validationFailure() == .invalidRequest)
+    #expect(VaultAgentReply(status: .ok).validationFailure() == .invalidRequest)
+    #expect(VaultAgentRequest(service: "", operation: "issues.list").validationFailure() == .invalidRequest)
+    #expect(VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        body: Data(repeating: 1, count: VaultWireLimits.agentBodyBytes + 1)
+    ).validationFailure() == .limitExceeded)
+    #expect(VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        body: Data([0xff])
+    ).validationFailure() == .invalidRequest)
+
+    let interface = VaultWireInterface.make()
+    let requestClasses = interface.classes(
+        for: #selector(VaultServiceProtocol.agent(_:reply:)),
+        argumentIndex: 0,
+        ofReply: false
+    )
+    #expect(includesClass(requestClasses, VaultAgentRequest.self))
+    #expect(includesClass(requestClasses, NSDictionary.self))
+    #expect(!includesClass(requestClasses, VaultSetRequest.self))
+    let replyClasses = interface.classes(
+        for: #selector(VaultServiceProtocol.agent(_:reply:)),
+        argumentIndex: 0,
+        ofReply: true
+    )
+    #expect(includesClass(replyClasses, VaultAgentReply.self))
+    #expect(!includesClass(replyClasses, VaultReply.self))
+}
+
 private func includesClass(_ classes: Set<AnyHashable>, _ type: AnyClass) -> Bool {
     classes.contains { value in
         guard let candidate = value.base as? AnyClass else { return false }

@@ -37,6 +37,11 @@ extern "C" {
 #define OP_STATUS_CONFLICT_NOT_FOUND 26
 #define OP_STATUS_INVALID_RESOLUTION 27
 #define OP_STATUS_REVISION_ROLLBACK 28
+#define OP_STATUS_AGENT_DENIED 29
+#define OP_STATUS_AGENT_TRANSPORT_FAILURE 30
+#define OP_STATUS_AGENT_REDIRECT_REFUSED 31
+#define OP_STATUS_AGENT_INVALID_RESPONSE 32
+#define OP_STATUS_AGENT_AUDIT_FAILURE 33
 
 #define OP_SECRET_KIND_ENV 0
 #define OP_SECRET_KIND_API_KEY 1
@@ -87,6 +92,18 @@ typedef struct OpRecordList {
     OpRecordMetadata *items;
     size_t length;
 } OpRecordList;
+
+typedef struct OpAgentArgument {
+    const uint8_t *name;
+    size_t name_length;
+    const uint8_t *value;
+    size_t value_length;
+} OpAgentArgument;
+
+typedef struct OpAgentResponse {
+    uint16_t status;
+    OpBuffer body;
+} OpAgentResponse;
 
 typedef struct OpHybridPublicMaterial {
     uint8_t *mlkem_ciphertext;
@@ -277,6 +294,26 @@ OpStatus op_core_with_secret(
     void *context,
     OpSecretCallback callback);
 
+OpStatus op_core_register_github(
+    OpCore *core,
+    const uint8_t *project,
+    size_t project_length,
+    const uint8_t *record,
+    size_t record_length);
+
+OpStatus op_core_agent_execute(
+    OpCore *core,
+    const uint8_t *service,
+    size_t service_length,
+    const uint8_t *operation,
+    size_t operation_length,
+    const OpAgentArgument *arguments,
+    size_t argument_count,
+    const uint8_t *body,
+    size_t body_length,
+    OpAgentResponse *output);
+
+void op_agent_response_free(OpAgentResponse *response);
 void op_record_metadata_free(OpRecordMetadata *metadata);
 void op_record_list_free(OpRecordList *list);
 void op_buffer_free(OpBuffer *buffer);
@@ -284,6 +321,7 @@ void op_buffer_free(OpBuffer *buffer);
 #ifdef OPENPASS_FFI_TEST_FIXTURES
 OpStatus op_core_test_panic(void);
 OpStatus op_core_test_active_panic(OpCore *core);
+size_t op_core_test_agent_transport_count(void);
 #endif
 
 #ifdef __cplusplus

@@ -6,6 +6,102 @@ private struct EnvelopeWriteFailure: Error {
     let underlying: any Error
 }
 
+private final class VaultCoreExecutionState: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var jobs: [() -> Void] = []
+    private var stopping = false
+    private let finished = DispatchSemaphore(value: 0)
+
+    var isRunning: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return !stopping
+    }
+
+    init() {
+        let thread = Thread { [self] in
+            run()
+            finished.signal()
+        }
+        thread.name = "com.openpass.vault.core"
+        thread.start()
+    }
+
+    func enqueue(_ job: @escaping () -> Void) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !stopping else { return false }
+        jobs.append(job)
+        condition.signal()
+        return true
+    }
+
+    func stop() {
+        condition.lock()
+        let shouldWait = !stopping
+        stopping = true
+        condition.signal()
+        condition.unlock()
+        if shouldWait { finished.wait() }
+    }
+
+    private func run() {
+        while let job = nextJob() {
+            job()
+        }
+    }
+
+    private func nextJob() -> (() -> Void)? {
+        condition.lock()
+        defer { condition.unlock() }
+        while jobs.isEmpty && !stopping {
+            condition.wait()
+        }
+        if jobs.isEmpty && stopping { return nil }
+        return jobs.removeFirst()
+    }
+}
+
+private final class VaultCoreExecutor: @unchecked Sendable {
+    private let state: VaultCoreExecutionState
+
+    init() {
+        state = VaultCoreExecutionState()
+    }
+
+    var isRunning: Bool { state.isRunning }
+
+    func sync<T>(_ operation: @escaping () -> T) -> T {
+        let done = DispatchSemaphore(value: 0)
+        var result: T!
+        guard state.enqueue({
+            result = operation()
+            done.signal()
+        }) else { preconditionFailure("vault core executor stopped") }
+        done.wait()
+        return result
+    }
+
+    func sync<T>(_ operation: @escaping () throws -> T) throws -> T {
+        let done = DispatchSemaphore(value: 0)
+        var result: Result<T, any Error>!
+        guard state.enqueue({
+            result = Result { try operation() }
+            done.signal()
+        }) else { throw VaultCoreError.invalidBuffer }
+        done.wait()
+        return try result.get()
+    }
+
+    func shutdown() {
+        state.stop()
+    }
+
+    deinit {
+        shutdown()
+    }
+}
+
 public protocol VaultServing {
     func createRecord(
         project: String,
@@ -19,6 +115,13 @@ public protocol VaultServing {
     func withRecordSecret(id: UUID, _ body: (UnsafeRawBufferPointer) throws -> Void) throws
     func commit() throws
     func merge(_ envelope: Data, vaultID: UUID) throws -> Data
+    func configureGitHub(project: String, record: String) throws
+    func agentRequest(
+        service: String,
+        operation: String,
+        arguments: [String: String],
+        body: String?
+    ) throws -> VaultAgentResponse
     func close() throws
 }
 
@@ -91,6 +194,24 @@ public final class CoreVaultServing: VaultServing {
         return merged
     }
 
+    public func configureGitHub(project: String, record: String) throws {
+        try core.configureGitHub(project: project, record: record)
+    }
+
+    public func agentRequest(
+        service: String,
+        operation: String,
+        arguments: [String: String],
+        body: String?
+    ) throws -> VaultAgentResponse {
+        try core.agentRequest(
+            service: service,
+            operation: operation,
+            arguments: arguments,
+            body: body
+        )
+    }
+
     public func close() throws {
         try core.close()
     }
@@ -103,7 +224,7 @@ public final class SerializedVault: @unchecked Sendable {
         case reloadRequired
     }
 
-    private let queue = DispatchQueue(label: "com.openpass.vault.serialized")
+    private let executor = VaultCoreExecutor()
     private let grants: ConnectionGrantStore
     private let authorization: ScopedVaultAuthorization
     private var core: (any VaultServing)?
@@ -120,7 +241,7 @@ public final class SerializedVault: @unchecked Sendable {
     }
 
     public func load(_ makeCore: @escaping (any VaultAuthorization) throws -> any VaultServing) throws {
-        try queue.sync {
+        try executor.sync { [self] in
             if state == .reloadRequired { throw VaultCoreError.invalidBuffer }
             try? core?.close()
             core = nil
@@ -132,7 +253,7 @@ public final class SerializedVault: @unchecked Sendable {
     }
 
     public func merge(_ envelope: Data, vaultID: UUID) throws -> Data {
-        try queue.sync {
+        try executor.sync { [self] in
             guard state == .ready, let core else { throw VaultCoreError.invalidBuffer }
             do {
                 return try core.merge(envelope, vaultID: vaultID)
@@ -146,7 +267,7 @@ public final class SerializedVault: @unchecked Sendable {
     }
 
     public func status() -> VaultReply {
-        queue.sync {
+        executor.sync { [self] in
             switch state {
             case .locked: VaultReply(status: .locked)
             case .ready: VaultReply(status: .ok)
@@ -156,7 +277,7 @@ public final class SerializedVault: @unchecked Sendable {
     }
 
     public func lock() -> VaultReply {
-        queue.sync {
+        executor.sync { [self] in
             if state != .reloadRequired {
                 try? core?.close()
                 core = nil
@@ -166,6 +287,62 @@ public final class SerializedVault: @unchecked Sendable {
         }
     }
 
+    public func configureGitHub(project: String, record: String) throws {
+        try executor.sync { [self] in
+            guard state == .ready, let core else { throw VaultCoreError.invalidBuffer }
+            try core.configureGitHub(project: project, record: record)
+        }
+    }
+
+    func agent(session: ConnectionSession, request: VaultAgentRequest) -> VaultAgentReply {
+        executor.sync { [self] in
+            guard let core = usableCore(session) else {
+                return VaultAgentReply(status: stateReply().status ?? .denied)
+            }
+            authorization.scope(to: session.id)
+            defer { authorization.clearScope() }
+            do {
+                let body = try request.body.map {
+                    guard let text = String(data: $0, encoding: .utf8) else { throw InputFailure.invalid }
+                    return text
+                }
+                let response = try core.agentRequest(
+                    service: request.service,
+                    operation: request.operation,
+                    arguments: request.arguments,
+                    body: body
+                )
+                guard session.isActive else { return VaultAgentReply(status: .denied) }
+                return VaultAgentReply(status: .ok, httpStatus: response.status, body: response.body)
+            } catch InputFailure.limit {
+                return VaultAgentReply(status: .limitExceeded)
+            } catch InputFailure.invalid {
+                return VaultAgentReply(status: .invalidRequest)
+            } catch {
+                return Self.agentReply(for: error)
+            }
+        }
+    }
+
+    public func close() throws {
+        try executor.sync { [self] in
+            if state != .reloadRequired { state = .locked }
+            try core?.close()
+            core = nil
+        }
+        executor.shutdown()
+    }
+
+    deinit {
+        let core = self.core
+        if executor.isRunning {
+            executor.sync {
+                try? core?.close()
+            }
+        }
+        executor.shutdown()
+    }
+
     func set(
         session: ConnectionSession,
         project: String,
@@ -173,7 +350,7 @@ public final class SerializedVault: @unchecked Sendable {
         kind: VaultWireSecretKind,
         value: Data
     ) -> VaultReply {
-        queue.sync {
+        executor.sync { [self] in
             guard let core = usableCore(session) else { return stateReply() }
             switch grants.decision(session: session.id, project: project, key: key) {
             case .allowed: break
@@ -213,7 +390,7 @@ public final class SerializedVault: @unchecked Sendable {
     }
 
     func get(session: ConnectionSession, project: String, key: String) -> VaultReply {
-        queue.sync {
+        executor.sync { [self] in
             guard let core = usableCore(session) else { return stateReply() }
             switch grants.decision(session: session.id, project: project, key: key) {
             case .allowed: break
@@ -247,7 +424,7 @@ public final class SerializedVault: @unchecked Sendable {
     }
 
     func list(session: ConnectionSession, project: String) -> VaultReply {
-        queue.sync {
+        executor.sync { [self] in
             guard let core = usableCore(session) else { return stateReply() }
             switch grants.projectDecision(session: session.id, project: project) {
             case .allowed: break
@@ -287,7 +464,7 @@ public final class SerializedVault: @unchecked Sendable {
     }
 
     func remove(session: ConnectionSession, project: String, key: String) -> VaultReply {
-        queue.sync {
+        executor.sync { [self] in
             guard let core = usableCore(session) else { return stateReply() }
             switch grants.decision(session: session.id, project: project, key: key) {
             case .allowed: break
@@ -343,6 +520,19 @@ public final class SerializedVault: @unchecked Sendable {
         case .apiKey: .apiKey
         case .login: .login
         case .note: .note
+        }
+    }
+
+    private static func agentReply(for error: any Error) -> VaultAgentReply {
+        guard case VaultCoreError.operation(let code, _) = error else {
+            return VaultAgentReply(status: .unavailable)
+        }
+        return switch code {
+        case 1: VaultAgentReply(status: .invalidRequest)
+        case 8: VaultAgentReply(status: .limitExceeded)
+        case 19: VaultAgentReply(status: .grantExpired)
+        case 20, 21, 29: VaultAgentReply(status: .denied)
+        default: VaultAgentReply(status: .unavailable)
         }
     }
 
