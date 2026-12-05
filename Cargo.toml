@@ -10,5 +10,5 @@ rust-version = "1.85"
 [profile.release]
 lto = true
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true

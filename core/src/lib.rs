@@ -3,6 +3,7 @@ mod cbor;
 pub mod audit;
 pub mod crypto;
 pub mod error;
+pub mod ffi;
 pub mod format;
 pub mod merge;
 pub mod model;

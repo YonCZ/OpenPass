@@ -172,7 +172,7 @@ Keep platform-specific code behind three small interfaces so Windows can be adde
 - [ ] Verify `SecureEnclave.MLKEM768` + `SecureEnclave.P256` creation and persistence in Data Protection Keychain (`kSecUseDataProtectionKeychain: true`).
 - [ ] **Prompt-count test:** Verify 1 `LAContext` unwraps both SEP keys with **exactly 1** Touch ID/passcode prompt.
 - [ ] **Isolation test:** Verify an unsigned CLI binary gets `-25300` / `-34018` trying to read the Keychain item, and is rejected by the broker's XPC listener.
-- [ ] **FFI test:** Build `vault-core` in Rust, expose `seal_vault` / `open_vault` via UniFFI (or C ABI), and pass round-trip test vectors from Swift.
+- [x] **FFI test:** Build `openpass-core` in Rust, expose seal/open through a C ABI, and pass fixture round trips from SwiftPM. This uses software callbacks only and does not satisfy the hardware checks above.
 
 ### Milestone 1 — Single-Mac Vault, CLI & Palette (3–4 Weeks)
 - [ ] Implement `vault-core`: fixed binary header, PQ combiner + published test vectors, `ChaCha20-Poly1305`, `Ed25519` outer signing, deterministic CBOR, `zeroize` cleanup, and hash-chained audit log.

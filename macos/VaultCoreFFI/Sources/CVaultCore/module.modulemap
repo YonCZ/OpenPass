@@ -1,0 +1,4 @@
+module CVaultCore {
+    umbrella header "include/openpass_core.h"
+    export *
+}

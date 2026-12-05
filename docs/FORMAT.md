@@ -48,7 +48,7 @@ Stanza payloads are opaque to the envelope. A `KeyProvider` supplies `kind`, `re
 "LVLT-STANZA-v1" || vault_id || kind || recipient_id
 ```
 
-No provider for any of the three kinds ships in the portable core. The test suites contain software providers only.
+The C ABI includes a callback-backed `MacSepPqHybrid` provider with a deterministic 2,462-byte payload. Its field layout is specified in [FFI.md](FFI.md). Host callbacks supply public key material and shared secrets, while Rust wraps the DEK. No production cryptographic provider ships for any stanza kind. The test suites use software providers and fixtures only.
 
 ### Limits and verification order
 
@@ -187,3 +187,4 @@ Limits: 10,000 events, 4 KiB detail, 256-byte project label, 8 MiB encoded log, 
 - `hybrid.json`: hybrid combiner inputs and expected KEK.
 - `signature.json`: Ed25519 signing key, header, ciphertext, signature and verifying key.
 - `cbor_payload.json`: fixed UUID payload fields and expected deterministic CBOR bytes.
+- `ffi-envelope-v1.json`: fixed DEK, nonce, hybrid inputs, 2,462-byte stanza and complete FFI envelope.
