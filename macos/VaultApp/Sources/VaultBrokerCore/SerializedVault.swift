@@ -6,11 +6,12 @@ private struct EnvelopeWriteFailure: Error {
     let underlying: any Error
 }
 
-private final class VaultCoreExecutionState: @unchecked Sendable {
+final class VaultCoreExecutionState: @unchecked Sendable {
     private let condition = NSCondition()
     private var jobs: [() -> Void] = []
     private var stopping = false
-    private let finished = DispatchSemaphore(value: 0)
+    private var workerID: ObjectIdentifier?
+    private let finished = DispatchGroup()
 
     var isRunning: Bool {
         condition.lock()
@@ -18,11 +19,17 @@ private final class VaultCoreExecutionState: @unchecked Sendable {
         return !stopping
     }
 
+    var isWorkerThread: Bool {
+        workerID == ObjectIdentifier(Thread.current)
+    }
+
     init() {
+        finished.enter()
         let thread = Thread { [self] in
             run()
-            finished.signal()
+            finished.leave()
         }
+        workerID = ObjectIdentifier(thread)
         thread.name = "com.openpass.vault.core"
         thread.start()
     }
@@ -38,11 +45,14 @@ private final class VaultCoreExecutionState: @unchecked Sendable {
 
     func stop() {
         condition.lock()
-        let shouldWait = !stopping
         stopping = true
         condition.signal()
         condition.unlock()
-        if shouldWait { finished.wait() }
+        if !isWorkerThread { waitUntilFinished() }
+    }
+
+    func waitUntilFinished() {
+        finished.wait()
     }
 
     private func run() {
@@ -62,7 +72,7 @@ private final class VaultCoreExecutionState: @unchecked Sendable {
     }
 }
 
-private final class VaultCoreExecutor: @unchecked Sendable {
+final class VaultCoreExecutor: @unchecked Sendable {
     private let state: VaultCoreExecutionState
 
     init() {
@@ -71,7 +81,10 @@ private final class VaultCoreExecutor: @unchecked Sendable {
 
     var isRunning: Bool { state.isRunning }
 
+    var isWorkerThread: Bool { state.isWorkerThread }
+
     func sync<T>(_ operation: @escaping () -> T) -> T {
+        if state.isWorkerThread { return operation() }
         let done = DispatchSemaphore(value: 0)
         var result: T!
         guard state.enqueue({
@@ -83,6 +96,7 @@ private final class VaultCoreExecutor: @unchecked Sendable {
     }
 
     func sync<T>(_ operation: @escaping () throws -> T) throws -> T {
+        if state.isWorkerThread { return try operation() }
         let done = DispatchSemaphore(value: 0)
         var result: Result<T, any Error>!
         guard state.enqueue({
@@ -93,8 +107,17 @@ private final class VaultCoreExecutor: @unchecked Sendable {
         return try result.get()
     }
 
+    @discardableResult
+    func enqueue(_ operation: @escaping () -> Void) -> Bool {
+        state.enqueue(operation)
+    }
+
     func shutdown() {
         state.stop()
+    }
+
+    func waitUntilFinished() {
+        state.waitUntilFinished()
     }
 
     deinit {
@@ -224,7 +247,7 @@ public final class SerializedVault: @unchecked Sendable {
         case reloadRequired
     }
 
-    private let executor = VaultCoreExecutor()
+    let executor = VaultCoreExecutor()
     private let grants: ConnectionGrantStore
     private let authorization: ScopedVaultAuthorization
     private var core: (any VaultServing)?
