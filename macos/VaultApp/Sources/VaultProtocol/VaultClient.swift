@@ -15,6 +15,11 @@ public protocol VaultRemote: AnyObject {
     ) -> VaultAgentReply
 }
 
+public protocol VaultNativeRemote: AnyObject {
+    func candidates(origin: String) -> VaultCandidatesReply
+    func selectedLogin(ticket: UUID, id: UUID) -> VaultSelectedLoginReply
+}
+
 protocol VaultClientConnection: AnyObject {
     var remoteObjectInterface: NSXPCInterface? { get set }
     func activate()
@@ -26,25 +31,28 @@ protocol VaultClientConnection: AnyObject {
 
 extension NSXPCConnection: VaultClientConnection {}
 
-public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
-    static let defaultMachServiceName = "com.openpass.broker"
+public final class XPCVaultClient: VaultRemote, VaultNativeRemote, @unchecked Sendable {
+    static let defaultMachServiceName = VaultConnectionRole.cli.machServiceName
 
+    private let role: VaultConnectionRole
     private let machServiceName: String
     private let makeConnection: (String) -> any VaultClientConnection
     private let connectionLock = NSLock()
     private var connection: (any VaultClientConnection)?
     private var closed = false
 
-    public convenience init() {
-        self.init(machServiceName: Self.defaultMachServiceName) {
+    public convenience init(role: VaultConnectionRole = .cli) {
+        self.init(role: role, machServiceName: role.machServiceName) {
             NSXPCConnection(machServiceName: $0, options: [])
         }
     }
 
     init(
+        role: VaultConnectionRole = .cli,
         machServiceName: String,
         makeConnection: @escaping (String) -> any VaultClientConnection
     ) {
+        self.role = role
         self.machServiceName = machServiceName
         self.makeConnection = makeConnection
     }
@@ -62,31 +70,51 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
     }
 
     public func status() -> VaultReply {
-        perform { proxy, complete in proxy.status(reply: complete) } ?? VaultReply(status: .unavailable)
+        perform { proxy, complete in
+            if let proxy = proxy as? any VaultCLIServiceProtocol {
+                proxy.status(reply: complete)
+            } else if let proxy = proxy as? any VaultMCPServiceProtocol {
+                proxy.status(reply: complete)
+            }
+        } ?? VaultReply(status: .unavailable)
     }
 
     public func lock() -> VaultReply {
-        perform { proxy, complete in proxy.lock(reply: complete) } ?? VaultReply(status: .unavailable)
+        perform { proxy, complete in
+            if let proxy = proxy as? any VaultCLIServiceProtocol {
+                proxy.lock(reply: complete)
+            } else if let proxy = proxy as? any VaultMCPServiceProtocol {
+                proxy.lock(reply: complete)
+            }
+        } ?? VaultReply(status: .unavailable)
     }
 
     public func set(project: String, key: String, value: Data) -> VaultReply {
         let request = VaultSetRequest(project: project, key: key, kind: .apiKey, value: value)
-        return perform { proxy, complete in proxy.set(request, reply: complete) } ?? VaultReply(status: .unavailable)
+        return perform { proxy, complete in
+            (proxy as? any VaultCLIServiceProtocol)?.set(request, reply: complete)
+        } ?? VaultReply(status: .unavailable)
     }
 
     public func get(project: String, key: String) -> VaultReply {
         let request = VaultKeyRequest(project: project, key: key)
-        return perform { proxy, complete in proxy.get(request, reply: complete) } ?? VaultReply(status: .unavailable)
+        return perform { proxy, complete in
+            (proxy as? any VaultCLIServiceProtocol)?.get(request, reply: complete)
+        } ?? VaultReply(status: .unavailable)
     }
 
     public func list(project: String) -> VaultReply {
         let request = VaultProjectRequest(project: project)
-        return perform { proxy, complete in proxy.list(request, reply: complete) } ?? VaultReply(status: .unavailable)
+        return perform { proxy, complete in
+            (proxy as? any VaultCLIServiceProtocol)?.list(request, reply: complete)
+        } ?? VaultReply(status: .unavailable)
     }
 
     public func remove(project: String, key: String) -> VaultReply {
         let request = VaultKeyRequest(project: project, key: key)
-        return perform { proxy, complete in proxy.remove(request, reply: complete) } ?? VaultReply(status: .unavailable)
+        return perform { proxy, complete in
+            (proxy as? any VaultCLIServiceProtocol)?.remove(request, reply: complete)
+        } ?? VaultReply(status: .unavailable)
     }
 
     public func agent(
@@ -101,12 +129,27 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
             arguments: arguments,
             body: body.map { Data($0.utf8) }
         )
-        return perform { proxy, complete in proxy.agent(request, reply: complete) }
-            ?? VaultAgentReply(status: .unavailable)
+        return perform { proxy, complete in
+            (proxy as? any VaultMCPServiceProtocol)?.agent(request, reply: complete)
+        } ?? VaultAgentReply(status: .unavailable)
+    }
+
+    public func candidates(origin: String) -> VaultCandidatesReply {
+        let request = VaultOriginRequest(origin: origin)
+        return perform { proxy, complete in
+            (proxy as? any VaultNativeServiceProtocol)?.candidates(request, reply: complete)
+        } ?? VaultCandidatesReply(status: .unavailable)
+    }
+
+    public func selectedLogin(ticket: UUID, id: UUID) -> VaultSelectedLoginReply {
+        let request = VaultSelectionRequest(ticket: ticket, id: id)
+        return perform { proxy, complete in
+            (proxy as? any VaultNativeServiceProtocol)?.selectedLogin(request, reply: complete)
+        } ?? VaultSelectedLoginReply(status: .unavailable)
     }
 
     private func perform<T>(
-        _ operation: (any VaultServiceProtocol, @escaping (T) -> Void) -> Void,
+        _ operation: (Any, @escaping (T) -> Void) -> Void,
         validate: (T) -> Bool
     ) -> T? {
         connectionLock.lock()
@@ -114,15 +157,15 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
         guard !closed else { return nil }
         if connection == nil {
             let created = makeConnection(machServiceName)
-            created.remoteObjectInterface = VaultWireInterface.make()
+            created.remoteObjectInterface = VaultWireInterface.make(role: role)
             created.activate()
             connection = created
         }
         guard let connection else { return nil }
         let box = VaultReplyBox<T>()
-        guard let proxy = connection.synchronousRemoteObjectProxyWithErrorHandler({ _ in
+        let proxy = connection.synchronousRemoteObjectProxyWithErrorHandler({ _ in
             box.failed = true
-        }) as? any VaultServiceProtocol else { return nil }
+        })
         operation(proxy) { reply in
             box.reply = reply
         }
@@ -131,14 +174,26 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
     }
 
     private func perform(
-        _ operation: (any VaultServiceProtocol, @escaping (VaultReply) -> Void) -> Void
+        _ operation: (Any, @escaping (VaultReply) -> Void) -> Void
     ) -> VaultReply? {
         perform(operation) { $0.validationFailure() == nil }
     }
 
     private func perform(
-        _ operation: (any VaultServiceProtocol, @escaping (VaultAgentReply) -> Void) -> Void
+        _ operation: (Any, @escaping (VaultAgentReply) -> Void) -> Void
     ) -> VaultAgentReply? {
+        perform(operation) { $0.validationFailure() == nil }
+    }
+
+    private func perform(
+        _ operation: (Any, @escaping (VaultCandidatesReply) -> Void) -> Void
+    ) -> VaultCandidatesReply? {
+        perform(operation) { $0.validationFailure() == nil }
+    }
+
+    private func perform(
+        _ operation: (Any, @escaping (VaultSelectedLoginReply) -> Void) -> Void
+    ) -> VaultSelectedLoginReply? {
         perform(operation) { $0.validationFailure() == nil }
     }
 }

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import VaultProtocol
 
-private final class PersistentProxy: NSObject, VaultServiceProtocol {
+private final class PersistentProxy: NSObject, VaultCLIServiceProtocol, VaultMCPServiceProtocol {
     var calls = 0
 
     func status(reply: @escaping (VaultReply) -> Void) {
@@ -37,12 +37,12 @@ private final class PersistentProxy: NSObject, VaultServiceProtocol {
 }
 
 private final class PersistentConnection: VaultClientConnection {
-    let proxy: any VaultServiceProtocol
+    let proxy: Any
     var activations = 0
     var invalidations = 0
     var remoteObjectInterface: NSXPCInterface?
 
-    init(proxy: any VaultServiceProtocol) {
+    init(proxy: Any) {
         self.proxy = proxy
     }
 

@@ -12,6 +12,7 @@ swift test --package-path macos/VaultApp --arch arm64
 swift test --package-path macos/VaultCoreFFI --arch arm64
 swift build --package-path macos/VaultApp --arch arm64 --product vault
 swift build --package-path macos/VaultApp --arch arm64 --product VaultMCP
+swift build --package-path macos/VaultApp --arch arm64 --product VaultNativeHost
 cargo build -p openpass-core
 ```
 
@@ -20,23 +21,22 @@ The executable is produced at:
 ```text
 macos/VaultApp/.build/arm64-apple-macosx/debug/vault
 macos/VaultApp/.build/arm64-apple-macosx/debug/VaultMCP
+macos/VaultApp/.build/arm64-apple-macosx/debug/VaultNativeHost
 ```
 
-`VaultProtocolTests` exercise secure coding, interface class allowlists, invalid enums, invalid UTF-8, class substitution, size limits and persistent-client ownership. `VaultBrokerCoreTests` use an authorization-aware serving double and real `VaultCore` instances with test providers. They cover grants, reconnects, authorization scoping, agent execution, retained-recipient commit and merge, durable failures and repeated dedicated-thread core lifecycles. `VaultCLITests` use pipes and pseudo-terminals; they require no interactive prompt. `VaultMCPTests` use an in-memory client double and offline JSON frames. Swift agent tests require the fixtures-enabled Rust archive. The final ordinary Cargo build restores `UreqTransport`.
+`VaultProtocolTests` exercise secure coding, interface class allowlists, invalid enums, invalid UTF-8, class substitution, size limits and persistent-client ownership. `VaultBrokerCoreTests` use an authorization-aware serving double and real `VaultCore` instances with test providers. They cover grants, reconnects, authorization scoping, native tickets, agent execution, retained-recipient commit and merge, durable failures and repeated dedicated-thread core lifecycles. `VaultCLITests` use pipes and pseudo-terminals; they require no interactive prompt. `VaultMCPTests` use an in-memory client double and offline JSON frames. `VaultNativeHostTests` use in-memory frames and a native-client double. Swift agent tests require the fixtures-enabled Rust archive. The final ordinary Cargo build restores `UreqTransport`.
+
+See `NATIVE_BROWSER.md` for the Native Messaging flow, exact origin rules, extension permissions, and signed installation requirements.
 
 ## XPC contract
 
-The `VaultServiceProtocol` Mach-XPC methods are:
+The Mach services are `com.openpass.broker.cli`, `com.openpass.broker.mcp`, and `com.openpass.broker.native`. Each listener applies an exact Team ID and one role bundle ID before activation. It exports only that role's protocol, and the broker connection checks the role again before every operation.
 
-| Method | Request | Successful reply payload |
+| Role | Methods | Successful reply payload |
 | :--- | :--- | :--- |
-| `status` | None | None; status is `ok`, `locked`, or `reloadRequired` |
-| `lock` | None | None |
-| `set` | Project, key, fixed secret kind, bounded secret `NSData` | Typed record UUID and revision |
-| `get` | Project and key | Secret `NSData` only |
-| `list` | Project | Bounded immutable metadata array without values |
-| `remove` | Project and key | Typed record UUID and revision |
-| `agent` | Service, operation, immutable string arguments and optional body | HTTP `uint16` status and sanitized body |
+| CLI | `status`, `lock`, `set`, `get`, `list`, `remove` | Status, typed UUID and revision, secret bytes, or immutable project metadata without values |
+| MCP | `status`, `lock`, `agent` | Status or HTTP `uint16` status and sanitized body |
+| Native | `candidates`, `selectedLogin` | Tickets, IDs, names, usernames, or one selected password |
 
 Client requests carry no grants, grant timestamps, writer IDs, passphrases, envelopes, signing material or audit tokens. Non-success replies have empty payloads. Wire statuses are `ok`, `locked`, `reloadRequired`, `denied`, `grantExpired`, `notFound`, `invalidRequest`, `limitExceeded`, `uiUnavailable`, `unavailable`, and `conflict`. Transport errors map to fixed statuses without preserving supplied error text.
 

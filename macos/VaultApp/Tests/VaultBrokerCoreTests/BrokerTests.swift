@@ -196,6 +196,65 @@ private final class MockVault: VaultServing {
         return output
     }
 
+    func browserCandidates(origin: String) throws -> VaultBrowserCandidateSet {
+        let candidates = records.compactMap { record -> VaultCoreFFI.VaultBrowserCandidate? in
+            guard record.metadata.kind == .login,
+                  let url = record.metadata.url,
+                  url == origin || url == origin + "/login",
+                  (try? authorization.authorize(
+                      project: record.metadata.project,
+                      name: record.metadata.name,
+                      now: clock.value
+                  )) == .allowed else { return nil }
+            return VaultBrowserCandidate(
+                id: record.metadata.id,
+                name: record.metadata.name,
+                username: record.metadata.username ?? ""
+            )
+        }
+        return VaultBrowserCandidateSet(origin: origin, candidates: candidates)
+    }
+
+    func withSelectedLogin(
+        id: UUID,
+        candidateIDs: Set<UUID>,
+        origin: String,
+        _ body: (UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        guard candidateIDs.contains(id),
+              let record = records.first(where: { $0.metadata.id == id }),
+              record.metadata.kind == .login,
+              let url = record.metadata.url,
+              url == origin || url == origin + "/login" else {
+            throw VaultCoreError.operation(code: 21, message: "denied")
+        }
+        try require(project: record.metadata.project, key: record.metadata.name)
+        try withRecordSecret(id: id, body)
+    }
+
+    func installLogin(
+        id: UUID,
+        project: String,
+        name: String,
+        username: String,
+        url: String,
+        value: String
+    ) {
+        records.append(Record(
+            metadata: VaultRecordMetadata(
+                id: id,
+                project: project,
+                name: name,
+                kind: .login,
+                url: url,
+                username: username,
+                modified: 100,
+                revision: 0
+            ),
+            value: value
+        ))
+    }
+
     func withRecordSecret(id: UUID, _ body: (UnsafeRawBufferPointer) throws -> Void) throws {
         guard let record = records.first(where: { $0.metadata.id == id }) else {
             throw VaultCoreError.operation(code: 22, message: "not found")
@@ -363,13 +422,12 @@ func expiryRevocationLockAndReconnectDenyGrants() throws {
     try fixture.load()
     #expect(get(service).status == .denied)
 
-    let identities = try XPCClientIdentities(
+    let identities = try XPCClientIdentity(
         teamID: "ABCDE12345",
-        cliBundleID: "com.openpass.vault",
-        mcpBundleID: "com.openpass.mcp",
-        nativeHostBundleID: "com.openpass.native"
+        bundleID: "com.openpass.vault",
+        role: .cli
     )
-    let admission = ConnectionAdmission(identities: identities, broker: fixture.broker)
+    let admission = ConnectionAdmission(identity: identities, broker: fixture.broker)
     let old = FakeConnection()
     let oldSession = admission.accept(old)
     fixture.grant(oldSession)
@@ -387,14 +445,13 @@ func expiryRevocationLockAndReconnectDenyGrants() throws {
 @Test
 func requirementIsSetBeforeAllActivationAndUsesOnlyExactIdentities() throws {
     let fixture = try BrokerFixture()
-    let identities = try XPCClientIdentities(
+    let identities = try XPCClientIdentity(
         teamID: "ABCDE12345",
-        cliBundleID: "com.openpass.vault",
-        mcpBundleID: "com.openpass.mcp",
-        nativeHostBundleID: "com.openpass.native"
+        bundleID: "com.openpass.vault",
+        role: .cli
     )
     let connection = FakeConnection()
-    ConnectionAdmission(identities: identities, broker: fixture.broker).accept(connection)
+    ConnectionAdmission(identity: identities, broker: fixture.broker).accept(connection)
     #expect(connection.events.first == "requirement")
     #expect(connection.events.last == "activate")
     #expect(connection.events.firstIndex(of: "requirement")! < connection.events.firstIndex(of: "activate")!)
@@ -402,6 +459,137 @@ func requirementIsSetBeforeAllActivationAndUsesOnlyExactIdentities() throws {
     #expect(identities.requirement.contains("identifier \"com.openpass.vault\""))
     #expect(!identities.requirement.contains("pid"))
     #expect(!identities.requirement.contains("path"))
+}
+
+@Test
+func rolesExposeOnlyAssignedMethodsAndExactSigningRequirements() throws {
+    let fixture = try BrokerFixture()
+    for (role, bundleID) in [
+        (VaultConnectionRole.cli, "com.openpass.vault"),
+        (.mcp, "com.openpass.mcp"),
+        (.native, "com.openpass.native")
+    ] {
+        let identity = try XPCClientIdentity(teamID: "ABCDE12345", bundleID: bundleID, role: role)
+        #expect(identity.requirement == "anchor apple generic and certificate leaf[subject.OU] = \"ABCDE12345\" and identifier \"\(bundleID)\"")
+        #expect(!identity.requirement.contains(" or "))
+        #expect(!identity.requirement.contains("pid"))
+        #expect(!identity.requirement.contains("path"))
+        let connection = FakeConnection()
+        let session = ConnectionAdmission(identity: identity, broker: fixture.broker).accept(connection)
+        #expect(session.role == role)
+        #expect(connection.events.first == "requirement")
+        #expect(connection.events.last == "activate")
+    }
+
+    let (cli, cliSession) = fixture.broker.makeConnection(role: .cli)
+    fixture.grant(cliSession)
+    let (native, nativeSession) = fixture.broker.makeConnection(role: .native)
+    fixture.grant(nativeSession)
+    #expect(get(native).status == .denied)
+    #expect(response {
+        native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0)
+    }.status == .ok)
+    #expect(response {
+        cli.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0)
+    }.status == .denied)
+    #expect(response { native.status(reply: $0) }.status == .denied)
+    let agent = VaultAgentRequest(service: "github", operation: "issues.list")
+    #expect(response { cli.agent(agent, reply: $0) }.status == .denied)
+    #expect(response { native.agent(agent, reply: $0) }.status == .denied)
+}
+
+@Test
+func nativeSelectionTicketsAreSingleUseBoundAndRedacted() throws {
+    let fixture = try BrokerFixture()
+    let id = UUID()
+    let otherID = UUID()
+    let canary = "OPENPASS-BROWSER-CANARY-f54d2891"
+    fixture.core.installLogin(
+        id: id,
+        project: "acme",
+        name: "TOKEN",
+        username: "developer@example.test",
+        url: "https://example.com/login",
+        value: canary
+    )
+    let (native, session) = fixture.broker.makeConnection(role: .native)
+    fixture.grant(session)
+
+    let first = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
+    #expect(first.status == .ok)
+    #expect(first.candidates.count == 1)
+    #expect(first.candidates[0].id == id)
+    #expect(first.candidates[0].name == "TOKEN")
+    #expect(first.candidates[0].username == "developer@example.test")
+    #expect(!String(reflecting: first).contains(canary))
+    let ticket = first.candidates[0].ticket
+
+    let unlisted = response {
+        native.selectedLogin(VaultSelectionRequest(ticket: ticket, id: otherID), reply: $0)
+    }
+    #expect(unlisted.status == .denied)
+    #expect(unlisted.password == nil)
+    #expect(response {
+        native.selectedLogin(VaultSelectionRequest(ticket: ticket, id: id), reply: $0)
+    }.status == .denied)
+
+    let second = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
+    let secondTicket = second.candidates[0].ticket
+    let selected = response {
+        native.selectedLogin(VaultSelectionRequest(ticket: secondTicket, id: id), reply: $0)
+    }
+    #expect(selected.status == .ok)
+    #expect(selected.password == Data(canary.utf8))
+    #expect(response {
+        native.selectedLogin(VaultSelectionRequest(ticket: secondTicket, id: id), reply: $0)
+    }.status == .denied)
+
+    let expiring = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
+    let expiringTicket = expiring.candidates[0].ticket
+    fixture.clock.value = 160
+    #expect(response {
+        native.selectedLogin(VaultSelectionRequest(ticket: expiringTicket, id: id), reply: $0)
+    }.status == .denied)
+
+    fixture.clock.value = 100
+    let crossSession = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
+    let (_, otherSession) = fixture.broker.makeConnection(role: .native)
+    fixture.grant(otherSession)
+    #expect(otherSession.consume(
+        ticket: crossSession.candidates[0].ticket,
+        id: id,
+        now: 100
+    ) == nil)
+    #expect(session.consume(ticket: UUID(), id: id, now: 100) == nil)
+}
+
+@Test
+func nativeTicketsClearOnRenewalInterruptionAndRoleBoundaries() throws {
+    let fixture = try BrokerFixture()
+    let id = UUID()
+    fixture.core.installLogin(
+        id: id,
+        project: "acme",
+        name: "TOKEN",
+        username: "developer@example.test",
+        url: "https://example.com",
+        value: "fixture-not-a-real-password"
+    )
+    let identity = try XPCClientIdentity(teamID: "ABCDE12345", bundleID: "com.openpass.native", role: .native)
+    let connection = FakeConnection()
+    let session = ConnectionAdmission(identity: identity, broker: fixture.broker).accept(connection)
+    let native = connection.exportedObject as! VaultConnection
+    fixture.grant(session)
+    let first = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
+    let renewed = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
+    #expect(response {
+        native.selectedLogin(VaultSelectionRequest(ticket: first.candidates[0].ticket, id: id), reply: $0)
+    }.status == .denied)
+    let ticket = renewed.candidates[0].ticket
+    connection.interruptionHandler?()
+    #expect(response {
+        native.selectedLogin(VaultSelectionRequest(ticket: ticket, id: id), reply: $0)
+    }.status == .denied)
 }
 
 @Test
@@ -506,14 +694,13 @@ func diskFailureAfterSerializedMergeRequiresReload() throws {
 @Test
 func invalidationErasesGrantsAndUIEntryPointsRemainUnavailable() throws {
     let fixture = try BrokerFixture()
-    let identities = try XPCClientIdentities(
+    let identities = try XPCClientIdentity(
         teamID: "ABCDE12345",
-        cliBundleID: "com.openpass.vault",
-        mcpBundleID: "com.openpass.mcp",
-        nativeHostBundleID: "com.openpass.native"
+        bundleID: "com.openpass.vault",
+        role: .cli
     )
     let connection = FakeConnection()
-    let session = ConnectionAdmission(identities: identities, broker: fixture.broker).accept(connection)
+    let session = ConnectionAdmission(identity: identities, broker: fixture.broker).accept(connection)
     fixture.grant(session)
     connection.invalidationHandler?()
     let service = connection.exportedObject as! VaultConnection
@@ -527,7 +714,7 @@ func invalidationErasesGrantsAndUIEntryPointsRemainUnavailable() throws {
 func agentUsesSessionGrantAndRejectsInvalidRoutesWithoutTransport() throws {
     let fixture = try BrokerFixture()
     try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
-    let (service, session) = fixture.connection()
+    let (service, session) = fixture.broker.makeConnection(role: .mcp)
     let arguments = ["owner": "acme", "repo": "vault"]
     let request = VaultAgentRequest(service: "github", operation: "issues.list", arguments: arguments)
     #expect(response { service.agent(request, reply: $0) }.status == .denied)

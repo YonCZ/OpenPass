@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "OpenPass",
+  "version": "0.1.0",
+  "description": "Select a granted OpenPass login for the active HTTPS tab.",
+  "permissions": ["activeTab", "nativeMessaging", "scripting"],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "action": {
+    "default_title": "OpenPass",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "assets/openpass-keyway-16.png",
+      "32": "assets/openpass-keyway-32.png",
+      "48": "assets/openpass-keyway-48.png",
+      "128": "assets/openpass-keyway-128.png"
+    }
+  },
+  "icons": {
+    "16": "assets/openpass-keyway-16.png",
+    "32": "assets/openpass-keyway-32.png",
+    "48": "assets/openpass-keyway-48.png",
+    "128": "assets/openpass-keyway-128.png"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA8DNCuxP2pGmWeVw/MKTf9/nScEISUs1w+sV+4qPHPv4oD2OhZqhhL/wcmFfIZW7urau2boQ3aJMFMzgBCaKHARQutZxOORrR/YESdxuq9JyIaz1jvJO6NS1lOsFfGjchqITYpLD35hexenZcuQLYcCbfETSDEt4h7nHeiGIOkzrTFU734zFAB7nT4AsQCnrTMbXR7g5QS7lWBIgfv7+wXjlNwgRjHj1QoDXstEhhNul60iAvArOlOiuv1PhYzd+d086GzxRWEjfYSvVl1pjEdK3k28U3lb42HbHe9t+G727rO7ycZOPzZR/1OiYbV+2AYXc3lH20De/0+1c+ThAQKwIDAQAB",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "openpass-dev@openpass.local",
+      "strict_min_version": "128.0"
+    }
+  }
+}

@@ -101,7 +101,7 @@ func unknownEnumsInvalidUTF8AndLimitsHaveFixedFailures() {
 func interfaceAllowlistsRequestsRepliesAndCollections() {
     let interface = VaultWireInterface.make()
     let setArguments = interface.classes(
-        for: #selector(VaultServiceProtocol.set(_:reply:)),
+        for: #selector(VaultCLIServiceProtocol.set(_:reply:)),
         argumentIndex: 0,
         ofReply: false
     )
@@ -111,7 +111,7 @@ func interfaceAllowlistsRequestsRepliesAndCollections() {
     #expect(!includesClass(setArguments, NSObject.self))
 
     let listArguments = interface.classes(
-        for: #selector(VaultServiceProtocol.list(_:reply:)),
+        for: #selector(VaultCLIServiceProtocol.list(_:reply:)),
         argumentIndex: 0,
         ofReply: false
     )
@@ -119,7 +119,7 @@ func interfaceAllowlistsRequestsRepliesAndCollections() {
     #expect(!includesClass(listArguments, VaultKeyRequest.self))
 
     let replies = interface.classes(
-        for: #selector(VaultServiceProtocol.get(_:reply:)),
+        for: #selector(VaultCLIServiceProtocol.get(_:reply:)),
         argumentIndex: 0,
         ofReply: true
     )
@@ -178,9 +178,9 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
         body: Data([0xff])
     ).validationFailure() == .invalidRequest)
 
-    let interface = VaultWireInterface.make()
+    let interface = VaultWireInterface.make(role: .mcp)
     let requestClasses = interface.classes(
-        for: #selector(VaultServiceProtocol.agent(_:reply:)),
+        for: #selector(VaultMCPServiceProtocol.agent(_:reply:)),
         argumentIndex: 0,
         ofReply: false
     )
@@ -188,11 +188,73 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
     #expect(includesClass(requestClasses, NSDictionary.self))
     #expect(!includesClass(requestClasses, VaultSetRequest.self))
     let replyClasses = interface.classes(
-        for: #selector(VaultServiceProtocol.agent(_:reply:)),
+        for: #selector(VaultMCPServiceProtocol.agent(_:reply:)),
         argumentIndex: 0,
         ofReply: true
     )
     #expect(includesClass(replyClasses, VaultAgentReply.self))
+    #expect(!includesClass(replyClasses, VaultReply.self))
+}
+
+@Test
+func nativeWireRoundTripsOnlyCandidateAndSelectedLoginTypes() throws {
+    let origin = VaultOriginRequest(origin: "https://example.com")
+    let decodedOrigin = try #require(try NSKeyedUnarchiver.unarchivedObject(
+        ofClasses: [VaultOriginRequest.self, NSString.self],
+        from: archive(origin)
+    ) as? VaultOriginRequest)
+    #expect(decodedOrigin.origin == "https://example.com")
+}
+
+@Test
+func nativeCandidatesRoundTripWithoutGeneralMetadata() throws {
+    let id = UUID()
+    let ticket = UUID()
+    let candidates = VaultCandidatesReply(status: .ok, candidates: [
+        VaultBrowserCandidate(ticket: ticket, id: id, name: "Login", username: "dev@example.test")
+    ])
+    let decodedCandidates = try #require(try NSKeyedUnarchiver.unarchivedObject(
+        ofClasses: [
+            VaultCandidatesReply.self, VaultBrowserCandidate.self, NSArray.self,
+            NSString.self, NSUUID.self
+        ],
+        from: archive(candidates)
+    ) as? VaultCandidatesReply)
+    #expect(decodedCandidates.validationFailure() == nil)
+    #expect(decodedCandidates.candidates[0].ticket == ticket)
+    #expect(decodedCandidates.candidates[0].id == id)
+    #expect(VaultCandidatesReply(status: .denied, candidates: candidates.candidates).validationFailure() == .invalidRequest)
+}
+
+@Test
+func nativeSelectedLoginRoundTripAndNativeInterfaceStayScoped() throws {
+    let selected = VaultSelectedLoginReply(status: .ok, password: Data("fixture".utf8))
+    let decodedSelected = try #require(try NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultSelectedLoginReply.self,
+        from: archive(selected)
+    ))
+    #expect(decodedSelected.validationFailure() == nil)
+    #expect(!decodedSelected.description.contains("fixture"))
+    #expect(VaultSelectedLoginReply(status: .denied, password: Data("fixture".utf8)).validationFailure() == .invalidRequest)
+    #expect(VaultOriginRequest(
+        origin: String(repeating: "o", count: VaultWireLimits.browserOriginUTF8Bytes + 1)
+    ).validationFailure() == .limitExceeded)
+
+    let interface = VaultWireInterface.make(role: .native)
+    let requestClasses = interface.classes(
+        for: #selector(VaultNativeServiceProtocol.candidates(_:reply:)),
+        argumentIndex: 0,
+        ofReply: false
+    )
+    #expect(includesClass(requestClasses, VaultOriginRequest.self))
+    #expect(!includesClass(requestClasses, VaultSetRequest.self))
+    let replyClasses = interface.classes(
+        for: #selector(VaultNativeServiceProtocol.selectedLogin(_:reply:)),
+        argumentIndex: 0,
+        ofReply: true
+    )
+    #expect(includesClass(replyClasses, VaultSelectedLoginReply.self))
+    #expect(includesClass(replyClasses, NSData.self))
     #expect(!includesClass(replyClasses, VaultReply.self))
 }
 

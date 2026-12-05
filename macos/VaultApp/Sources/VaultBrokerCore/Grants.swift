@@ -1,5 +1,6 @@
 import Foundation
 import VaultCoreFFI
+import VaultProtocol
 
 public struct SystemVaultClock: VaultClock {
     public init() {}
@@ -9,10 +10,27 @@ public struct SystemVaultClock: VaultClock {
     }
 }
 
+struct TicketSelection {
+    let origin: String
+    let candidateIDs: Set<UUID>
+}
+
 final class ConnectionSession: @unchecked Sendable {
+    private struct SelectionTicket {
+        let origin: String
+        let candidateIDs: Set<UUID>
+        let expiresAt: UInt64
+    }
+
     let id = UUID()
+    let role: VaultConnectionRole
     private let lock = NSLock()
     private var active = true
+    private var tickets: [UUID: SelectionTicket] = [:]
+
+    init(role: VaultConnectionRole = .cli) {
+        self.role = role
+    }
 
     var isActive: Bool {
         lock.lock()
@@ -20,9 +38,35 @@ final class ConnectionSession: @unchecked Sendable {
         return active
     }
 
+    func issue(origin: String, candidateIDs: Set<UUID>, now: UInt64) -> UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active, role == .native, candidateIDs.count <= VaultWireLimits.browserCandidateCount,
+              now <= UInt64.max - 60 else { return nil }
+        tickets.removeAll()
+        let id = UUID()
+        tickets[id] = SelectionTicket(origin: origin, candidateIDs: candidateIDs, expiresAt: now + 60)
+        return id
+    }
+
+    func consume(ticket: UUID, id: UUID, now: UInt64) -> TicketSelection? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active, role == .native, let selected = tickets.removeValue(forKey: ticket),
+              now < selected.expiresAt, selected.candidateIDs.contains(id) else { return nil }
+        return TicketSelection(origin: selected.origin, candidateIDs: selected.candidateIDs)
+    }
+
+    func clearTickets() {
+        lock.lock()
+        tickets.removeAll()
+        lock.unlock()
+    }
+
     func invalidate() {
         lock.lock()
         active = false
+        tickets.removeAll()
         lock.unlock()
     }
 }

@@ -2,6 +2,7 @@ mod cbor;
 
 pub mod agent;
 pub mod audit;
+pub mod browser;
 pub mod crypto;
 pub mod device;
 pub mod error;
