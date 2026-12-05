@@ -24,7 +24,7 @@ use crate::format::{
     self, EnvelopeSigner, KeyProvider, MAX_ENVELOPE_BYTES, RecipientStanza, StanzaKind,
 };
 use crate::model::{ConflictReason, SecretKind, VaultRecord};
-use crate::records::{Authorization, ConflictResolution, VaultRecords};
+use crate::records::{Authorization, ConflictResolution, RecordMetadata, VaultRecords};
 
 pub const HYBRID_STANZA_VERSION: u16 = 1;
 pub const MLKEM768_PUBLIC_KEY_BYTES: usize = 1184;
@@ -143,6 +143,15 @@ impl OpStatus {
     }
 }
 
+fn into_raw_slice<T>(values: Vec<T>) -> (*mut T, usize) {
+    let length = values.len();
+    if length == 0 {
+        return (ptr::null_mut(), 0);
+    }
+    let pointer = Box::into_raw(values.into_boxed_slice()) as *mut T;
+    (pointer, length)
+}
+
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct OpBuffer {
@@ -158,10 +167,8 @@ impl OpBuffer {
         }
     }
 
-    fn from_vec(mut bytes: Vec<u8>) -> Self {
-        let data = bytes.as_mut_ptr();
-        let length = bytes.len();
-        std::mem::forget(bytes);
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        let (data, length) = into_raw_slice(bytes);
         Self { data, length }
     }
 }
@@ -180,6 +187,17 @@ impl OpRecordMutation {
             revision: 0,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct OpRecordInput {
+    pub url: *const u8,
+    pub url_length: usize,
+    pub username: *const u8,
+    pub username_length: usize,
+    pub notes: *const u8,
+    pub notes_length: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -225,13 +243,8 @@ impl OpRecordList {
         }
     }
 
-    fn from_vec(mut records: Vec<OpRecordMetadata>) -> Self {
-        if records.is_empty() {
-            return Self::empty();
-        }
-        let items = records.as_mut_ptr();
-        let length = records.len();
-        std::mem::forget(records);
+    fn from_vec(records: Vec<OpRecordMetadata>) -> Self {
+        let (items, length) = into_raw_slice(records);
         Self { items, length }
     }
 }
@@ -951,6 +964,17 @@ unsafe fn input_slice<'a>(pointer: *const u8, length: usize) -> Option<&'a [u8]>
     Some(unsafe { slice::from_raw_parts(pointer, length) })
 }
 
+fn callback_provider(
+    callbacks: OpCallbacks,
+    recipient: *const u8,
+) -> std::result::Result<CallbackProvider, OpStatus> {
+    let recipient_id = unsafe { read_array::<16>(recipient) }.ok_or(OpStatus::InvalidArgument)?;
+    Ok(CallbackProvider {
+        callbacks,
+        recipient_id: Uuid::from_bytes(recipient_id),
+    })
+}
+
 fn callback_providers(
     callbacks: OpCallbacks,
     recipients: *const u8,
@@ -1151,34 +1175,30 @@ pub unsafe extern "C" fn op_core_open_recipients(
         let expected_vault_id = Uuid::from_bytes(expected_vault_id);
         let providers = callback_providers(core.callbacks, recipients, recipient_count)?;
         let callbacks = core.callbacks;
-        for provider in &providers {
-            let payload =
-                match format::open(encoded, provider, expected_vault_id, |writer_device_id| {
-                    verifying_key(callbacks, writer_device_id)
-                }) {
-                    Ok(payload) => payload,
-                    Err(Error::MissingRecipient) => continue,
-                    Err(error) => return Err(OpStatus::from_error(error)),
-                };
-            let records = map_result(VaultRecords::from_payload(payload, core.device_id))?;
-            validate_and_advance(callbacks, records.vault_id(), records.revision())?;
-            core.records = Some(records);
-            return Ok(OpStatus::Ok as i32);
-        }
-        Err(OpStatus::MissingRecipient)
+        let payload = map_result(format::open_recipients(
+            encoded,
+            &provider_refs(&providers),
+            expected_vault_id,
+            |writer_device_id| verifying_key(callbacks, writer_device_id),
+        ))?;
+        let records = map_result(VaultRecords::from_payload(payload, core.device_id))?;
+        validate_and_advance(callbacks, records.vault_id(), records.revision())?;
+        core.records = Some(records);
+        Ok(OpStatus::Ok as i32)
     })
     .unwrap_or_else(|status| status as i32)
 }
 
-#[allow(clippy::missing_safety_doc)]
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_core_merge(
     core: *mut OpCore,
     encoded: *const u8,
     encoded_length: usize,
     expected_vault_id: *const u8,
-    recipients: *const u8,
-    recipient_count: usize,
+    opening_recipient_id: *const u8,
+    retained_recipients: *const u8,
+    retained_recipient_count: usize,
     output: *mut OpBuffer,
 ) -> i32 {
     if output.is_null() {
@@ -1196,7 +1216,12 @@ pub unsafe extern "C" fn op_core_merge(
         let expected_vault_id =
             unsafe { read_array::<16>(expected_vault_id) }.ok_or(OpStatus::InvalidArgument)?;
         let expected_vault_id = Uuid::from_bytes(expected_vault_id);
-        let providers = callback_providers(core.callbacks, recipients, recipient_count)?;
+        let opening_provider = callback_provider(core.callbacks, opening_recipient_id)?;
+        let providers = callback_providers(
+            core.callbacks,
+            retained_recipients,
+            retained_recipient_count,
+        )?;
         let callbacks = core.callbacks;
         let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
         let retained_providers = provider_refs(&providers);
@@ -1204,25 +1229,18 @@ pub unsafe extern "C" fn op_core_merge(
             callbacks,
             device_id: core.device_id,
         };
-        let mut merged = None;
-        for provider in &providers {
-            match crate::sync::merge_remote(
-                records,
-                encoded,
-                crate::sync::MergeCryptography {
-                    opening_provider: provider,
-                    retained_providers: &retained_providers,
-                    signer: &signer,
-                },
-                expected_vault_id,
-                |writer_device_id| verifying_key(callbacks, writer_device_id),
-                |vault_id, remote_revision, merged_revision| {
-                    validate_and_advance_merge(
-                        callbacks,
-                        vault_id,
-                        remote_revision,
-                        merged_revision,
-                    )
+        let merged = map_result(crate::sync::merge_remote(
+            records,
+            encoded,
+            crate::sync::MergeCryptography {
+                opening_provider: &opening_provider,
+                retained_providers: &retained_providers,
+                signer: &signer,
+            },
+            expected_vault_id,
+            |writer_device_id| verifying_key(callbacks, writer_device_id),
+            |vault_id, remote_revision, merged_revision| {
+                validate_and_advance_merge(callbacks, vault_id, remote_revision, merged_revision)
                     .map_err(|status| {
                         if status == OpStatus::RevisionRollback {
                             Error::RevisionRollback
@@ -1230,17 +1248,8 @@ pub unsafe extern "C" fn op_core_merge(
                             Error::CallbackFailed
                         }
                     })
-                },
-            ) {
-                Ok(envelope) => {
-                    merged = Some(envelope);
-                    break;
-                }
-                Err(Error::MissingRecipient) => continue,
-                Err(error) => return Err(OpStatus::from_error(error)),
-            }
-        }
-        let merged = merged.ok_or(OpStatus::MissingRecipient)?;
+            },
+        ))?;
         unsafe { output.write(OpBuffer::from_vec(merged.into_bytes())) };
         Ok(OpStatus::Ok as i32)
     })
@@ -1263,6 +1272,32 @@ unsafe fn input_text<'a>(
         unsafe { slice::from_raw_parts(pointer, length) }
     };
     std::str::from_utf8(bytes).map_err(|_| OpStatus::InvalidArgument)
+}
+
+unsafe fn optional_input_text(
+    pointer: *const u8,
+    length: usize,
+) -> std::result::Result<Option<String>, OpStatus> {
+    if pointer.is_null() {
+        if length == 0 {
+            return Ok(None);
+        }
+        return Err(OpStatus::InvalidArgument);
+    }
+    Ok(Some(unsafe { input_text(pointer, length)? }.to_owned()))
+}
+
+unsafe fn record_input(
+    input: *const OpRecordInput,
+) -> std::result::Result<Option<RecordMetadata>, OpStatus> {
+    let Some(input) = (unsafe { input.as_ref() }) else {
+        return Ok(None);
+    };
+    Ok(Some(RecordMetadata {
+        url: unsafe { optional_input_text(input.url, input.url_length)? },
+        username: unsafe { optional_input_text(input.username, input.username_length)? },
+        notes: unsafe { optional_input_text(input.notes, input.notes_length)? }.unwrap_or_default(),
+    }))
 }
 
 fn read_record_id(pointer: *const u8) -> std::result::Result<Uuid, OpStatus> {
@@ -1344,6 +1379,7 @@ pub unsafe extern "C" fn op_core_record_create(
     kind: u32,
     value: *const u8,
     value_length: usize,
+    input: *const OpRecordInput,
     output: *mut OpRecordMutation,
 ) -> i32 {
     if output.is_null() {
@@ -1354,14 +1390,25 @@ pub unsafe extern "C" fn op_core_record_create(
         let project = unsafe { input_text(project, project_length)? };
         let name = unsafe { input_text(name, name_length)? };
         let value = unsafe { input_text(value, value_length)? };
+        let input = unsafe { record_input(input)? };
         let kind = record_kind(kind)?;
         let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
         let now = map_result(trusted_now(core.callbacks))?;
         let authorization = BrokerAuthorization {
             callbacks: core.callbacks,
         };
-        let id =
-            map_result(records.create(project, name, kind, value.to_owned(), &authorization, now))?;
+        let id = map_result(match input {
+            Some(input) => records.create_with_metadata(
+                project,
+                name,
+                kind,
+                value.to_owned(),
+                input,
+                &authorization,
+                now,
+            ),
+            None => records.create(project, name, kind, value.to_owned(), &authorization, now),
+        })?;
         unsafe { output.write(mutation(id, records.revision())) };
         Ok(OpStatus::Ok as i32)
     })
@@ -1376,6 +1423,7 @@ pub unsafe extern "C" fn op_core_record_update(
     base_revision: u64,
     value: *const u8,
     value_length: usize,
+    input: *const OpRecordInput,
     output: *mut OpRecordMutation,
 ) -> i32 {
     if output.is_null() {
@@ -1385,18 +1433,29 @@ pub unsafe extern "C" fn op_core_record_update(
     core_value(core, |core| {
         let record_id = read_record_id(record_id)?;
         let value = unsafe { input_text(value, value_length)? };
+        let input = unsafe { record_input(input)? };
         let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
         let now = map_result(trusted_now(core.callbacks))?;
         let authorization = BrokerAuthorization {
             callbacks: core.callbacks,
         };
-        map_result(records.update(
-            record_id,
-            base_revision,
-            value.to_owned(),
-            &authorization,
-            now,
-        ))?;
+        map_result(match input {
+            Some(input) => records.update_with_metadata(
+                record_id,
+                base_revision,
+                value.to_owned(),
+                input,
+                &authorization,
+                now,
+            ),
+            None => records.update(
+                record_id,
+                base_revision,
+                value.to_owned(),
+                &authorization,
+                now,
+            ),
+        })?;
         unsafe { output.write(mutation(record_id, records.revision())) };
         Ok(OpStatus::Ok as i32)
     })
@@ -1575,7 +1634,7 @@ pub unsafe extern "C" fn op_core_browser_candidates(
             callbacks: core.callbacks,
         };
         let listed = map_result(browser::candidates(records, origin, &authorization, now))?;
-        let mut items = listed
+        let items = listed
             .candidates
             .into_iter()
             .map(|candidate| OpBrowserCandidate {
@@ -1584,15 +1643,12 @@ pub unsafe extern "C" fn op_core_browser_candidates(
                 username: owned_text(&candidate.username),
             })
             .collect::<Vec<_>>();
-        let mut result = OpBrowserCandidateList {
+        let (items, length) = into_raw_slice(items);
+        let result = OpBrowserCandidateList {
             origin: owned_text(&listed.origin),
-            items: ptr::null_mut(),
-            length: items.len(),
+            items,
+            length,
         };
-        if !items.is_empty() {
-            result.items = items.as_mut_ptr();
-            std::mem::forget(items);
-        }
         unsafe { output.write(result) };
         Ok(OpStatus::Ok as i32)
     })
@@ -1931,4 +1987,108 @@ pub extern "C" fn op_core_test_active_panic(core: *mut OpCore) -> i32 {
         panic!("ffi active panic fixture")
     })
     .unwrap_or_else(|status| status as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_excess_capacity<T>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+        let mut values = Vec::with_capacity(128);
+        values.extend(items);
+        assert!(values.capacity() > values.len());
+        values
+    }
+
+    fn excess_buffer(value: &str) -> OpBuffer {
+        OpBuffer::from_vec(with_excess_capacity(value.bytes()))
+    }
+
+    fn excess_metadata(id: u8) -> OpRecordMetadata {
+        OpRecordMetadata {
+            id: [id; 16],
+            project: excess_buffer("project"),
+            name: excess_buffer("name"),
+            kind: 2,
+            url: excess_buffer("https://example.com"),
+            username: excess_buffer("user@example.com"),
+            modified: 10,
+            revision: 20,
+        }
+    }
+
+    #[test]
+    fn buffer_and_agent_response_destructors_accept_normalized_excess_capacity() {
+        let mut buffer = OpBuffer::from_vec(with_excess_capacity(0u8..65));
+        assert_eq!(buffer.length, 65);
+        unsafe { op_buffer_free(&mut buffer) };
+        assert!(buffer.data.is_null());
+        assert_eq!(buffer.length, 0);
+
+        let mut empty = OpBuffer::from_vec(Vec::with_capacity(16));
+        assert!(empty.data.is_null());
+        assert_eq!(empty.length, 0);
+        unsafe { op_buffer_free(&mut empty) };
+
+        let mut response = OpAgentResponse {
+            status: 200,
+            body: excess_buffer("response"),
+        };
+        unsafe { op_agent_response_free(&mut response) };
+        assert_eq!(response.status, 0);
+        assert!(response.body.data.is_null());
+        assert_eq!(response.body.length, 0);
+    }
+
+    #[test]
+    fn record_metadata_destructor_accepts_normalized_excess_capacity() {
+        let mut metadata = excess_metadata(1);
+        unsafe { op_record_metadata_free(&mut metadata) };
+        assert_eq!(metadata.id, [0; 16]);
+        assert_eq!(metadata.kind, 0);
+        assert_eq!(metadata.modified, 0);
+        assert_eq!(metadata.revision, 0);
+        for buffer in [
+            &metadata.project,
+            &metadata.name,
+            &metadata.url,
+            &metadata.username,
+        ] {
+            assert!(buffer.data.is_null());
+            assert_eq!(buffer.length, 0);
+        }
+    }
+
+    #[test]
+    fn record_list_destructor_accepts_normalized_excess_capacity_and_nested_buffers() {
+        let mut list = OpRecordList::from_vec(with_excess_capacity([
+            excess_metadata(1),
+            excess_metadata(2),
+        ]));
+        assert_eq!(list.length, 2);
+        unsafe { op_record_list_free(&mut list) };
+        assert!(list.items.is_null());
+        assert_eq!(list.length, 0);
+    }
+
+    #[test]
+    fn browser_list_destructor_accepts_normalized_excess_capacity_and_nested_buffers() {
+        let candidates = with_excess_capacity((0..65).map(|id| OpBrowserCandidate {
+            id: [id; 16],
+            name: excess_buffer("login"),
+            username: excess_buffer("user@example.com"),
+        }));
+        let (items, length) = into_raw_slice(candidates);
+        let mut list = OpBrowserCandidateList {
+            origin: excess_buffer("https://example.com"),
+            items,
+            length,
+        };
+        assert_eq!(list.length, 65);
+        unsafe { op_browser_candidate_list_free(&mut list) };
+        assert!(list.origin.data.is_null());
+        assert_eq!(list.origin.length, 0);
+        assert!(list.items.is_null());
+        assert_eq!(list.length, 0);
+    }
 }
