@@ -1,10 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use ciborium::value::{Integer, Value};
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
+
+pub const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RECORDS: usize = 10_000;
+pub const MAX_CONFLICTS: usize = 10_000;
+pub const MAX_VCLOCK_ENTRIES: usize = 1_024;
+pub const MAX_CBOR_DEPTH: usize = 32;
+pub const MAX_CBOR_ITEMS: usize = 100_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SecretKind {
@@ -35,7 +43,7 @@ impl SecretKind {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct VaultRecord {
     pub id: Uuid,
     pub project: String,
@@ -43,16 +51,29 @@ pub struct VaultRecord {
     pub kind: SecretKind,
     pub url: Option<String>,
     pub username: Option<String>,
-    pub value: String,
+    pub value: Zeroizing<String>,
     pub notes: String,
     pub deleted: bool,
     pub vclock: BTreeMap<Uuid, u64>,
     pub modified: u64,
 }
 
-impl Drop for VaultRecord {
-    fn drop(&mut self) {
-        self.value.zeroize();
+impl fmt::Debug for VaultRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VaultRecord")
+            .field("id", &self.id)
+            .field("project", &self.project)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("value", &"<redacted>")
+            .field("notes", &self.notes)
+            .field("deleted", &self.deleted)
+            .field("vclock", &self.vclock)
+            .field("modified", &self.modified)
+            .finish()
     }
 }
 
@@ -77,16 +98,24 @@ impl VaultRecord {
             kind,
             url: None,
             username: None,
-            value,
+            value: Zeroizing::new(value),
             notes: String::new(),
             deleted: false,
             vclock,
             modified,
         })
     }
+
+    pub fn value(&self) -> &str {
+        self.value.as_str()
+    }
+
+    pub fn set_value(&mut self, value: String) {
+        self.value = Zeroizing::new(value);
+    }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ConflictReason {
     ConcurrentEdit,
     NameCollision,
@@ -134,22 +163,71 @@ impl VaultPayload {
         }
     }
 
-    pub fn to_deterministic_cbor(&self) -> Result<Vec<u8>> {
-        let records = self.records.iter().map(record_to_value).collect::<Vec<_>>();
-        let conflicts = self.conflicts.iter().map(conflict_to_value).collect::<Vec<_>>();
-        let value = canonical_map(vec![
-            ("records", Value::Array(records)),
+    pub fn to_deterministic_cbor(&self) -> Result<Zeroizing<Vec<u8>>> {
+        if self.records.len() > MAX_RECORDS || self.conflicts.len() > MAX_CONFLICTS {
+            return Err(Error::LimitExceeded);
+        }
+        let mut seen_ids = BTreeSet::new();
+        for record in &self.records {
+            validate_record(record)?;
+            if !seen_ids.insert(record.id) {
+                return Err(Error::Malformed);
+            }
+        }
+        for conflict in &self.conflicts {
+            validate_record(&conflict.competing_record)?;
+        }
+        let mut records = self.records.iter().collect::<Vec<_>>();
+        records.sort_by_key(|record| record.id);
+        let record_values = records
+            .iter()
+            .map(|record| record_to_value(record))
+            .collect::<Vec<_>>();
+        let mut conflict_values = self
+            .conflicts
+            .iter()
+            .map(|conflict| {
+                Ok((
+                    conflict.record_id,
+                    conflict.reason,
+                    canonical_record_bytes(&conflict.competing_record)?,
+                    conflict_to_value(conflict),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        conflict_values.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then(left.1.cmp(&right.1))
+                .then(left.2.as_slice().cmp(right.2.as_slice()))
+        });
+        let conflicts = conflict_values
+            .into_iter()
+            .map(|entry| entry.3)
+            .collect::<Vec<_>>();
+        let mut value = canonical_map(vec![
+            ("records", Value::Array(record_values)),
             ("vault_id", Value::Text(self.vault_id.to_string())),
             ("conflicts", Value::Array(conflicts)),
             ("revision", uint(self.revision)),
         ]);
-        let mut encoded = Vec::new();
-        ciborium::ser::into_writer(&value, &mut encoded).map_err(|_| Error::Malformed)?;
+        let mut encoded = Zeroizing::new(Vec::new());
+        ciborium::ser::into_writer(&value, &mut *encoded).map_err(|_| Error::Malformed)?;
+        zeroize_value(&mut value);
+        if encoded.len() > MAX_PAYLOAD_BYTES {
+            return Err(Error::LimitExceeded);
+        }
         Ok(encoded)
     }
 
     pub fn from_deterministic_cbor(encoded: &[u8]) -> Result<Self> {
-        let value: Value = ciborium::de::from_reader(encoded).map_err(|_| Error::Malformed)?;
+        if encoded.len() > MAX_PAYLOAD_BYTES {
+            return Err(Error::LimitExceeded);
+        }
+        crate::cbor::validate_bounded(encoded, MAX_CBOR_DEPTH, MAX_CBOR_ITEMS)?;
+        let mut scratch = Zeroizing::new([0u8; 4096]);
+        let value: Value = ciborium::de::from_reader_with_buffer(encoded, &mut *scratch)
+            .map_err(|_| Error::Malformed)?;
         let mut fields = into_map(value)?;
         require_field_count(&fields, &["records", "vault_id", "conflicts", "revision"])?;
         let records = take_array(&mut fields, "records")?
@@ -160,13 +238,37 @@ impl VaultPayload {
             .into_iter()
             .map(conflict_from_value)
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
+        if records.len() > MAX_RECORDS || conflicts.len() > MAX_CONFLICTS {
+            return Err(Error::LimitExceeded);
+        }
+        let mut ids = BTreeSet::new();
+        for record in &records {
+            if !ids.insert(record.id) {
+                return Err(Error::Malformed);
+            }
+        }
+        let payload = Self {
             vault_id: parse_uuid(take_text(&mut fields, "vault_id")?)?,
             records,
             conflicts,
             revision: take_u64(&mut fields, "revision")?,
-        })
+        };
+        let canonical = payload.to_deterministic_cbor()?;
+        if canonical.as_slice() != encoded {
+            return Err(Error::Malformed);
+        }
+        Ok(payload)
     }
+}
+
+fn validate_record(record: &VaultRecord) -> Result<()> {
+    if record.project.is_empty() || record.name.is_empty() || record.vclock.is_empty() {
+        return Err(Error::InvalidRecord);
+    }
+    if record.vclock.len() > MAX_VCLOCK_ENTRIES {
+        return Err(Error::LimitExceeded);
+    }
+    Ok(())
 }
 
 fn record_to_value(record: &VaultRecord) -> Value {
@@ -181,7 +283,7 @@ fn record_to_value(record: &VaultRecord) -> Value {
         ("name", Value::Text(record.name.clone())),
         ("kind", Value::Text(record.kind.as_str().to_owned())),
         ("notes", Value::Text(record.notes.clone())),
-        ("value", Value::Text(record.value.clone())),
+        ("value", Value::Text(record.value.as_str().to_owned())),
         ("deleted", Value::Bool(record.deleted)),
         ("project", Value::Text(record.project.clone())),
         ("vclock", string_map(vclock)),
@@ -193,31 +295,38 @@ fn record_to_value(record: &VaultRecord) -> Value {
 fn record_from_value(value: Value) -> Result<VaultRecord> {
     let mut fields = into_map(value)?;
     let names = [
-        "id", "url", "name", "kind", "notes", "value", "deleted", "project", "vclock",
-        "modified", "username",
+        "id", "url", "name", "kind", "notes", "value", "deleted", "project", "vclock", "modified",
+        "username",
     ];
     require_field_count(&fields, &names)?;
     let kind = SecretKind::parse(&take_text(&mut fields, "kind")?)?;
-    Ok(VaultRecord {
+    let record = VaultRecord {
         id: parse_uuid(take_text(&mut fields, "id")?)?,
         project: take_text(&mut fields, "project")?,
         name: take_text(&mut fields, "name")?,
         kind,
         url: take_optional_text(&mut fields, "url")?,
         username: take_optional_text(&mut fields, "username")?,
-        value: take_text(&mut fields, "value")?,
+        value: Zeroizing::new(take_text(&mut fields, "value")?),
         notes: take_text(&mut fields, "notes")?,
         deleted: take_bool(&mut fields, "deleted")?,
         vclock: take_vclock(&mut fields)?,
         modified: take_u64(&mut fields, "modified")?,
-    })
+    };
+    if record.project.is_empty() || record.name.is_empty() || record.vclock.is_empty() {
+        return Err(Error::InvalidRecord);
+    }
+    Ok(record)
 }
 
 fn conflict_to_value(conflict: &Conflict) -> Value {
     canonical_map(vec![
         ("reason", Value::Text(conflict.reason.as_str().to_owned())),
         ("record_id", Value::Text(conflict.record_id.to_string())),
-        ("competing_record", record_to_value(&conflict.competing_record)),
+        (
+            "competing_record",
+            record_to_value(&conflict.competing_record),
+        ),
     ])
 }
 
@@ -227,11 +336,39 @@ fn conflict_from_value(value: Value) -> Result<Conflict> {
     Ok(Conflict {
         record_id: parse_uuid(take_text(&mut fields, "record_id")?)?,
         reason: ConflictReason::parse(&take_text(&mut fields, "reason")?)?,
-        competing_record: record_from_value(fields.remove("competing_record").ok_or(Error::Malformed)?)?,
+        competing_record: record_from_value(take(&mut fields, "competing_record")?)?,
     })
 }
 
-fn canonical_map<const N: usize>(mut fields: [(&str, Value); N]) -> Value {
+pub(crate) fn canonical_record_bytes(record: &VaultRecord) -> Result<Zeroizing<Vec<u8>>> {
+    let mut value = record_to_value(record);
+    let mut encoded = Zeroizing::new(Vec::new());
+    ciborium::ser::into_writer(&value, &mut *encoded).map_err(|_| Error::Malformed)?;
+    zeroize_value(&mut value);
+    Ok(encoded)
+}
+
+fn zeroize_value(value: &mut Value) {
+    match value {
+        Value::Text(text) => text.zeroize(),
+        Value::Bytes(bytes) => bytes.zeroize(),
+        Value::Array(items) => {
+            for item in items {
+                zeroize_value(item);
+            }
+        }
+        Value::Map(entries) => {
+            for (key, item) in entries {
+                zeroize_value(key);
+                zeroize_value(item);
+            }
+        }
+        Value::Tag(_, item) => zeroize_value(item),
+        _ => {}
+    }
+}
+
+fn canonical_map(mut fields: Vec<(&str, Value)>) -> Value {
     fields.sort_by(|(left, _), (right, _)| canonical_key_cmp(left, right));
     Value::Map(
         fields
@@ -252,7 +389,9 @@ fn string_map(mut fields: Vec<(String, Value)>) -> Value {
 }
 
 fn canonical_key_cmp(left: &str, right: &str) -> std::cmp::Ordering {
-    left.len().cmp(&right.len()).then_with(|| left.as_bytes().cmp(right.as_bytes()))
+    left.len()
+        .cmp(&right.len())
+        .then_with(|| left.as_bytes().cmp(right.as_bytes()))
 }
 
 fn uint(value: u64) -> Value {
@@ -260,7 +399,9 @@ fn uint(value: u64) -> Value {
 }
 
 fn optional_text(value: &Option<String>) -> Value {
-    value.as_ref().map_or(Value::Null, |value| Value::Text(value.clone()))
+    value
+        .as_ref()
+        .map_or(Value::Null, |value| Value::Text(value.clone()))
 }
 
 fn into_map(value: Value) -> Result<BTreeMap<String, Value>> {
@@ -328,13 +469,19 @@ fn take_u64(fields: &mut BTreeMap<String, Value>, name: &str) -> Result<u64> {
 
 fn take_vclock(fields: &mut BTreeMap<String, Value>) -> Result<BTreeMap<Uuid, u64>> {
     let values = into_map(take(fields, "vclock")?)?;
+    if values.len() > MAX_VCLOCK_ENTRIES {
+        return Err(Error::LimitExceeded);
+    }
     values
         .into_iter()
         .map(|(device, counter)| {
             let Value::Integer(counter) = counter else {
                 return Err(Error::Malformed);
             };
-            Ok((parse_uuid(device)?, u64::try_from(counter).map_err(|_| Error::Malformed)?))
+            Ok((
+                parse_uuid(device)?,
+                u64::try_from(counter).map_err(|_| Error::Malformed)?,
+            ))
         })
         .collect()
 }
@@ -349,29 +496,83 @@ mod tests {
 
     #[test]
     fn deterministic_round_trip() {
-        let vault_id = Uuid::new_v4();
-        let device_id = Uuid::new_v4();
+        let vault_id = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let device_id = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
         let mut payload = VaultPayload::new(vault_id);
-        payload.records.push(VaultRecord::new(
-            "acme".into(),
-            "DATABASE_URL".into(),
-            SecretKind::Env,
-            "postgres://localhost/acme".into(),
-            device_id,
-            1_765_000_000,
-        ).unwrap());
+        payload.records.push(
+            VaultRecord::new(
+                "acme".into(),
+                "DATABASE_URL".into(),
+                SecretKind::Env,
+                "postgres://localhost/acme".into(),
+                device_id,
+                1_765_000_000,
+            )
+            .unwrap(),
+        );
         let encoded = payload.to_deterministic_cbor().unwrap();
-        assert_eq!(encoded, payload.to_deterministic_cbor().unwrap());
-        assert_eq!(payload, VaultPayload::from_deterministic_cbor(&encoded).unwrap());
+        assert_eq!(
+            encoded.as_slice(),
+            payload.to_deterministic_cbor().unwrap().as_slice()
+        );
+        assert_eq!(
+            payload,
+            VaultPayload::from_deterministic_cbor(encoded.as_slice()).unwrap()
+        );
     }
 
     #[test]
-    fn rejects_unknown_fields() {
+    fn rejects_trailing_and_non_canonical_bytes() {
         let device_id = Uuid::new_v4();
         let payload = VaultPayload::new(Uuid::new_v4());
-        let mut encoded = payload.to_deterministic_cbor().unwrap();
+        let mut encoded = payload.to_deterministic_cbor().unwrap().to_vec();
         encoded.extend_from_slice(&[0xff]);
         assert!(VaultPayload::from_deterministic_cbor(&encoded).is_err());
-        let _ = VaultRecord::new("a".into(), "b".into(), SecretKind::Note, "secret".into(), device_id, 1).unwrap();
+        let _ = VaultRecord::new(
+            "a".into(),
+            "b".into(),
+            SecretKind::Note,
+            "secret".into(),
+            device_id,
+            1,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn debug_redacts_secret_value() {
+        let device_id = Uuid::new_v4();
+        let record = VaultRecord::new(
+            "acme".into(),
+            "TOKEN".into(),
+            SecretKind::ApiKey,
+            "super-secret-value".into(),
+            device_id,
+            1,
+        )
+        .unwrap();
+        let debug = format!("{record:?}");
+        assert!(!debug.contains("super-secret-value"));
+        assert!(debug.contains("<redacted>"));
+        assert_eq!(record.value(), "super-secret-value");
+    }
+
+    #[test]
+    fn rejects_duplicate_record_ids() {
+        let device_id = Uuid::new_v4();
+        let mut record = VaultRecord::new(
+            "acme".into(),
+            "TOKEN".into(),
+            SecretKind::ApiKey,
+            "value".into(),
+            device_id,
+            1,
+        )
+        .unwrap();
+        record.id = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+        let mut payload = VaultPayload::new(Uuid::new_v4());
+        payload.records.push(record.clone());
+        payload.records.push(record);
+        assert!(payload.to_deterministic_cbor().is_err());
     }
 }

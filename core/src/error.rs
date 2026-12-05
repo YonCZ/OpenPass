@@ -32,6 +32,10 @@ pub enum Error {
     RecordDenied,
     #[error("audit chain is invalid")]
     InvalidAuditChain,
+    #[error("invalid storage configuration")]
+    InvalidStorageConfig,
+    #[error("storage failure: {0}")]
+    Storage(#[from] std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
