@@ -1,6 +1,6 @@
 # OpenPass
 
-OpenPass is a local secret vault project. This repository contains the portable Rust core and a development-only SwiftPM package for the C ABI.
+OpenPass is a local secret vault project. This repository contains the portable Rust core and development-only SwiftPM packages for the C ABI, XPC transport, broker core and thin CLI.
 
 ## Status
 
@@ -19,12 +19,13 @@ Implemented in `core`:
 - Opaque C handles with a fixed broker device identity, trusted authorization, clock, signing and revision callbacks.
 - Authorized record creation, base-revision updates, tombstones, conflict resolution, metadata reads and borrowed secret callbacks. The C ABI has no DEK, CBOR, signing-seed or persistent plaintext getter.
 - A SwiftPM wrapper for record operations and encrypted seal/open round trips, tested with fixture-driven software callbacks.
+- A tested Mach-XPC protocol, serialized broker core with connection-scoped grants, and thin `vault` CLI with stdin/no-echo secret input. The signed host and production unlock flow remain absent.
 
 Not implemented in this slice:
 
-- Secure Enclave, ML-KEM, production P-256 key agreement, Keychain, Touch ID, XPC, a production daily-unlock `KeyProvider` or hardware-backed OS integration.
-- CLI, menu bar app, MCP server, browser extension, native messaging host, network transport or cloud sync.
-- Durable rollback high-water storage, device allowlist persistence, audit anchor storage or Windows TPM support. GUI recovery remains blocked until export and import require fresh interactive authentication.
+- Secure Enclave, ML-KEM, production P-256 key agreement, Touch ID, a production daily-unlock `KeyProvider` or hardware-backed OS integration.
+- A signed XPC application host, GUI grant minting, menu bar app, MCP server, browser extension, native messaging host or cloud sync.
+- Signed-host verification of Data Protection Keychain access groups and rollback storage. Device provisioning, audit anchor storage and Windows TPM support are also missing. GUI recovery remains blocked until export and import require fresh interactive authentication.
 
 The software key providers in the test suites exist only to exercise the portable traits. They are not secure storage.
 
@@ -37,10 +38,13 @@ core/include/          public C header
 core/test-vectors/     deterministic JSON vectors and expected hex
 core/tests/            integration tests for vectors, CBOR, envelope and C ABI
 macos/VaultCoreFFI/    SwiftPM wrapper, test doubles and fixture tests
+macos/VaultApp/        XPC protocol, broker core, thin vault CLI and tests
 docs/BUILD_PLAN.md     full project plan
 docs/FORMAT.md         implemented wire format
 docs/FFI.md            C ABI, callbacks, ownership and build commands
 docs/RECOVERY.md       offline recovery format usage and restore requirements
+docs/MACOS_KEYCHAIN.md Keychain adapters and signed-host limits
+docs/MACOS_XPC_CLI.md  transport, CLI boundaries and signed-host limitations
 docs/THREAT_MODEL.md   implemented guarantees and boundaries
 ```
 
@@ -56,4 +60,5 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p openpass-core --all-targets --features ffi-test-fixtures -- -D warnings
 cargo build -p openpass-core
 swift test --package-path macos/VaultCoreFFI --arch arm64
+swift test --package-path macos/VaultApp --arch arm64
 ```
