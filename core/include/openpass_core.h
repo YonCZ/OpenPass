@@ -173,8 +173,7 @@ typedef struct OpCallbacks {
     OpAuthorizeCallback authorize;
     OpClockCallback clock;
     OpSignCallback sign;
-    OpRevisionCallback validate_revision;
-    OpRevisionCallback advance_revision;
+    OpRevisionCallback validate_and_advance;
 } OpCallbacks;
 
 const char *op_status_message(OpStatus status);

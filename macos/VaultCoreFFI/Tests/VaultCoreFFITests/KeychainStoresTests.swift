@@ -4,20 +4,20 @@ import Security
 import Testing
 @testable import VaultCoreFFI
 
-private enum FakeOperation: Hashable, Sendable {
+enum FakeOperation: Hashable, Sendable {
     case add
     case copy
     case update
     case delete
 }
 
-private struct FakeCall {
+struct FakeCall {
     let operation: FakeOperation
     let query: [String: Any]
     let updateAttributes: [String: Any]?
 }
 
-private final class FakeSecurityBackend: SecurityBackend, @unchecked Sendable {
+final class FakeSecurityBackend: SecurityBackend, @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [String: Data] = [:]
     private var recordedCalls: [FakeCall] = []
