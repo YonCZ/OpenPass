@@ -109,13 +109,19 @@ private struct FixtureWriters: WriterTrustStore {
 private final class TestAuthorization: VaultAuthorization {
     var defaultDecision = VaultAuthorizationDecision.allowed
     var decisions: [String: VaultAuthorizationDecision] = [:]
+    private(set) var calls: [(project: String, name: String)] = []
     var fails = false
 
     struct Failure: Error {}
 
     func authorize(project: String, name: String, now: UInt64) throws -> VaultAuthorizationDecision {
+        calls.append((project, name))
         if fails { throw Failure() }
         return decisions["\(project)/\(name)"] ?? defaultDecision
+    }
+
+    func clearCalls() {
+        calls.removeAll()
     }
 }
 
@@ -855,6 +861,42 @@ func loginMetadataRoundTripsWithoutChangingLegacyCallShapes() throws {
     #expect(!String(reflecting: metadata).contains(secret))
 }
 
+@Test
+func supabaseRegistrationRejectsInvalidReferencesAliasesAndDuplicates() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    let validRef = "abcdefghijklmnopqrst"
+    for projectRef in [
+        "", "abcdefghijklmnopqrs", "abcdefghijklmnopqrstu", "Abcdefghijklmnopqrst",
+        "abcdefghijklmnopqrst-", "abcdefghijklmnopqrs_", "https://projectref.test"
+    ] {
+        host.expectStatus(OP_STATUS_INVALID_ARGUMENT) {
+            try host.core.configureSupabase(
+                alias: "supabase.acme",
+                projectRef: projectRef,
+                project: "acme"
+            )
+        }
+    }
+    for alias in ["acme", "supabase.", "supabase.acme.evil", "supabase.bad alias"] {
+        host.expectStatus(OP_STATUS_INVALID_ARGUMENT) {
+            try host.core.configureSupabase(alias: alias, projectRef: validRef, project: "acme")
+        }
+    }
+    host.expectStatus(OP_STATUS_INVALID_ARGUMENT) {
+        try host.core.configureSupabase(alias: "supabase.acme", projectRef: validRef, project: "")
+    }
+    try host.core.configureSupabase(alias: "supabase.acme", projectRef: validRef, project: "acme")
+    host.expectStatus(OP_STATUS_INVALID_STATE) {
+        try host.core.configureSupabase(alias: "supabase.acme", projectRef: validRef, project: "other")
+    }
+    try host.core.configureSupabase(
+        alias: "supabase.other",
+        projectRef: "tsrqponmlkjihgfedcba",
+        project: "other"
+    )
+}
+
 @Test(.enabled(if: ffiFixtureIsolationEnabled))
 func agentUsesFixtureTransportWithoutExposingSecretEcho() throws {
     let directory = FileManager.default.temporaryDirectory
@@ -918,6 +960,91 @@ func agentUsesFixtureTransportWithoutExposingSecretEcho() throws {
     #expect(audit.contains(Data("service=github operation=issues.list method=GET outcome=success status=200".utf8)))
     #expect(audit.contains(Data("service=unknown operation=UNKNOWN method=UNKNOWN outcome=denied status=none".utf8)))
     #expect(!audit.contains(Data(canary.utf8)))
+}
+
+@Test(.enabled(if: ffiFixtureIsolationEnabled))
+func supabaseFixtureTransportRequiresBothRecordsAndRedactsBothHeaders() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    let projectRef = "abcdefghijklmnopqrst"
+    let origin = "https://\(projectRef).supabase.co"
+    let canary = "OPENPASS-SUPABASE-SWIFT-CANARY-8e31"
+    let endpoint = try host.core.createRecord(
+        project: "acme",
+        name: "SUPABASE_URL",
+        kind: .env,
+        value: origin
+    )
+    _ = try host.core.createRecord(project: "acme", name: "SUPABASE_KEY", kind: .apiKey, value: canary)
+    try host.core.configureSupabase(alias: "supabase.acme", projectRef: projectRef, project: "acme")
+    host.authorization.clearCalls()
+    let response = try host.core.agentRequest(
+        service: "supabase.acme",
+        operation: "rows.eq",
+        arguments: [
+            "table": "people", "column": "status", "value": "active",
+            "select": "id,name", "limit": "25"
+        ],
+        body: nil
+    )
+    #expect(response.status == 200)
+    #expect(response.body.contains("\(origin)/rest/v1/people"))
+    #expect(response.body.contains("apikey: [REDACTED]"))
+    #expect(response.body.contains("authorization: [REDACTED]"))
+    #expect(!response.body.contains(canary))
+    #expect(!response.body.contains("Bearer "))
+    #expect(host.authorization.calls.map { "\($0.project)/\($0.name)" } == [
+        "acme/SUPABASE_URL", "acme/SUPABASE_KEY"
+    ])
+
+    _ = try host.core.updateRecord(
+        id: endpoint.id,
+        baseRevision: 2,
+        value: "https://tsrqponmlkjihgfedcba.supabase.co"
+    )
+    host.authorization.clearCalls()
+    host.expectStatus(OP_STATUS_AGENT_DENIED) {
+        _ = try host.core.agentRequest(
+            service: "supabase.acme",
+            operation: "rows.list",
+            arguments: ["table": "people"],
+            body: nil
+        )
+    }
+    #expect(host.authorization.calls.map(\.name) == ["SUPABASE_URL"])
+
+    _ = try host.core.updateRecord(id: endpoint.id, baseRevision: 3, value: origin)
+    host.authorization.decisions["acme/SUPABASE_KEY"] = .recordDenied
+    host.authorization.clearCalls()
+    host.expectStatus(OP_STATUS_AGENT_DENIED) {
+        _ = try host.core.agentRequest(
+            service: "supabase.acme",
+            operation: "rows.list",
+            arguments: ["table": "people"],
+            body: nil
+        )
+    }
+    #expect(host.authorization.calls.map(\.name) == ["SUPABASE_URL", "SUPABASE_KEY"])
+
+    host.authorization.decisions["acme/SUPABASE_KEY"] = .allowed
+    host.authorization.decisions["acme/SUPABASE_URL"] = .grantExpired
+    host.expectStatus(OP_STATUS_AGENT_DENIED) {
+        _ = try host.core.agentRequest(
+            service: "supabase.acme",
+            operation: "rows.list",
+            arguments: ["table": "people"],
+            body: nil
+        )
+    }
+    host.authorization.decisions["acme/SUPABASE_URL"] = .allowed
+    host.expectStatus(OP_STATUS_AGENT_DENIED) {
+        _ = try host.core.agentRequest(
+            service: "supabase.acme",
+            operation: "rows.delete",
+            arguments: ["table": "people"],
+            body: nil
+        )
+    }
 }
 
 @Test

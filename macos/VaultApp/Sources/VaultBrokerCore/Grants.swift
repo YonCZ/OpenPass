@@ -51,13 +51,59 @@ final class ConnectionGrantStore: @unchecked Sendable {
 
     func grant(session: UUID, project: String, key: String, service: String? = nil, expiresAt: UInt64) {
         lock.lock()
+        insert(
+            session: session,
+            project: project,
+            key: key,
+            service: service,
+            expiresAt: expiresAt
+        )
+        lock.unlock()
+    }
+
+    func grantAll(
+        session: UUID,
+        credentials: [(project: String, key: String, service: String?)],
+        expiresAt: UInt64,
+        isActive: () -> Bool
+    ) -> Bool {
+        lock.lock()
+        let previous = grants[session]
+        for credential in credentials {
+            insert(
+                session: session,
+                project: credential.project,
+                key: credential.key,
+                service: credential.service,
+                expiresAt: expiresAt
+            )
+        }
+        guard isActive() else {
+            if let previous {
+                grants[session] = previous
+            } else {
+                grants.removeValue(forKey: session)
+            }
+            lock.unlock()
+            return false
+        }
+        lock.unlock()
+        return true
+    }
+
+    private func insert(
+        session: UUID,
+        project: String,
+        key: String,
+        service: String?,
+        expiresAt: UInt64
+    ) {
         grants[session, default: []].removeAll {
             $0.project == project && $0.key == key && $0.service == service
         }
         grants[session, default: []].append(
             Grant(project: project, key: key, service: service, expiresAt: expiresAt)
         )
-        lock.unlock()
     }
 
     func revoke(session: UUID, project: String, key: String, service: String? = nil) {

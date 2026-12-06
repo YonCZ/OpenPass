@@ -560,6 +560,45 @@ public final class VaultCore {
         }
     }
 
+    public func configureSupabase(alias: String, projectRef: String, project: String) throws {
+        guard Self.validSupabaseAlias(alias), Self.validSupabaseProjectRef(projectRef) else {
+            throw VaultCoreError.operation(code: OP_STATUS_INVALID_ARGUMENT, message: "invalid argument")
+        }
+        let handle = try currentHandle()
+        try withStringBytes(alias) { aliasPointer, aliasLength in
+            try withStringBytes(projectRef) { refPointer, refLength in
+                try withStringBytes(project) { projectPointer, projectLength in
+                    try Self.check(
+                        op_core_register_supabase(
+                            handle,
+                            aliasPointer,
+                            aliasLength,
+                            refPointer,
+                            refLength,
+                            projectPointer,
+                            projectLength
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private static func validSupabaseAlias(_ alias: String) -> Bool {
+        guard alias.hasPrefix("supabase."), alias.utf8.count <= 64 else { return false }
+        let name = alias.dropFirst("supabase.".count)
+        return !name.isEmpty && name.utf8.allSatisfy {
+            $0 == 0x2d || $0 == 0x5f || (0x30...0x39).contains($0) ||
+                (0x41...0x5a).contains($0) || (0x61...0x7a).contains($0)
+        }
+    }
+
+    private static func validSupabaseProjectRef(_ projectRef: String) -> Bool {
+        projectRef.utf8.count == 20 && projectRef.utf8.allSatisfy {
+            (0x30...0x39).contains($0) || (0x61...0x7a).contains($0)
+        }
+    }
+
     public func agentRequest(
         service: String,
         operation: String,

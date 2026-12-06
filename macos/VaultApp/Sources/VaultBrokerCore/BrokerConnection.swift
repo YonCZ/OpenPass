@@ -216,24 +216,31 @@ public final class VaultBroker: @unchecked Sendable {
             reply(VaultReply(status: .denied))
             return
         }
-        let decision = grants.decision(
-            session: session.id,
-            project: binding.project,
-            key: binding.record,
-            service: service,
-            now: now
-        )
-        guard decision != .allowed else {
+        let decisions = binding.records.map { record in
+            grants.decision(
+                session: session.id,
+                project: binding.project,
+                key: record,
+                service: service,
+                now: now
+            )
+        }
+        guard !decisions.allSatisfy({ $0 == .allowed }) else {
             reply(VaultReply(status: .ok))
             return
         }
+        let capability: VaultGrantCapability = if let projectRef = binding.projectRef {
+            .supabaseUse(service: service, projectRef: projectRef, project: binding.project)
+        } else {
+            .credentialUse(
+                project: binding.project,
+                key: binding.records[0],
+                service: service
+            )
+        }
         approvals.waitForSubmission(
             session: session,
-            capability: .credentialUse(
-                project: binding.project,
-                key: binding.record,
-                service: service
-            ),
+            capability: capability,
             epoch: snapshot.epoch,
             now: now,
             reply: reply

@@ -210,14 +210,12 @@ final class MCPServer {
         if arguments.field("body") != nil && body == nil {
             return .textResponse(id: id, code: -32602, message: "Invalid params")
         }
-        guard service == "github",
-              ["issues.list", "issues.detail", "issues.comments", "pulls.list", "pulls.detail", "pulls.comments"]
-                  .contains(operation),
+        guard validServiceOperation(service: service, operation: operation),
               validText(service, maximum: 64),
               validText(operation, maximum: 128),
               typedArguments.allSatisfy({
                   validText($0.key, maximum: 64) && $0.value.utf8.count <= 1_024 &&
-                      !["url", "origin", "method", "header", "headers", "project", "record"].contains($0.key)
+                      !["url", "origin", "method", "header", "headers", "project", "projectRef", "project_ref", "ref", "record"].contains($0.key)
               }),
               (body?.utf8.count ?? 0) <= 65_536
         else { return .textResponse(id: id, code: -32602, message: "Invalid params") }
@@ -282,6 +280,22 @@ final class MCPServer {
         case .note: "note"
         case nil: "invalid"
         }
+    }
+
+    private func validServiceOperation(service: String, operation: String) -> Bool {
+        if service == "github" {
+            return [
+                "issues.list", "issues.detail", "issues.comments",
+                "pulls.list", "pulls.detail", "pulls.comments"
+            ].contains(operation)
+        }
+        guard service.hasPrefix("supabase."), service.utf8.count <= 64 else { return false }
+        let alias = service.dropFirst("supabase.".count)
+        guard !alias.isEmpty, alias.utf8.allSatisfy({
+            $0 == 0x2d || $0 == 0x5f || (0x30...0x39).contains($0) ||
+                (0x41...0x5a).contains($0) || (0x61...0x7a).contains($0)
+        }) else { return false }
+        return ["rows.list", "rows.eq"].contains(operation)
     }
 
     private func validText(_ value: String, maximum: Int) -> Bool {

@@ -61,6 +61,19 @@ private func call(id: Int = 2, body: String? = nil, extra: String = "") -> Strin
     return "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"tools/call\",\"params\":{\"name\":\"http_request\",\"arguments\":{\"service\":\"github\",\"operation\":\"issues.list\",\"arguments\":{\"owner\":\"acme\",\"repo\":\"vault\"}\(bodyField)\(extraField)}}}\n"
 }
 
+private func supabaseCall(
+    id: Int = 2,
+    service: String = "supabase.acme",
+    operation: String = "rows.list",
+    extra: String = ""
+) -> String {
+    let arguments = operation == "rows.eq"
+        ? "\"table\":\"people\",\"column\":\"id\",\"value\":\"1\""
+        : "\"table\":\"people\",\"select\":\"id,name\",\"limit\":\"25\""
+    let extraField = extra.isEmpty ? "" : "," + extra
+    return "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"tools/call\",\"params\":{\"name\":\"http_request\",\"arguments\":{\"service\":\"\(service)\",\"operation\":\"\(operation)\",\"arguments\":{\(arguments)\(extraField)}}}}\n"
+}
+
 private func searchCall(id: Int = 2, project: String = "acme", query: String = "SUPABASE") -> String {
     "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"tools/call\",\"params\":{\"name\":\"vault_search\",\"arguments\":{\"project\":\"\(project)\",\"query\":\"\(query)\"}}}\n"
 }
@@ -179,6 +192,47 @@ func invalidFieldsServicesOperationsAndArgumentTypesAreRejectedBeforeClient() th
         #expect(!String(decoding: response, as: UTF8.self).contains(canary))
     }
     #expect(remote.calls == 0)
+}
+
+@Test
+func supabaseAliasesAllowOnlyTypedReadOperations() throws {
+    let remote = MCPRemote()
+    let server = initialized(remote)
+    let first = server.process(text(supabaseCall()))
+    let second = server.process(text(supabaseCall(
+        id: 3,
+        service: "supabase.other-service_2",
+        operation: "rows.eq"
+    )))
+    #expect(first.count == 1 && second.count == 1)
+    for response in first + second {
+        let object = try object(response)
+        let result = try #require(object["result"] as? [String: Any])
+        let structured = try #require(result["structuredContent"] as? [String: Any])
+        #expect(Set(structured.keys) == ["status", "body"])
+        #expect(structured["status"] as? Int == 200)
+        #expect(structured["body"] as? String == "sanitized [REDACTED]")
+    }
+    #expect(remote.requests.map(\.service) == ["supabase.acme", "supabase.other-service_2"])
+    #expect(remote.requests.map(\.operation) == ["rows.list", "rows.eq"])
+
+    let accepted = remote.calls
+    var rejected = [
+        supabaseCall(service: "supabase.acme", operation: "rows.delete"),
+        supabaseCall(service: "supabase.acme.evil"),
+        supabaseCall(service: "acme"),
+        supabaseCall(service: "supabase."),
+        supabaseCall(service: "supabase.abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdef")
+    ]
+    for name in ["url", "origin", "method", "header", "headers", "project", "record", "projectRef"] {
+        rejected.append(supabaseCall(extra: "\"\(name)\":\"forbidden\""))
+    }
+    for request in rejected {
+        let response = server.process(text(request))
+        #expect(response.count == 1)
+        #expect(try object(response[0])["result"] == nil)
+    }
+    #expect(remote.calls == accepted)
 }
 
 @Test

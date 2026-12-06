@@ -125,6 +125,22 @@ final class VaultCoreExecutor: @unchecked Sendable {
     }
 }
 
+public struct VaultAgentBinding: Equatable {
+    public static let supabaseRecordNames = ["SUPABASE_URL", "SUPABASE_KEY"]
+
+    public let service: String
+    public let project: String
+    public let projectRef: String?
+    public let records: [String]
+
+    init(service: String, project: String, projectRef: String? = nil, records: [String]) {
+        self.service = service
+        self.project = project
+        self.projectRef = projectRef
+        self.records = records
+    }
+}
+
 public protocol VaultServing {
     func createRecord(
         project: String,
@@ -157,7 +173,8 @@ public protocol VaultServing {
     func merge(_ envelope: Data, vaultID: UUID) throws -> Data
     func configureAgentAudit(url: URL) throws
     func configureGitHub(project: String, record: String) throws
-    func agentBinding(service: String) -> (project: String, record: String)?
+    func configureSupabase(alias: String, projectRef: String, project: String) throws
+    func agentBinding(service: String) -> VaultAgentBinding?
     func agentRequest(
         service: String,
         operation: String,
@@ -172,7 +189,7 @@ public final class CoreVaultServing: VaultServing {
     private let openingRecipientID: UUID
     private let retainedRecipientIDs: [UUID]
     private let writeEnvelope: (Data) throws -> Void
-    private var agentBindings: [String: (project: String, record: String)] = [:]
+    private var agentBindings: [String: VaultAgentBinding] = [:]
 
     public convenience init(
         core: VaultCore,
@@ -304,10 +321,24 @@ public final class CoreVaultServing: VaultServing {
 
     public func configureGitHub(project: String, record: String) throws {
         try core.configureGitHub(project: project, record: record)
-        agentBindings["github"] = (project, record)
+        agentBindings["github"] = VaultAgentBinding(
+            service: "github",
+            project: project,
+            records: [record]
+        )
     }
 
-    public func agentBinding(service: String) -> (project: String, record: String)? {
+    public func configureSupabase(alias: String, projectRef: String, project: String) throws {
+        try core.configureSupabase(alias: alias, projectRef: projectRef, project: project)
+        agentBindings[alias] = VaultAgentBinding(
+            service: alias,
+            project: project,
+            projectRef: projectRef,
+            records: VaultAgentBinding.supabaseRecordNames
+        )
+    }
+
+    public func agentBinding(service: String) -> VaultAgentBinding? {
         agentBindings[service]
     }
 
@@ -430,17 +461,19 @@ public final class SerializedVault: @unchecked Sendable {
             else { return state == .locked ? .locked : state == .reloadRequired ? .reloadRequired : .denied }
             switch request.capability {
             case .credentialUse(let project, let key, let service):
-                grants.grant(
+                guard grants.grantAll(
                     session: session.id,
-                    project: project,
-                    key: key,
-                    service: service,
-                    expiresAt: now + duration
-                )
-                guard session.isActive else {
-                    grants.revoke(session: session.id, project: project, key: key, service: service)
-                    return .denied
-                }
+                    credentials: [(project, key, service)],
+                    expiresAt: now + duration,
+                    isActive: { session.isActive }
+                ) else { return .denied }
+            case .supabaseUse(let service, _, let project):
+                guard grants.grantAll(
+                    session: session.id,
+                    credentials: VaultAgentBinding.supabaseRecordNames.map { (project, $0, service) },
+                    expiresAt: now + duration,
+                    isActive: { session.isActive }
+                ) else { return .denied }
             case .metadataSearch(let project):
                 metadataGrants.grant(session: session.id, project: project, expiresAt: now + duration)
                 guard session.isActive else {
@@ -514,7 +547,7 @@ public final class SerializedVault: @unchecked Sendable {
         }
     }
 
-    func agentBinding(service: String) -> (project: String, record: String)? {
+    func agentBinding(service: String) -> VaultAgentBinding? {
         executor.sync { [self] in
             guard state == .ready, let core else { return nil }
             return core.agentBinding(service: service)
@@ -535,6 +568,13 @@ public final class SerializedVault: @unchecked Sendable {
         }
     }
 
+    public func configureSupabase(alias: String, projectRef: String, project: String) throws {
+        try executor.sync { [self] in
+            guard state == .ready, let core else { throw VaultCoreError.invalidBuffer }
+            try core.configureSupabase(alias: alias, projectRef: projectRef, project: project)
+        }
+    }
+
     func agent(session: ConnectionSession, request: VaultAgentRequest) -> VaultAgentReply {
         executor.sync { [self] in
             guard let core = usableCore(session) else {
@@ -543,15 +583,18 @@ public final class SerializedVault: @unchecked Sendable {
             guard let binding = core.agentBinding(service: request.service) else {
                 return VaultAgentReply(status: .denied)
             }
-            switch grants.decision(
-                session: session.id,
-                project: binding.project,
-                key: binding.record,
-                service: request.service
-            ) {
-            case .allowed: break
-            case .grantExpired: return VaultAgentReply(status: .grantExpired)
-            case .projectDenied, .recordDenied: return VaultAgentReply(status: .denied)
+            let decisions = binding.records.map { record in
+                grants.decision(
+                    session: session.id,
+                    project: binding.project,
+                    key: record,
+                    service: request.service
+                )
+            }
+            guard decisions.allSatisfy({ $0 == .allowed }) else {
+                return VaultAgentReply(
+                    status: decisions.contains(.grantExpired) ? .grantExpired : .denied
+                )
             }
             authorization.scope(to: session.id, service: request.service)
             defer { authorization.clearScope() }
