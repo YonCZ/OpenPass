@@ -160,19 +160,24 @@ private struct GrantApprovalView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Allow command-line access")
+            Text(title)
                 .font(.title2.bold())
             VStack(alignment: .leading, spacing: 8) {
                 LabeledContent("Project", value: request.project)
-                LabeledContent("Record", value: request.key)
-                LabeledContent("Client", value: "Command line")
+                if let key = request.capability.key {
+                    LabeledContent("Record", value: key)
+                }
+                if let service = request.service {
+                    LabeledContent("Service", value: service)
+                }
+                LabeledContent("Client", value: request.role == .mcp ? "MCP agent" : "Command line")
             }
             Picker("Access duration", selection: $model.selectedDuration) {
-                ForEach(Array(VaultGrantDuration.allCases), id: \.self) { duration in
+                ForEach(durations, id: \.self) { duration in
                     Text(duration.label).tag(duration)
                 }
             }
-            Text("Approval applies only to this record and the current command-line connection.")
+            Text(detail)
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack {
@@ -188,6 +193,29 @@ private struct GrantApprovalView: View {
         .foregroundStyle(bone)
         .tint(brass)
         .accessibilityElement(children: .contain)
+    }
+
+    private var title: String {
+        switch request.capability {
+        case .metadataSearch: "Allow metadata search"
+        case .credentialUse(_, _, .some): "Allow typed service access"
+        case .credentialUse(_, _, .none): "Allow command-line access"
+        }
+    }
+
+    private var detail: String {
+        switch request.capability {
+        case .metadataSearch:
+            "Metadata search returns only project, record name, and kind. It does not return secrets."
+        case .credentialUse(_, _, .some):
+            "Approval applies only to this service credential and the current MCP connection."
+        case .credentialUse(_, _, .none):
+            "Approval applies only to this record and the current command-line connection."
+        }
+    }
+
+    private var durations: [VaultGrantDuration] {
+        VaultGrantDuration.allCases.filter { $0.rawValue <= request.capability.maximumDuration.rawValue }
     }
 }
 

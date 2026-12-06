@@ -4,7 +4,7 @@
 **Platforms:** macOS 26+ first (Apple Silicon Secure Enclave); portable Rust core designed for Windows 11 (TPM 2.0 + Windows Hello) in Phase 4.  
 **Constraints:** No cloud at rest. No localhost TCP listeners. No mandatory recovery key (multi-device sync + offline passphrase export).
 
-**V1 boundary:** Agents receive no plaintext record output. Metadata-only search is the next separate task. Palette copying, browser password flow, and environment execution are post-V1. Local provisioning uses only no-echo `/dev/tty`; a trusted T3 secret-request adapter remains separate external host work and is not implemented.
+**V1 boundary:** Agents receive no plaintext record output. Separately approved metadata search returns only project, name, and kind; it grants no credential-use right. Palette copying, browser password flow, and environment execution are post-V1. Local provisioning uses only no-echo `/dev/tty`; a trusted T3 secret-request adapter remains separate external host work and is not implemented.
 
 ---
 
@@ -78,7 +78,7 @@ The coding agent **must** enforce these rules across every milestone. Violating 
    * Coding Agent -> `VaultMCP`: **stdio** JSON-RPC.
    * Browser stdio transport is post-V1.
 3. **No secrets in `argv`, pipes, or environment injection:** `vault set <project> <key>` reads exclusively through no-echo `/dev/tty` when stdin is a terminal. It refuses nonterminal input and secret-looking environment variables. A future trusted host adapter can use T3 secret requests, but that adapter is not implemented.
-4. **Strict project scoping:** Unlocking the owner metadata palette does not authorize agent search, provisioning, removal, or typed HTTP across projects. Those operations require exact project/record grants, and V1 exposes no general plaintext command or environment executor.
+4. **Strict project scoping:** Unlocking the owner metadata palette does not authorize agent search, provisioning, removal, or typed HTTP across projects. Metadata search requires its own exact project grant. Provisioning, removal, and typed HTTP require exact record grants, with HTTP additionally bound to its configured service. A search grant never authorizes a record operation or network call, and V1 exposes no general plaintext command or environment executor.
 5. **Fresh-auth gate for pairing & export:** `vault device add` and `vault export` must ignore any active unlocked session, require a fresh hardware prompt (`touchIDAuthenticationAllowableReuseDuration = 0`), and display a 6-digit verification code in the broker GUI.
 6. **Hardware key isolation:** Store Secure Enclave `dataRepresentation` handles exclusively in the **macOS Data Protection Keychain** (`kSecUseDataProtectionKeychain: true`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, scoped `keychain-access-groups`). Requires a paid Apple Developer Program certificate + embedded provisioning profile.
 7. **Memory hygiene:** Keep the 32-byte Vault DEK and plaintext record values inside Rust `vault-core` using `zeroize::Zeroizing`. Disable core dumps (`setrlimit(RLIMIT_CORE, 0)`). Never log secret values (`os_log` with `%{private}`).
@@ -181,13 +181,13 @@ Keep platform-specific code behind three small interfaces so Windows can be adde
   * Lock on sleep, screen lock, 15-minute idle, or manual `vault lock`.
   * Local high-water-mark check in Keychain to detect file rollback.
   * Owner palette: show and filter project/name/URL metadata with no value access or copy action. Palette copying is post-V1.
-- [ ] Implement `VaultCLI`: `init`, `unlock`, `lock`, protected `set` through no-echo `/dev/tty`, and `remove` (tombstone). Recovery `export` and `import` require separate fresh interactive authentication. Agent metadata search follows separately without values.
-- [ ] Enforce **project-scoped grants** for provisioning, removal, metadata search, and typed HTTP through exact approval records bound to project, key, session, and TTL.
+- [ ] Implement `VaultCLI`: `init`, `unlock`, `lock`, protected `set` through no-echo `/dev/tty`, and `remove` (tombstone). Recovery `export` and `import` require separate fresh interactive authentication.
+- [ ] Enforce **capability-scoped grants** through immutable approvals bound to capability, project, session, vault epoch, and TTL. Metadata search uses a separate project grant with a 300-second maximum. Provisioning and removal retain exact CLI record grants; typed HTTP resolves the trusted service registration and requires its exact service-bound record grant.
 
 ### Milestone 2 — Secretless Agent Execution (2–3 Weeks)
 - [ ] **Post-V1:** Evaluate environment execution for human local development with explicit approval and full disclosure that child processes can read their environment. It is not an included V1 goal.
 - [x] Implement a development **`VaultMCP` stdio server with zero TCP ports** and role-scoped agent XPC.
-  * `initialize`, `tools/list` and `tools/call` expose only the typed `http_request` tool. The signed broker, production grant UI and release helper identities remain unimplemented.
+  * `initialize`, `tools/list` and `tools/call` expose `vault_search` for separately approved metadata discovery and `http_request` for typed service execution. Search output is limited to 32 project/name/kind records plus `truncated` and never includes a value, ID, URL, username, notes, or timestamp. The signed broker and release helper identities remain unimplemented.
 - [x] Implement the portable typed HTTP core and expose it through C, Swift, XPC and MCP:
   * `AgentGateway::execute(records, service, operation, typed_args, body, policy, now)` selects an operation from an immutable service specification; it does not accept caller origins, methods, arbitrary paths or headers.
   * Each service defines an exact HTTPS origin, typed path templates, per-route methods, allowlisted query keys, fixed nonsecret headers and one secret injection binding. Redirects are always disabled and every 3xx status is rejected.

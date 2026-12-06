@@ -30,6 +30,10 @@ private final class MockRemote: VaultRemote {
         return VaultReply(status: .ok)
     }
 
+    func search(project: String, query: String) -> VaultSearchReply {
+        VaultSearchReply(status: .denied)
+    }
+
     func agent(
         service: String,
         operation: String,

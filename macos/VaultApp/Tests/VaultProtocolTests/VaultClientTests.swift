@@ -26,6 +26,18 @@ private final class PersistentProxy: NSObject, VaultCLIServiceProtocol, VaultMCP
         reply(VaultReply(status: .ok))
     }
 
+    func search(_ request: VaultSearchRequest, reply: @escaping (VaultSearchReply) -> Void) {
+        reply(VaultSearchReply(status: .ok))
+    }
+
+    func requestMetadataGrant(_ project: String, reply: @escaping (VaultReply) -> Void) {
+        reply(VaultReply(status: .denied))
+    }
+
+    func requestAgentGrant(_ service: String, reply: @escaping (VaultReply) -> Void) {
+        reply(VaultReply(status: .denied))
+    }
+
     func agent(_ request: VaultAgentRequest, reply: @escaping (VaultAgentReply) -> Void) {
         calls += 1
         reply(VaultAgentReply(status: .ok, httpStatus: 200, body: "sanitized"))
@@ -131,6 +143,90 @@ func keyOperationsRequestOneGrantAndRetryWithoutLosingSetValue() {
     #expect(proxy.removeCalls == 2)
     #expect(proxy.grantCalls == 2)
     #expect(proxy.lastSetValue == canary)
+}
+
+private final class ApprovingMCPProxy: NSObject, VaultMCPServiceProtocol {
+    var searchCalls = 0
+    var agentCalls = 0
+    var metadataGrantCalls = 0
+    var agentGrantCalls = 0
+    var grantedService: String?
+    var grantedProject: String?
+    var metadataGrantStatus = VaultWireStatus.ok
+    var agentGrantStatus = VaultWireStatus.ok
+
+    func status(reply: @escaping (VaultReply) -> Void) { reply(VaultReply(status: .ok)) }
+    func lock(reply: @escaping (VaultReply) -> Void) { reply(VaultReply(status: .ok)) }
+
+    func search(_ request: VaultSearchRequest, reply: @escaping (VaultSearchReply) -> Void) {
+        searchCalls += 1
+        guard searchCalls > 1 else {
+            reply(VaultSearchReply(status: .denied))
+            return
+        }
+        reply(VaultSearchReply(status: .ok, records: [
+            VaultSearchRecord(project: request.project, name: "SUPABASE_URL", kind: .env),
+        ]))
+    }
+
+    func requestMetadataGrant(_ project: String, reply: @escaping (VaultReply) -> Void) {
+        metadataGrantCalls += 1
+        grantedProject = project
+        reply(VaultReply(status: metadataGrantStatus))
+    }
+
+    func requestAgentGrant(_ service: String, reply: @escaping (VaultReply) -> Void) {
+        agentGrantCalls += 1
+        grantedService = service
+        reply(VaultReply(status: agentGrantStatus))
+    }
+
+    func agent(_ request: VaultAgentRequest, reply: @escaping (VaultAgentReply) -> Void) {
+        agentCalls += 1
+        guard agentCalls > 1 else {
+            reply(VaultAgentReply(status: .denied))
+            return
+        }
+        reply(VaultAgentReply(status: .ok, httpStatus: 200, body: "sanitized"))
+    }
+}
+
+@Test
+func mcpOperationsRequestTheirOwnGrantsAndRetryOnce() throws {
+    let proxy = ApprovingMCPProxy()
+    let connection = PersistentConnection(proxy: proxy)
+    let client = XPCVaultClient(role: .mcp, machServiceName: "test.service") { _ in connection }
+    let search = client.search(project: "acme", query: "SUPABASE")
+    #expect(search.status == .ok)
+    #expect(search.records.map(\.name) == ["SUPABASE_URL"])
+    #expect(proxy.searchCalls == 2)
+    #expect(proxy.metadataGrantCalls == 1)
+    #expect(proxy.grantedProject == "acme")
+    #expect(proxy.agentGrantCalls == 0)
+
+    let agent = client.agent(
+        service: "github",
+        operation: "issues.list",
+        arguments: ["owner": "acme", "repo": "vault"],
+        body: nil
+    )
+    #expect(agent.status == .ok)
+    #expect(proxy.agentCalls == 2)
+    #expect(proxy.agentGrantCalls == 1)
+    #expect(proxy.metadataGrantCalls == 1)
+    #expect(proxy.grantedService == "github")
+}
+
+@Test
+func deniedMCPApprovalDoesNotLoopOrChangeCapability() throws {
+    let proxy = ApprovingMCPProxy()
+    proxy.metadataGrantStatus = .denied
+    let connection = PersistentConnection(proxy: proxy)
+    let client = XPCVaultClient(role: .mcp, machServiceName: "test.service") { _ in connection }
+    #expect(client.search(project: "acme", query: "TOKEN").status == .denied)
+    #expect(proxy.searchCalls == 1)
+    #expect(proxy.metadataGrantCalls == 1)
+    #expect(proxy.agentGrantCalls == 0)
 }
 
 @Test

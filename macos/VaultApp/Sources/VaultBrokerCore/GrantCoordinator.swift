@@ -7,15 +7,75 @@ public enum VaultGrantDuration: UInt64, CaseIterable, Sendable {
     case fifteenMinutes = 900
 }
 
+public enum VaultGrantCapability: Equatable, Sendable {
+    case credentialUse(project: String, key: String, service: String?)
+    case metadataSearch(project: String)
+
+    public var project: String {
+        switch self {
+        case .credentialUse(let project, _, _), .metadataSearch(let project): project
+        }
+    }
+
+    public var key: String? {
+        switch self {
+        case .credentialUse(_, let key, _): key
+        case .metadataSearch: nil
+        }
+    }
+
+    public var service: String? {
+        switch self {
+        case .credentialUse(_, _, let service): service
+        case .metadataSearch: nil
+        }
+    }
+
+    var requiredRole: VaultConnectionRole {
+        switch self {
+        case .metadataSearch: .mcp
+        case .credentialUse(_, _, let service): service == nil ? .cli : .mcp
+        }
+    }
+
+    public var maximumDuration: VaultGrantDuration {
+        switch self {
+        case .credentialUse: .fifteenMinutes
+        case .metadataSearch: .fiveMinutes
+        }
+    }
+}
+
 public struct VaultGrantRequest: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let role: VaultConnectionRole
-    public let project: String
-    public let key: String
+    public let capability: VaultGrantCapability
     public let duration: VaultGrantDuration
     public let epoch: UInt64
     public let deadline: UInt64
     let sessionID: UUID
+
+    public var project: String { capability.project }
+    public var key: String { capability.key ?? "" }
+    public var service: String? { capability.service }
+
+    init(
+        id: UUID,
+        sessionID: UUID,
+        role: VaultConnectionRole,
+        capability: VaultGrantCapability,
+        duration: VaultGrantDuration,
+        epoch: UInt64,
+        deadline: UInt64
+    ) {
+        self.id = id
+        self.sessionID = sessionID
+        self.role = role
+        self.capability = capability
+        self.duration = duration
+        self.epoch = epoch
+        self.deadline = deadline
+    }
 
     init(
         id: UUID,
@@ -27,14 +87,15 @@ public struct VaultGrantRequest: Identifiable, Equatable, Sendable {
         epoch: UInt64,
         deadline: UInt64
     ) {
-        self.id = id
-        self.sessionID = sessionID
-        self.role = role
-        self.project = project
-        self.key = key
-        self.duration = duration
-        self.epoch = epoch
-        self.deadline = deadline
+        self.init(
+            id: id,
+            sessionID: sessionID,
+            role: role,
+            capability: .credentialUse(project: project, key: key, service: nil),
+            duration: duration,
+            epoch: epoch,
+            deadline: deadline
+        )
     }
 
     func confirming(duration: VaultGrantDuration) -> VaultGrantRequest {
@@ -42,8 +103,7 @@ public struct VaultGrantRequest: Identifiable, Equatable, Sendable {
             id: id,
             sessionID: sessionID,
             role: role,
-            project: project,
-            key: key,
+            capability: capability,
             duration: duration,
             epoch: epoch,
             deadline: deadline
@@ -93,12 +153,15 @@ public final class GrantCoordinator: @unchecked Sendable {
 
     func waitForSubmission(
         session: ConnectionSession,
-        request: VaultKeyRequest,
+        capability: VaultGrantCapability,
         epoch: UInt64,
         now: UInt64,
         reply: @escaping (VaultReply) -> Void
     ) {
-        guard session.isActive, session.role == .cli, now <= UInt64.max - Self.promptLifetime else {
+        guard session.isActive,
+              session.role == capability.requiredRole,
+              now <= UInt64.max - Self.promptLifetime
+        else {
             reply(VaultReply(status: .denied))
             return
         }
@@ -107,8 +170,7 @@ public final class GrantCoordinator: @unchecked Sendable {
             id: id,
             sessionID: session.id,
             role: session.role,
-            project: request.project,
-            key: request.key,
+            capability: capability,
             duration: .fiveMinutes,
             epoch: epoch,
             deadline: now + Self.promptLifetime
@@ -135,6 +197,10 @@ public final class GrantCoordinator: @unchecked Sendable {
         guard now < pending.request.deadline else {
             finish(id: id, status: .grantExpired)
             return .grantExpired
+        }
+        guard duration.rawValue <= pending.request.capability.maximumDuration.rawValue else {
+            finish(id: id, status: .denied)
+            return .denied
         }
         let confirmation = pending.request.confirming(duration: duration)
         let taken = take(id: id)

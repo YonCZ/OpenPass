@@ -307,6 +307,104 @@ func missingScalarKeysFailSecureUnarchivingInsteadOfDefaultingToZero() throws {
 
 }
 
+@Test
+func searchWireTypesAreIndependentBoundedAndRedacted() throws {
+    let request = VaultSearchRequest(project: "acme", query: "SUPABASE_URL")
+    let decoded = try #require(try NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultSearchRequest.self,
+        from: archive(request)
+    ))
+    #expect(decoded.project == "acme")
+    #expect(decoded.query == "SUPABASE_URL")
+    #expect(decoded.validationFailure() == nil)
+    #expect(VaultSearchRequest(project: "", query: "A").validationFailure() == .invalidRequest)
+    #expect(VaultSearchRequest(project: "acme", query: "").validationFailure() == .invalidRequest)
+    #expect(VaultSearchRequest(
+        project: String(repeating: "é", count: 128),
+        query: "A"
+    ).validationFailure() == nil)
+    #expect(VaultSearchRequest(
+        project: String(repeating: "é", count: 129),
+        query: "A"
+    ).validationFailure() == .limitExceeded)
+    #expect(VaultSearchRequest(
+        project: "acme",
+        query: String(repeating: "é", count: 65)
+    ).validationFailure() == .limitExceeded)
+
+    let record = VaultSearchRecord(project: "acme", name: "SUPABASE_URL", kind: .env)
+    #expect(Set(Mirror(reflecting: record).children.compactMap(\.label)) == ["project", "name", "kindRaw"])
+    #expect(record.validationFailure() == nil)
+    #expect(VaultSearchRecord(project: "acme", name: "", kind: .env).validationFailure() == .invalidRequest)
+    #expect(VaultSearchRecord(
+        project: "acme",
+        name: String(repeating: "n", count: VaultWireLimits.identifierUTF8Bytes + 1),
+        kind: .env
+    ).validationFailure() == .limitExceeded)
+    #expect(VaultSearchRecord(project: "acme", name: "TOKEN", kindRaw: 99).validationFailure() == .invalidRequest)
+}
+
+@Test
+func searchWireRejectsMissingKeysAndInvalidContainers() throws {
+    let record = VaultSearchRecord(project: "acme", name: "SUPABASE_URL", kind: .env)
+    let reply = VaultSearchReply(status: .ok, records: [record], truncated: false)
+    let decodedReply = try #require(try NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultSearchReply.self,
+        from: archive(reply)
+    ))
+    #expect(decodedReply.validationFailure() == nil)
+    #expect(decodedReply.records.first?.name == "SUPABASE_URL")
+    #expect(VaultSearchReply(status: .denied, records: [record]).validationFailure() == .invalidRequest)
+    #expect(VaultSearchReply(status: .denied, truncated: true).validationFailure() == .invalidRequest)
+    let mutable = NSMutableArray()
+    mutable.add(record)
+    #expect(VaultSearchReply(
+        statusRaw: 0,
+        recordObjects: mutable,
+        truncated: false
+    ).validationFailure() == .invalidRequest)
+
+    let encodedRecord = try archive(record)
+    let missingKind = try removingArchiveKeys(["kind"], from: encodedRecord)
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(ofClass: VaultSearchRecord.self, from: missingKind)) == nil)
+    let encodedReply = try archive(reply)
+    for key in ["status", "truncated"] {
+        let missing = try removingArchiveKeys([key], from: encodedReply)
+        #expect((try? NSKeyedUnarchiver.unarchivedObject(ofClass: VaultSearchReply.self, from: missing)) == nil)
+    }
+
+    let interface = VaultWireInterface.make(role: .mcp)
+    let requestClasses = interface.classes(
+        for: #selector(VaultMCPServiceProtocol.search(_:reply:)),
+        argumentIndex: 0,
+        ofReply: false
+    )
+    #expect(includesClass(requestClasses, VaultSearchRequest.self))
+    #expect(!includesClass(requestClasses, VaultSetRequest.self))
+    let replyClasses = interface.classes(
+        for: #selector(VaultMCPServiceProtocol.search(_:reply:)),
+        argumentIndex: 0,
+        ofReply: true
+    )
+    #expect(includesClass(replyClasses, VaultSearchReply.self))
+    #expect(includesClass(replyClasses, VaultSearchRecord.self))
+    #expect(!includesClass(replyClasses, VaultMetadata.self))
+    #expect(!includesClass(replyClasses, VaultMutation.self))
+}
+
+@Test
+func excessiveSearchRepliesFailBeforeOrAfterDecoding() throws {
+    let records = (0...VaultWireLimits.searchResultCount).map {
+        VaultSearchRecord(project: "acme", name: "RECORD_\($0)", kind: .env)
+    }
+    let excessive = VaultSearchReply(status: .ok, records: records, truncated: true)
+    #expect(excessive.validationFailure() == .limitExceeded)
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultSearchReply.self,
+        from: archive(excessive)
+    )) == nil)
+}
+
 private func includesClass(_ classes: Set<AnyHashable>, _ type: AnyClass) -> Bool {
     classes.contains { value in
         guard let candidate = value.base as? AnyClass else { return false }

@@ -38,6 +38,7 @@ extension NSXPCConnection: XPCConnectionManaging {}
 
 public final class VaultBroker: @unchecked Sendable {
     let grants: ConnectionGrantStore
+    let metadataGrants: ConnectionMetadataGrantStore
     public let vault: SerializedVault
     public let approvals: GrantCoordinator
     private let clock: any VaultClock
@@ -52,7 +53,8 @@ public final class VaultBroker: @unchecked Sendable {
         self.clock = clock
         self.approvals = approvals
         grants = ConnectionGrantStore(clock: clock)
-        vault = SerializedVault(grants: grants)
+        metadataGrants = ConnectionMetadataGrantStore(clock: clock)
+        vault = SerializedVault(grants: grants, metadataGrants: metadataGrants)
     }
 
     func makeConnection(role: VaultConnectionRole = .cli) -> (VaultConnection, ConnectionSession) {
@@ -67,6 +69,7 @@ public final class VaultBroker: @unchecked Sendable {
         session.invalidate()
         approvals.cancel(session: session.id)
         grants.erase(session: session.id)
+        metadataGrants.erase(session: session.id)
         sessionLock.lock()
         sessions.removeValue(forKey: session.id)
         sessionLock.unlock()
@@ -103,8 +106,24 @@ public final class VaultBroker: @unchecked Sendable {
         try? clock.now()
     }
 
-    func injectGrant(session: ConnectionSession, project: String, key: String, expiresAt: UInt64) {
-        grants.grant(session: session.id, project: project, key: key, expiresAt: expiresAt)
+    func injectGrant(
+        session: ConnectionSession,
+        project: String,
+        key: String,
+        service: String? = nil,
+        expiresAt: UInt64
+    ) {
+        grants.grant(
+            session: session.id,
+            project: project,
+            key: key,
+            service: service,
+            expiresAt: expiresAt
+        )
+    }
+
+    func injectMetadataGrant(session: ConnectionSession, project: String, expiresAt: UInt64) {
+        metadataGrants.grant(session: session.id, project: project, expiresAt: expiresAt)
     }
 
     func requestGrant(
@@ -129,7 +148,96 @@ public final class VaultBroker: @unchecked Sendable {
             reply(VaultReply(status: snapshot.status))
             return
         }
-        approvals.waitForSubmission(session: session, request: request, epoch: snapshot.epoch, now: now, reply: reply)
+        approvals.waitForSubmission(
+            session: session,
+            capability: .credentialUse(project: request.project, key: request.key, service: nil),
+            epoch: snapshot.epoch,
+            now: now,
+            reply: reply
+        )
+        if !session.isActive { approvals.cancel(session: session.id) }
+    }
+
+    func requestMetadataGrant(
+        session: ConnectionSession,
+        project: String,
+        reply: @escaping (VaultReply) -> Void
+    ) {
+        guard session.isActive, session.role == .mcp else {
+            reply(VaultReply(status: .denied))
+            return
+        }
+        guard !project.isEmpty, project.utf8.count <= VaultWireLimits.searchProjectUTF8Bytes,
+              let now = now()
+        else {
+            reply(VaultReply(status: .denied))
+            return
+        }
+        let snapshot = vault.snapshot()
+        guard snapshot.status == .ok else {
+            reply(VaultReply(status: snapshot.status))
+            return
+        }
+        guard metadataGrants.decision(session: session.id, project: project, now: now) != .allowed else {
+            reply(VaultReply(status: .ok))
+            return
+        }
+        approvals.waitForSubmission(
+            session: session,
+            capability: .metadataSearch(project: project),
+            epoch: snapshot.epoch,
+            now: now,
+            reply: reply
+        )
+        if !session.isActive { approvals.cancel(session: session.id) }
+    }
+
+    func requestAgentGrant(
+        session: ConnectionSession,
+        service: String,
+        reply: @escaping (VaultReply) -> Void
+    ) {
+        guard session.isActive, session.role == .mcp else {
+            reply(VaultReply(status: .denied))
+            return
+        }
+        guard VaultAgentRequest(service: service, operation: "grant").validationFailure() == nil,
+              let now = now()
+        else {
+            reply(VaultReply(status: .denied))
+            return
+        }
+        let snapshot = vault.snapshot()
+        guard snapshot.status == .ok else {
+            reply(VaultReply(status: snapshot.status))
+            return
+        }
+        guard let binding = vault.agentBinding(service: service) else {
+            reply(VaultReply(status: .denied))
+            return
+        }
+        let decision = grants.decision(
+            session: session.id,
+            project: binding.project,
+            key: binding.record,
+            service: service,
+            now: now
+        )
+        guard decision != .allowed else {
+            reply(VaultReply(status: .ok))
+            return
+        }
+        approvals.waitForSubmission(
+            session: session,
+            capability: .credentialUse(
+                project: binding.project,
+                key: binding.record,
+                service: service
+            ),
+            epoch: snapshot.epoch,
+            now: now,
+            reply: reply
+        )
         if !session.isActive { approvals.cancel(session: session.id) }
     }
 
@@ -143,6 +251,7 @@ public final class VaultBroker: @unchecked Sendable {
 
     private func invalidateAuthorization() {
         grants.eraseAll()
+        metadataGrants.eraseAll()
     }
 }
 
@@ -215,6 +324,46 @@ final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceP
             return
         }
         reply(broker.vault.remove(session: session, project: request.project, key: request.key))
+    }
+
+    func search(_ request: VaultSearchRequest, reply: @escaping (VaultSearchReply) -> Void) {
+        guard allows([.mcp]) else {
+            reply(VaultSearchReply(status: .denied))
+            return
+        }
+        if let failure = request.validationFailure() {
+            reply(VaultSearchReply(status: failure))
+            return
+        }
+        reply(broker.vault.search(session: session, request: request))
+    }
+
+    func requestMetadataGrant(_ project: String, reply: @escaping (VaultReply) -> Void) {
+        guard allows([.mcp]) else {
+            reply(VaultReply(status: .denied))
+            return
+        }
+        guard !project.isEmpty else {
+            reply(VaultReply(status: .invalidRequest))
+            return
+        }
+        if project.utf8.count > VaultWireLimits.searchProjectUTF8Bytes {
+            reply(VaultReply(status: .limitExceeded))
+            return
+        }
+        broker.requestMetadataGrant(session: session, project: project, reply: reply)
+    }
+
+    func requestAgentGrant(_ service: String, reply: @escaping (VaultReply) -> Void) {
+        guard allows([.mcp]) else {
+            reply(VaultReply(status: .denied))
+            return
+        }
+        if let failure = VaultAgentRequest(service: service, operation: "grant").validationFailure() {
+            reply(VaultReply(status: failure))
+            return
+        }
+        broker.requestAgentGrant(session: session, service: service, reply: reply)
     }
 
     func agent(_ request: VaultAgentRequest, reply: @escaping (VaultAgentReply) -> Void) {

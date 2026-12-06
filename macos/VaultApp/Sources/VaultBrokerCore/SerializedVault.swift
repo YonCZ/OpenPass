@@ -157,6 +157,7 @@ public protocol VaultServing {
     func merge(_ envelope: Data, vaultID: UUID) throws -> Data
     func configureAgentAudit(url: URL) throws
     func configureGitHub(project: String, record: String) throws
+    func agentBinding(service: String) -> (project: String, record: String)?
     func agentRequest(
         service: String,
         operation: String,
@@ -171,6 +172,7 @@ public final class CoreVaultServing: VaultServing {
     private let openingRecipientID: UUID
     private let retainedRecipientIDs: [UUID]
     private let writeEnvelope: (Data) throws -> Void
+    private var agentBindings: [String: (project: String, record: String)] = [:]
 
     public convenience init(
         core: VaultCore,
@@ -302,6 +304,11 @@ public final class CoreVaultServing: VaultServing {
 
     public func configureGitHub(project: String, record: String) throws {
         try core.configureGitHub(project: project, record: record)
+        agentBindings["github"] = (project, record)
+    }
+
+    public func agentBinding(service: String) -> (project: String, record: String)? {
+        agentBindings[service]
     }
 
     public func agentRequest(
@@ -332,6 +339,7 @@ public final class SerializedVault: @unchecked Sendable {
 
     let executor = VaultCoreExecutor()
     private let grants: ConnectionGrantStore
+    private let metadataGrants: ConnectionMetadataGrantStore
     private let authorization: ScopedVaultAuthorization
     private var core: (any VaultServing)?
     private var state = State.locked
@@ -339,11 +347,12 @@ public final class SerializedVault: @unchecked Sendable {
 
     public convenience init(clock: any VaultClock = SystemVaultClock()) {
         let grants = ConnectionGrantStore(clock: clock)
-        self.init(grants: grants)
+        self.init(grants: grants, metadataGrants: ConnectionMetadataGrantStore(clock: clock))
     }
 
-    init(grants: ConnectionGrantStore) {
+    init(grants: ConnectionGrantStore, metadataGrants: ConnectionMetadataGrantStore) {
         self.grants = grants
+        self.metadataGrants = metadataGrants
         authorization = ScopedVaultAuthorization(grants: grants)
     }
 
@@ -411,22 +420,33 @@ public final class SerializedVault: @unchecked Sendable {
             let duration = request.duration.rawValue
             guard state == .ready,
                   session.isActive,
-                  session.role == .cli,
-                  request.role == .cli,
+                  session.role == request.capability.requiredRole,
+                  request.role == request.capability.requiredRole,
                   request.sessionID == session.id,
                   request.epoch == epoch,
                   now < request.deadline,
-                  now <= UInt64.max - duration
+                  now <= UInt64.max - duration,
+                  duration <= request.capability.maximumDuration.rawValue
             else { return state == .locked ? .locked : state == .reloadRequired ? .reloadRequired : .denied }
-            grants.grant(
-                session: session.id,
-                project: request.project,
-                key: request.key,
-                expiresAt: now + duration
-            )
-            guard session.isActive else {
-                grants.revoke(session: session.id, project: request.project, key: request.key)
-                return .denied
+            switch request.capability {
+            case .credentialUse(let project, let key, let service):
+                grants.grant(
+                    session: session.id,
+                    project: project,
+                    key: key,
+                    service: service,
+                    expiresAt: now + duration
+                )
+                guard session.isActive else {
+                    grants.revoke(session: session.id, project: project, key: key, service: service)
+                    return .denied
+                }
+            case .metadataSearch(let project):
+                metadataGrants.grant(session: session.id, project: project, expiresAt: now + duration)
+                guard session.isActive else {
+                    metadataGrants.revoke(session: session.id, project: project)
+                    return .denied
+                }
             }
             return .ok
         }
@@ -452,6 +472,55 @@ public final class SerializedVault: @unchecked Sendable {
         }
     }
 
+    func search(session: ConnectionSession, request: VaultSearchRequest) -> VaultSearchReply {
+        executor.sync { [self] in
+            guard let core = usableCore(session) else {
+                return VaultSearchReply(status: stateReply().status ?? .denied)
+            }
+            if let failure = request.validationFailure() { return VaultSearchReply(status: failure) }
+            guard metadataGrants.decision(
+                session: session.id,
+                project: request.project
+            ) == .allowed else { return VaultSearchReply(status: .denied) }
+            authorization.scopeToOwnerMetadataSearch(project: request.project)
+            defer { authorization.clearScope() }
+            do {
+                let listed = try core.listRecords(project: request.project)
+                var matches: [(name: String, kind: VaultWireSecretKind)] = []
+                for record in listed where record.project.contains(request.query) ||
+                    record.name.contains(request.query) {
+                    guard let kind = VaultWireSecretKind(rawValue: Int32(record.kind.rawValue)) else {
+                        return VaultSearchReply(status: .unavailable)
+                    }
+                    matches.append((record.name, kind))
+                    if matches.count == VaultWireLimits.searchResultCount + 1 { break }
+                }
+                matches.sort {
+                    $0.name == $1.name ? $0.kind.rawValue < $1.kind.rawValue : $0.name < $1.name
+                }
+                let truncated = matches.count > VaultWireLimits.searchResultCount
+                let records = matches.prefix(VaultWireLimits.searchResultCount).map {
+                    VaultSearchRecord(project: request.project, name: $0.name, kind: $0.kind)
+                }
+                guard session.isActive else { return VaultSearchReply(status: .denied) }
+                return VaultSearchReply(status: .ok, records: records, truncated: truncated)
+            } catch InputFailure.invalid {
+                return VaultSearchReply(status: .invalidRequest)
+            } catch InputFailure.limit {
+                return VaultSearchReply(status: .limitExceeded)
+            } catch {
+                return VaultSearchReply(status: Self.reply(for: error).status ?? .unavailable)
+            }
+        }
+    }
+
+    func agentBinding(service: String) -> (project: String, record: String)? {
+        executor.sync { [self] in
+            guard state == .ready, let core else { return nil }
+            return core.agentBinding(service: service)
+        }
+    }
+
     public func configureAgentAudit(url: URL) throws {
         try executor.sync { [self] in
             guard state == .ready, let core else { throw VaultCoreError.invalidBuffer }
@@ -471,7 +540,20 @@ public final class SerializedVault: @unchecked Sendable {
             guard let core = usableCore(session) else {
                 return VaultAgentReply(status: stateReply().status ?? .denied)
             }
-            authorization.scope(to: session.id)
+            guard let binding = core.agentBinding(service: request.service) else {
+                return VaultAgentReply(status: .denied)
+            }
+            switch grants.decision(
+                session: session.id,
+                project: binding.project,
+                key: binding.record,
+                service: request.service
+            ) {
+            case .allowed: break
+            case .grantExpired: return VaultAgentReply(status: .grantExpired)
+            case .projectDenied, .recordDenied: return VaultAgentReply(status: .denied)
+            }
+            authorization.scope(to: session.id, service: request.service)
             defer { authorization.clearScope() }
             do {
                 let body = try request.body.map {
