@@ -334,6 +334,11 @@ OpStatus op_core_browser_selected_login(
     void *context,
     OpSecretCallback callback);
 
+OpStatus op_core_configure_agent_audit(
+    OpCore *core,
+    const uint8_t *path,
+    size_t path_length);
+
 OpStatus op_core_register_github(
     OpCore *core,
     const uint8_t *project,

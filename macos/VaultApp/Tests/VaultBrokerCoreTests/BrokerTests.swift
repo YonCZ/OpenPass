@@ -120,6 +120,7 @@ private final class MockVault: VaultServing {
     private var records: [Record] = []
     private var revision: UInt64 = 0
     private var githubBinding: (project: String, record: String)?
+    private(set) var auditURL: URL?
     private(set) var commitCount = 0
     private(set) var agentCalls = 0
     private(set) var closed = false
@@ -274,6 +275,10 @@ private final class MockVault: VaultServing {
         if let failCommit { throw failCommit }
         commitCount += 1
         return envelope
+    }
+
+    func configureAgentAudit(url: URL) throws {
+        auditURL = url
     }
 
     func configureGitHub(project: String, record: String) throws {

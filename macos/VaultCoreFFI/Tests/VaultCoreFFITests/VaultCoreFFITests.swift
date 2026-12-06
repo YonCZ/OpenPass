@@ -4,6 +4,13 @@ import Foundation
 import Testing
 @testable import VaultCoreFFI
 
+private let ffiFixtureIsolationEnabled: Bool = {
+    guard let archive = ProcessInfo.processInfo.environment["OPENPASS_FFI_FIXTURE_ARCHIVE"] else {
+        return false
+    }
+    return (archive as NSString).isAbsolutePath
+}()
+
 private struct ByteRun: Decodable {
     let byte: UInt8
     let count: Int
@@ -251,6 +258,7 @@ private func statusMessage(_ status: OpStatus) -> String {
     case OP_STATUS_INVALID_STATE: "invalid state"
     case OP_STATUS_RECORD_NOT_FOUND: "record not found"
     case OP_STATUS_AGENT_DENIED: "agent operation denied"
+    case OP_STATUS_AGENT_AUDIT_FAILURE: "agent audit failure"
     case OP_STATUS_INVALID_ARGUMENT: "invalid argument"
     case OP_STATUS_LIMIT_EXCEEDED: "limit exceeded"
     case OP_STATUS_REENTRANT: "reentrant call"
@@ -643,8 +651,71 @@ func mergeFailuresPreserveSwiftCoreStateAndRegistryRejectsLostProviders() throws
 }
 
 @Test
+func persistentAgentAuditReloadsWithoutExposingEventsOrSecrets() throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("openpass-swift-audit-\(UUID().uuidString)")
+    let auditURL = directory.appendingPathComponent("owner").appendingPathComponent("agent.cbor")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let canary = "OPENPASS-SWIFT-AUDIT-CANARY-29ca64e1"
+
+    let first = try FixtureHost()
+    try first.core.configureAgentAudit(url: auditURL)
+    first.expectStatus(OP_STATUS_INVALID_STATE) {
+        try first.core.configureAgentAudit(url: auditURL)
+    }
+    try first.createVault()
+    _ = try first.core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: canary)
+    try first.core.configureGitHub(project: "acme", record: "TOKEN")
+    first.expectStatus(OP_STATUS_AGENT_DENIED) {
+        _ = try first.core.agentRequest(
+            service: "../../\(canary)",
+            operation: "issues.list",
+            arguments: [:],
+            body: nil
+        )
+    }
+    first.expectStatus(OP_STATUS_AGENT_DENIED) {
+        _ = try first.core.agentRequest(service: "github", operation: canary, arguments: [:], body: nil)
+    }
+    try first.core.close()
+    let initial = try Data(contentsOf: auditURL)
+    #expect(!initial.isEmpty)
+    #expect(!initial.contains(Data(canary.utf8)))
+
+    let second = try FixtureHost()
+    try second.core.configureAgentAudit(url: auditURL)
+    try second.createVault()
+    _ = try second.core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: canary)
+    try second.core.configureGitHub(project: "acme", record: "TOKEN")
+    second.expectStatus(OP_STATUS_AGENT_DENIED) {
+        _ = try second.core.agentRequest(
+            service: "missing",
+            operation: "issues.list",
+            arguments: [:],
+            body: nil
+        )
+    }
+    try second.core.close()
+    let persisted = try Data(contentsOf: auditURL)
+    #expect(persisted != initial)
+    #expect(!persisted.contains(Data(canary.utf8)))
+
+    let failed = try FixtureHost()
+    let fileURL = directory.appendingPathComponent("not-a-directory")
+    try Data().write(to: fileURL)
+    failed.expectStatus(OP_STATUS_AGENT_AUDIT_FAILURE) {
+        try failed.core.configureAgentAudit(url: fileURL.appendingPathComponent("audit.cbor"))
+    }
+}
+
+@Test(.enabled(if: ffiFixtureIsolationEnabled))
 func agentUsesFixtureTransportWithoutExposingSecretEcho() throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("openpass-swift-fixture-audit-\(UUID().uuidString)")
+    let auditURL = directory.appendingPathComponent("audit.cbor")
+    defer { try? FileManager.default.removeItem(at: directory) }
     let host = try FixtureHost()
+    try host.core.configureAgentAudit(url: auditURL)
     try host.createVault()
     let canary = "OPENPASS-AGENT-SWIFT-CANARY-29ca64e1"
     _ = try host.core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: canary)
@@ -696,6 +767,10 @@ func agentUsesFixtureTransportWithoutExposingSecretEcho() throws {
             body: nil
         )
     }
+    let audit = try Data(contentsOf: auditURL)
+    #expect(audit.contains(Data("service=github operation=issues.list method=GET outcome=success status=200".utf8)))
+    #expect(audit.contains(Data("service=unknown operation=UNKNOWN method=UNKNOWN outcome=denied status=none".utf8)))
+    #expect(!audit.contains(Data(canary.utf8)))
 }
 
 @Test

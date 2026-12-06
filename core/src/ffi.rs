@@ -16,7 +16,7 @@ use crate::agent::UreqTransport;
 use crate::agent::{self, AgentError, AgentGateway, ServiceSpec, TypedArguments};
 #[cfg(feature = "ffi-test-fixtures")]
 use crate::agent::{AgentRequest, Transport, TransportError, TransportResponse};
-use crate::audit::AuditLog;
+use crate::audit::{PersistentAuditLog, SharedAudit};
 use crate::browser::{self, MAX_BROWSER_CANDIDATES, MAX_BROWSER_ORIGIN_BYTES};
 use crate::crypto::{self, HybridMaterial};
 use crate::error::Error;
@@ -311,7 +311,7 @@ type CoreTransport = FixtureTransport;
 
 struct RegisteredAgent {
     service: ServiceSpec,
-    gateway: AgentGateway<CoreTransport>,
+    gateway: AgentGateway<CoreTransport, SharedAudit>,
 }
 
 #[cfg(feature = "ffi-test-fixtures")]
@@ -443,6 +443,9 @@ pub struct OpCallbacks {
 struct CoreState {
     records: Option<VaultRecords>,
     agents: BTreeMap<String, RegisteredAgent>,
+    audit: SharedAudit,
+    agent_activity: bool,
+    persistent_audit: bool,
     device_id: Uuid,
     callbacks: OpCallbacks,
 }
@@ -476,6 +479,9 @@ impl OpCore {
             state: CoreState {
                 records: None,
                 agents: BTreeMap::new(),
+                audit: SharedAudit::in_memory(),
+                agent_activity: false,
+                persistent_audit: false,
                 device_id,
                 callbacks,
             },
@@ -947,6 +953,15 @@ fn agent_status(error: AgentError) -> OpStatus {
         AgentError::RedirectRefused(_) => OpStatus::AgentRedirectRefused,
         AgentError::InvalidResponse => OpStatus::AgentInvalidResponse,
         AgentError::AuditFailure => OpStatus::AgentAuditFailure,
+    }
+}
+
+fn agent_audit_status(error: Error) -> OpStatus {
+    match error {
+        Error::InvalidStorageConfig => OpStatus::InvalidArgument,
+        Error::LimitExceeded => OpStatus::LimitExceeded,
+        Error::Malformed | Error::InvalidAuditChain => OpStatus::Malformed,
+        _ => OpStatus::AgentAuditFailure,
     }
 }
 
@@ -1767,6 +1782,29 @@ fn agent_text<'a>(
 
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_configure_agent_audit(
+    core: *mut OpCore,
+    path: *const u8,
+    path_length: usize,
+) -> i32 {
+    core_value(core, |core| {
+        if path_length > 4_096 {
+            return Err(OpStatus::LimitExceeded);
+        }
+        let path = agent_text(path, path_length, 4_096)?;
+        if core.persistent_audit || core.agent_activity || !core.agents.is_empty() {
+            return Err(OpStatus::InvalidState);
+        }
+        let sink = PersistentAuditLog::open_with_directories(path).map_err(agent_audit_status)?;
+        core.audit = SharedAudit::new(sink);
+        core.persistent_audit = true;
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_core_register_github(
     core: *mut OpCore,
     project: *const u8,
@@ -1782,11 +1820,16 @@ pub unsafe extern "C" fn op_core_register_github(
             return Err(OpStatus::InvalidState);
         }
         let registered = RegisteredAgent {
-            gateway: AgentGateway::new(CoreTransport::default(), core.device_id, AuditLog::new()),
+            gateway: AgentGateway::with_audit_sink(
+                CoreTransport::default(),
+                core.device_id,
+                core.audit.clone(),
+            ),
             service,
         };
         core.agents
             .insert(registered.service.name().to_owned(), registered);
+        core.agent_activity = true;
         Ok(OpStatus::Ok as i32)
     })
     .unwrap_or_else(|status| status as i32)
@@ -1861,6 +1904,13 @@ pub unsafe extern "C" fn op_core_agent_execute(
             {
                 return Err(OpStatus::InvalidArgument);
             }
+        }
+        core.agent_activity = true;
+        if !core.agents.contains_key(service) {
+            let now = map_result(trusted_now(core.callbacks))?;
+            let rejection =
+                agent::reject_unknown_service(&mut core.audit, core.device_id, service, now);
+            return Err(agent_status(rejection));
         }
         let registered = core.agents.get_mut(service).ok_or(OpStatus::AgentDenied)?;
         let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;

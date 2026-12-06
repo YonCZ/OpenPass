@@ -15,7 +15,7 @@ The service worker derives `origin` from `tabs.query`, not from page or popup in
 
 Rust parses both record URLs and the requested origin with `url` 2.5. Matching compares the canonical HTTPS scheme, host, and effective port. Paths, queries, and fragments do not affect matching. Default port 443 and an omitted port compare equal. Custom ports differ. HTTP, credentials, percent-encoded authorities, non-ASCII input authorities, trailing-dot hosts, and malformed URLs fail. ASCII punycode hosts are valid; browser URL parsing converts a Unicode active-tab hostname to punycode before the Rust check. Host prefix and suffix changes do not match.
 
-A native connection session holds at most one candidate set. Its ticket expires after 60 seconds and is consumed before Rust revalidates the selection. A later candidate request, lock, interruption, or invalidation clears it. Tickets and grants cannot cross connections or roles. The XPC services and signing checks are separate for `com.openpass.broker.cli`, `.mcp`, and `.native`.
+A native connection session holds at most one candidate set. Its ticket expires after 60 seconds and is consumed before Rust revalidates the selection. A later candidate request, lock, interruption, or invalidation clears it. Tickets and grants cannot cross connections or roles. The XPC services and signing checks are separate for `com.openpass.broker.cli`, `.mcp`, and `.native`. The native role has no agent execution, service configuration, audit path or audit event methods; those agent operations belong only to the MCP role and trusted host configuration.
 
 ## Build and install a signed host
 

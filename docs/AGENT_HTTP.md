@@ -103,7 +103,7 @@ The parser accepts valid UTF-8 only, rejects duplicate keys at every object dept
 
 Successful tool results contain `structuredContent.status` and `structuredContent.body`, plus the same sanitized body as MCP text content. No tool result contains response headers, grant details, project or record bindings, raw transport errors or audit values.
 
-The test transport is compiled only with the existing `ffi-test-fixtures` feature. It echoes request details to exercise typed execution and puts the injected credential in its fake response so the real scrubber must remove it. Production builds use `UreqTransport`. Tests also use authorization and XPC doubles and make no internet request.
+The test transport is compiled only with the existing `ffi-test-fixtures` feature and built under `target/ffi-fixtures`. It echoes request details to exercise typed execution and puts the injected credential in its fake response so the real scrubber must remove it. Swift tests select that archive only through an explicit absolute `OPENPASS_FFI_FIXTURE_ARCHIVE` path; otherwise the echo test skips. Production builds use `target/debug/libopenpass_core.a` and `UreqTransport`. Authorization and XPC doubles cover client mediation, and no test makes an internet request.
 
 ## Real transport and remaining boundaries
 

@@ -13,9 +13,9 @@ Implemented in `core`:
 - ChaCha20-Poly1305 payload encryption and the documented hybrid KEK combiner helper with published test vectors.
 - Atomic `vault.bin` storage with `fsync`, atomic rename and ten rotating backups outside the sync directory.
 - Offline `LVRC` v1 recovery archives with Argon2id passphrase wrapping, a one-writer HMAC-authenticated manifest, bounded import and atomic owner-only export. Recovery defaults and KDF ceilings are 65,536 KiB memory, three iterations and one lane; archives are limited to 8,454,668 bytes.
-- Hash-chained audit events with chain verification, tamper detection and an optional file-backed sink.
+- Hash-chained audit events with chain verification and tamper detection. Every service gateway in one core shares the same in-memory or persistent sink. Trusted C and Swift configuration reloads the persistent chain and preserves sequence continuity.
 - Exact project/key/TTL grants and secret scrubbing.
-- Grant-authorized typed outbound HTTPS with immutable service routes, strict origin and header validation, preflight audit capacity checks, encoded-secret scrubbing, zero redirects, bounded responses and sanitized errors. A read-only GitHub template and a ureq/rustls adapter are included.
+- Grant-authorized typed outbound HTTPS with immutable service routes, strict origin and header validation, preflight audit capacity checks, encoded-secret scrubbing, zero redirects, bounded responses and sanitized errors. A read-only GitHub template and a ureq/rustls adapter are included. C, Swift, role-scoped XPC and stdio MCP expose execution, while only the trusted host configures services and audit storage.
 - `zeroize`-backed secret values, redacted record debug output and a macOS core-dump limit helper.
 - Authenticated remote-envelope merge with deterministic records, retained-recipient sealing, two-revision validation and adoption only after successful advancement.
 - Opaque C handles with a fixed broker device identity, trusted authorization, clock, signing and revision callbacks.
@@ -56,19 +56,39 @@ docs/AGENT_HTTP.md     typed HTTP execution, validation, scrubbing and adapter l
 docs/THREAT_MODEL.md   implemented guarantees and boundaries
 ```
 
-## Tests
+## Build and test
 
-Run from the repository root:
+Run production tests and builds from the repository root with `OPENPASS_FFI_FIXTURE_ARCHIVE` unset:
 
 ```sh
 cargo fmt --all --check
 cargo test --workspace --all-targets
-cargo test -p openpass-core --all-targets --features ffi-test-fixtures
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p openpass-core --all-targets --features ffi-test-fixtures -- -D warnings
-cargo build -p openpass-core --features ffi-test-fixtures
+cargo build -p openpass-core
 swift test --package-path macos/VaultCoreFFI --arch arm64
 swift test --package-path macos/VaultApp --arch arm64
+swift build --package-path macos/VaultApp --arch arm64 --product vault
+swift build --package-path macos/VaultApp --arch arm64 --product VaultMCP
+swift build --package-path macos/VaultApp --arch arm64 --product VaultNativeHost
 node --test extension/tests/*.test.js
-cargo build -p openpass-core
+```
+
+The fixture echo transport and `op_core_test_*` symbols use a separate Cargo target directory. Set the absolute archive path only for the two Swift test commands. The echo test skips without it, and no test contacts `api.github.com`.
+
+```sh
+CARGO_TARGET_DIR=target/ffi-fixtures cargo test -p openpass-core --all-targets --features ffi-test-fixtures
+CARGO_TARGET_DIR=target/ffi-fixtures cargo clippy -p openpass-core --all-targets --features ffi-test-fixtures -- -D warnings
+CARGO_TARGET_DIR=target/ffi-fixtures cargo build -p openpass-core --features ffi-test-fixtures
+OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a" swift test --package-path macos/VaultCoreFFI --arch arm64
+OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a" swift test --package-path macos/VaultApp --arch arm64
+```
+
+Do not set the fixture variable for application builds. After an isolated test run, repeat the production build commands with the variable unset. This `nm` check prints nothing and fails if any final product contains a fixture symbol:
+
+```sh
+for product in vault VaultMCP VaultNativeHost; do
+  if nm -gU "macos/VaultApp/.build/arm64-apple-macosx/debug/$product" | grep 'op_core_test_'; then
+    exit 1
+  fi
+done
 ```
