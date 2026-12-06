@@ -745,7 +745,7 @@ func metadataGrantsClearOnLockReloadAndDisconnect() throws {
         role: .mcp
     )
     let connection = FakeConnection()
-    let session = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
+    _ = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
     let service = connection.exportedObject as! VaultConnection
     fixture.metadataGrant(session)
     #expect(search(service, query: "NONE").status == .ok)
@@ -878,7 +878,7 @@ func rolesExposeOnlyAssignedMethodsAndExactSigningRequirements() throws {
         #expect(!identity.requirement.contains("pid"))
         #expect(!identity.requirement.contains("path"))
         let connection = FakeConnection()
-        let session = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
+        _ = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
         #expect(session.role == role)
         #expect(connection.events.first == "requirement")
         #expect(connection.events.last == "activate")
@@ -1315,7 +1315,7 @@ func supabaseDisconnectErasesApprovedOperationAndApprovalReplay() throws {
         role: .mcp
     )
     let connection = FakeConnection()
-    let session = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
+    _ = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
     let service = connection.exportedObject as! VaultConnection
     let request = VaultAgentRequest(
         service: "supabase.acme",
@@ -1667,11 +1667,15 @@ private func acceptTestConnection(
     broker: VaultBroker,
     connection: FakeConnection
 ) throws -> ConnectionSession {
-    try #require(ConnectionAdmission(
+    guard let session = ConnectionAdmission(
         identity: identity,
         broker: broker,
         peerValidator: AcceptedTestPeer()
-    ).accept(connection))
+    ).accept(connection) else {
+        fatalError("Expected accepted test peer to create a session")
+    }
+    return session
+}
 
 @Test
 func transportAndAuditFailuresConsumeOperationApprovalExactlyOnce() throws {
@@ -1700,8 +1704,14 @@ func operationExpiryAndLockPreventExecutionWithoutTransport() throws {
     let (service, _) = fixture.broker.makeConnection(role: .mcp)
     let request = VaultAgentRequest(
         service: "github",
-        operation: "issues.list",
-        arguments: ["owner": "acme", "repo": "vault"]
+        method: "GET",
+        path: "/repos/acme/vault/issues",
+        headers: [
+            "accept": "application/vnd.github+json",
+            "authorization": "Bearer ${TOKEN}",
+            "user-agent": "openpass-agent",
+            "x-github-api-version": "2022-11-28"
+        ]
     )
     let expiredID = try approveAgent(fixture, service, request: request)
     fixture.clock.value = 160
