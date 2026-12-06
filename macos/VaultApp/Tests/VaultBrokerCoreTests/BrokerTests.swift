@@ -157,6 +157,7 @@ private final class MockVault: VaultServing {
         var metadata: VaultRecordMetadata
         var value: String
         var notes: String = ""
+        var deleted = false
     }
 
     private let authorization: any VaultAuthorization
@@ -274,7 +275,7 @@ private final class MockVault: VaultServing {
 
     func listRecords(project: String) throws -> [VaultRecordMetadata] {
         var output: [VaultRecordMetadata] = []
-        for record in records where record.metadata.project == project {
+        for record in records where record.metadata.project == project && !record.deleted {
             switch try authorization.authorize(
                 project: project,
                 name: record.metadata.name,
@@ -289,10 +290,37 @@ private final class MockVault: VaultServing {
     }
 
     func paletteMetadata() throws -> [VaultRecordMetadata] {
-        try records.filter { !$0.metadata.name.isEmpty }.map { record in
+        try records.filter { !$0.metadata.name.isEmpty && !$0.deleted }.map { record in
             try require(project: record.metadata.project, key: record.metadata.name)
             return record.metadata
         }
+    }
+
+    func installRecord(
+        project: String,
+        name: String,
+        kind: VaultSecretKind,
+        value: String,
+        url: String? = nil,
+        username: String? = nil,
+        notes: String = "",
+        deleted: Bool = false
+    ) {
+        records.append(Record(
+            metadata: VaultRecordMetadata(
+                id: UUID(),
+                project: project,
+                name: name,
+                kind: kind,
+                url: url,
+                username: username,
+                modified: 100,
+                revision: 0
+            ),
+            value: value,
+            notes: notes,
+            deleted: deleted
+        ))
     }
 
     func installLogin(
@@ -335,6 +363,11 @@ private final class MockVault: VaultServing {
 
     func configureGitHub(project: String, record: String) throws {
         githubBinding = (project, record)
+    }
+
+    func agentBinding(service: String) -> (project: String, record: String)? {
+        guard service == "github", let githubBinding else { return nil }
+        return githubBinding
     }
 
     func agentRequest(
@@ -407,8 +440,24 @@ private final class BrokerFixture {
         broker.makeConnection()
     }
 
-    func grant(_ session: ConnectionSession, project: String = "acme", key: String = "TOKEN", expiry: UInt64 = 200) {
-        broker.injectGrant(session: session, project: project, key: key, expiresAt: expiry)
+    func grant(
+        _ session: ConnectionSession,
+        project: String = "acme",
+        key: String = "TOKEN",
+        service: String? = nil,
+        expiry: UInt64 = 200
+    ) {
+        broker.injectGrant(
+            session: session,
+            project: project,
+            key: key,
+            service: service,
+            expiresAt: expiry
+        )
+    }
+
+    func metadataGrant(_ session: ConnectionSession, project: String = "acme", expiry: UInt64 = 200) {
+        broker.injectMetadataGrant(session: session, project: project, expiresAt: expiry)
     }
 }
 
@@ -438,6 +487,154 @@ private func removeRecord(
     key: String = "TOKEN"
 ) -> VaultReply {
     response { service.remove(VaultKeyRequest(project: project, key: key), reply: $0) }
+}
+
+private func search(
+    _ service: VaultConnection,
+    project: String = "acme",
+    query: String
+) -> VaultSearchReply {
+    response { service.search(VaultSearchRequest(project: project, query: query), reply: $0) }
+}
+
+@Test
+func searchIsLiteralSortedRedactedAndBounded() throws {
+    let fixture = try BrokerFixture()
+    let (service, session) = fixture.broker.makeConnection(role: .mcp)
+    let canary = "OPENPASS-SEARCH-VALUE-6c35db68"
+    for index in [33] + Array(0..<35) {
+        fixture.core.installRecord(
+            project: "acme",
+            name: String(format: "MATCH_%02d", index),
+            kind: index.isMultiple(of: 2) ? .env : .apiKey,
+            value: "\(canary)-\(index)",
+            url: "https://\(index).example.test",
+            username: "user\(index)@example.test",
+            notes: "private note \(index)"
+        )
+    }
+    fixture.core.installRecord(
+        project: "acme",
+        name: "MATCH_DELETED",
+        kind: .note,
+        value: canary,
+        deleted: true
+    )
+    fixture.core.installRecord(project: "acme", name: "match_LOWERCASE", kind: .env, value: canary)
+    fixture.core.installRecord(project: "other", name: "MATCH_OTHER", kind: .env, value: canary)
+
+    #expect(search(service, query: "MATCH").status == .denied)
+    fixture.metadataGrant(session)
+    let reply = search(service, query: "MATCH")
+    #expect(reply.status == .ok)
+    #expect(reply.records.count == 32)
+    #expect(reply.truncated)
+    #expect(reply.records.map(\.name) == (0..<32).map { String(format: "MATCH_%02d", $0) })
+    #expect(reply.records.allSatisfy { $0.project == "acme" })
+    #expect(!String(reflecting: reply).contains(canary))
+    #expect(!String(reflecting: reply).contains("example.test"))
+    #expect(!String(reflecting: reply).contains("private note"))
+    #expect(search(service, query: "match").records.map(\.name) == ["match_LOWERCASE"])
+    #expect(search(service, query: "MATCH.*").records.isEmpty)
+    let projectMatch = search(service, query: "acme")
+    #expect(projectMatch.records.count == 32)
+    #expect(projectMatch.truncated)
+    #expect(search(service, query: "").status == .invalidRequest)
+    #expect(search(service, project: "other", query: "MATCH").status == .denied)
+    #expect(search(service, project: "missing", query: "MATCH").status == .denied)
+}
+
+@Test
+func metadataApprovalCannotMutateOrAuthorizeTransportAndIsNotPromoted() throws {
+    let fixture = try BrokerFixture()
+    try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
+    fixture.core.installRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: "fixture value")
+    let (service, session) = fixture.broker.makeConnection(role: .mcp)
+    fixture.metadataGrant(session)
+    #expect(search(service, query: "TOKEN").records.map(\.name) == ["TOKEN"])
+    #expect(set(service, "replacement").status == .denied)
+    let agent = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: ["owner": "acme", "repo": "vault"]
+    )
+    #expect(response { service.agent(agent, reply: $0) }.status == .denied)
+    #expect(fixture.core.agentCalls == 0)
+
+    var grantReplies: [VaultReply] = []
+    service.requestAgentGrant("github") { grantReplies.append($0) }
+    let request = try #require(fixture.broker.approvals.pendingRequest)
+    #expect(request.capability == .credentialUse(project: "acme", key: "TOKEN", service: "github"))
+    #expect(fixture.broker.approveGrant(id: request.id, duration: .fiveMinutes) == .ok)
+    #expect(grantReplies.map(\.status) == [.ok])
+    #expect(response { service.agent(agent, reply: $0) }.status == .ok)
+    #expect(fixture.core.agentCalls == 1)
+    #expect(search(service, query: "TOKEN").status == .ok)
+}
+
+@Test
+func metadataApprovalIsBoundedSingleUseAndExpiresWithoutProjectDisclosure() throws {
+    let fixture = try BrokerFixture()
+    let (service, _) = fixture.broker.makeConnection(role: .mcp)
+    var replies: [VaultReply] = []
+    #expect(search(service, project: "missing", query: "NONE").status == .denied)
+    #expect(search(service, project: "acme", query: "NONE").status == .denied)
+
+    service.requestMetadataGrant("acme") { replies.append($0) }
+    let excessive = try #require(fixture.broker.approvals.pendingRequest)
+    #expect(excessive.capability == .metadataSearch(project: "acme"))
+    #expect(excessive.duration == .fiveMinutes)
+    #expect(excessive.deadline == 160)
+    #expect(fixture.broker.approveGrant(id: excessive.id, duration: .fifteenMinutes) == .denied)
+    #expect(replies.map(\.status) == [.denied])
+
+    service.requestMetadataGrant("acme") { replies.append($0) }
+    let request = try #require(fixture.broker.approvals.pendingRequest)
+    #expect(fixture.broker.approveGrant(id: request.id, duration: .fiveMinutes) == .ok)
+    #expect(fixture.broker.approveGrant(id: request.id, duration: .fiveMinutes) == .denied)
+    #expect(replies.map(\.status) == [.denied, .ok])
+    #expect(search(service, query: "NONE").status == .ok)
+    #expect(search(service, project: "missing", query: "NONE").status == .denied)
+    fixture.clock.value = 400
+    #expect(search(service, query: "NONE").status == .denied)
+    #expect(search(service, project: "missing", query: "NONE").status == .denied)
+}
+
+@Test
+func metadataGrantsClearOnLockReloadAndDisconnect() throws {
+    let fixture = try BrokerFixture()
+    let identity = try XPCClientIdentity(
+        teamID: "ABCDE12345",
+        bundleID: "com.openpass.mcp",
+        role: .mcp
+    )
+    let connection = FakeConnection()
+    let session = ConnectionAdmission(identity: identity, broker: fixture.broker).accept(connection)
+    let service = connection.exportedObject as! VaultConnection
+    fixture.metadataGrant(session)
+    #expect(search(service, query: "NONE").status == .ok)
+    connection.interruptionHandler?()
+    #expect(search(service, query: "NONE").status == .denied)
+
+    let (reloaded, reloadedSession) = fixture.broker.makeConnection(role: .mcp)
+    fixture.metadataGrant(reloadedSession)
+    _ = fixture.broker.lock()
+    #expect(search(reloaded, query: "NONE").status == .locked)
+    try fixture.load()
+    #expect(search(reloaded, query: "NONE").status == .denied)
+}
+
+@Test
+func configuredCredentialGrantSkipsDuplicateAgentApproval() throws {
+    let fixture = try BrokerFixture()
+    try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
+    let (service, session) = fixture.broker.makeConnection(role: .mcp)
+    fixture.grant(session, service: "github")
+    let reply = response { service.requestAgentGrant("github", reply: $0) }
+    #expect(reply.status == .ok)
+    #expect(fixture.broker.approvals.pendingRequest == nil)
+    fixture.metadataGrant(session)
+    #expect(search(service, query: "TOKEN").status == .ok)
 }
 
 @Test
@@ -764,7 +961,7 @@ func agentUsesSessionGrantAndRejectsInvalidRoutesWithoutTransport() throws {
     #expect(response { service.agent(request, reply: $0) }.status == .denied)
     #expect(fixture.core.agentCalls == 0)
 
-    fixture.grant(session, expiry: 200)
+    fixture.grant(session, service: "github", expiry: 200)
     fixture.clock.value = 200
     #expect(response { service.agent(request, reply: $0) }.status == .grantExpired)
     #expect(fixture.core.agentCalls == 0)

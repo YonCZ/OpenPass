@@ -91,7 +91,9 @@ final class MCPServer {
             guard params == nil || params?.isEmptyObject == true else {
                 return .textResponse(id: id, code: -32602, message: "Invalid params")
             }
-            return .result(id: id, result: .object([("tools", .array([toolDefinition()]))]))
+            return .result(id: id, result: .object([
+                ("tools", .array([httpToolDefinition(), searchToolDefinition()])),
+            ]))
         case "tools/call":
             return callTool(id: id, params: params)
         default:
@@ -127,7 +129,7 @@ final class MCPServer {
         return version
     }
 
-    private func toolDefinition() -> MCPJSON {
+    private func httpToolDefinition() -> MCPJSON {
         .object([
             ("name", .string("http_request")),
             ("description", .string("Execute a grant-authorized typed service operation")),
@@ -148,17 +150,49 @@ final class MCPServer {
         ])
     }
 
+    private func searchToolDefinition() -> MCPJSON {
+        .object([
+            ("name", .string("vault_search")),
+            ("description", .string("Find record metadata without returning credentials")),
+            ("inputSchema", .object([
+                ("type", .string("object")),
+                ("properties", .object([
+                    ("project", .object([
+                        ("type", .string("string")),
+                        ("minLength", .number("1")),
+                        ("maxLength", .number("256")),
+                    ])),
+                    ("query", .object([
+                        ("type", .string("string")),
+                        ("minLength", .number("1")),
+                        ("maxLength", .number("128")),
+                    ])),
+                ])),
+                ("required", .array([.string("project"), .string("query")])),
+                ("additionalProperties", .bool(false)),
+            ])),
+        ])
+    }
+
     private func callTool(id: MCPJSON, params: MCPJSON?) -> MCPJSON {
         guard let params,
               params.hasExactFields(allowed: ["name", "arguments"], required: ["name", "arguments"]),
-              params.field("name") == .string("http_request"),
-              let arguments = params.field("arguments"),
-              arguments.hasExactFields(
-                  allowed: ["service", "operation", "arguments", "body"],
-                  required: ["service", "operation"]
-              ),
-              let service = arguments.field("service")?.string,
-              let operation = arguments.field("operation")?.string
+              let name = params.field("name")?.string,
+              let arguments = params.field("arguments")
+        else { return .textResponse(id: id, code: -32602, message: "Invalid params") }
+        switch name {
+        case "http_request": return callHTTP(id: id, arguments: arguments)
+        case "vault_search": return callSearch(id: id, arguments: arguments)
+        default: return .textResponse(id: id, code: -32602, message: "Invalid params")
+        }
+    }
+
+    private func callHTTP(id: MCPJSON, arguments: MCPJSON) -> MCPJSON {
+        guard arguments.hasExactFields(
+            allowed: ["service", "operation", "arguments", "body"],
+            required: ["service", "operation"]
+        ), let service = arguments.field("service")?.string,
+            let operation = arguments.field("operation")?.string
         else { return .textResponse(id: id, code: -32602, message: "Invalid params") }
         var typedArguments: [String: String] = [:]
         if let pairs = arguments.field("arguments") {
@@ -209,6 +243,45 @@ final class MCPServer {
             ])),
             ("isError", .bool(false)),
         ]))
+    }
+
+    private func callSearch(id: MCPJSON, arguments: MCPJSON) -> MCPJSON {
+        guard arguments.hasExactFields(allowed: ["project", "query"], required: ["project", "query"]),
+              let project = arguments.field("project")?.string,
+              let query = arguments.field("query")?.string,
+              !project.isEmpty,
+              project.utf8.count <= VaultWireLimits.searchProjectUTF8Bytes,
+              !query.isEmpty,
+              query.utf8.count <= VaultWireLimits.searchQueryUTF8Bytes
+        else { return .textResponse(id: id, code: -32602, message: "Invalid params") }
+        let reply = client.search(project: project, query: query)
+        guard reply.status == .ok, reply.validationFailure() == nil else {
+            return .textResponse(id: id, code: -32603, message: "Search failed")
+        }
+        let records = reply.records.map { record in
+            MCPJSON.object([
+                ("project", .string(record.project)),
+                ("name", .string(record.name)),
+                ("kind", .string(searchKind(record.kind))),
+            ])
+        }
+        return .result(id: id, result: .object([
+            ("structuredContent", .object([
+                ("records", .array(records)),
+                ("truncated", .bool(reply.truncated)),
+            ])),
+            ("isError", .bool(false)),
+        ]))
+    }
+
+    private func searchKind(_ kind: VaultWireSecretKind?) -> String {
+        switch kind {
+        case .env: "env"
+        case .apiKey: "apiKey"
+        case .login: "login"
+        case .note: "note"
+        case nil: "invalid"
+        }
     }
 
     private func validText(_ value: String, maximum: Int) -> Bool {

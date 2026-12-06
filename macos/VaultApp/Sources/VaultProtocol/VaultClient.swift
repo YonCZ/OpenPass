@@ -5,6 +5,7 @@ public protocol VaultRemote: AnyObject {
     func lock() -> VaultReply
     func set(project: String, key: String, value: Data) -> VaultReply
     func remove(project: String, key: String) -> VaultReply
+    func search(project: String, query: String) -> VaultSearchReply
     func agent(
         service: String,
         operation: String,
@@ -101,6 +102,22 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
         }
     }
 
+    public func search(project: String, query: String) -> VaultSearchReply {
+        let request = VaultSearchRequest(project: project, query: query)
+        let operation = {
+            self.perform { proxy, complete in
+                (proxy as? any VaultMCPServiceProtocol)?.search(request, reply: complete)
+            } ?? VaultSearchReply(status: .unavailable)
+        }
+        let first = operation()
+        guard role == .mcp, first.status == .denied || first.status == .grantExpired else { return first }
+        let grant = perform { proxy, complete in
+            (proxy as? any VaultMCPServiceProtocol)?.requestMetadataGrant(project, reply: complete)
+        } ?? VaultReply(status: .unavailable)
+        guard grant.status == .ok else { return VaultSearchReply(status: grant.status ?? .denied) }
+        return operation()
+    }
+
     public func agent(
         service: String,
         operation: String,
@@ -113,9 +130,18 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
             arguments: arguments,
             body: body.map { Data($0.utf8) }
         )
-        return perform { proxy, complete in
-            (proxy as? any VaultMCPServiceProtocol)?.agent(request, reply: complete)
-        } ?? VaultAgentReply(status: .unavailable)
+        let execute = {
+            self.perform { proxy, complete in
+                (proxy as? any VaultMCPServiceProtocol)?.agent(request, reply: complete)
+            } ?? VaultAgentReply(status: .unavailable)
+        }
+        let first = execute()
+        guard role == .mcp, first.status == .denied || first.status == .grantExpired else { return first }
+        let grant = perform { proxy, complete in
+            (proxy as? any VaultMCPServiceProtocol)?.requestAgentGrant(service, reply: complete)
+        } ?? VaultReply(status: .unavailable)
+        guard grant.status == .ok else { return VaultAgentReply(status: grant.status ?? .denied) }
+        return execute()
     }
 
     private func performWithGrant(
@@ -165,6 +191,12 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
     private func perform(
         _ operation: (Any, @escaping (VaultAgentReply) -> Void) -> Void
     ) -> VaultAgentReply? {
+        perform(operation) { $0.validationFailure() == nil }
+    }
+
+    private func perform(
+        _ operation: (Any, @escaping (VaultSearchReply) -> Void) -> Void
+    ) -> VaultSearchReply? {
         perform(operation) { $0.validationFailure() == nil }
     }
 

@@ -10,6 +10,9 @@ public enum VaultWireLimits {
     public static let agentArgumentNameUTF8Bytes = 64
     public static let agentArgumentValueUTF8Bytes = 1_024
     public static let agentBodyBytes = 64 * 1_024
+    public static let searchProjectUTF8Bytes = 256
+    public static let searchQueryUTF8Bytes = 128
+    public static let searchResultCount = 32
 }
 
 @objc(VaultWireStatus)
@@ -527,6 +530,9 @@ public protocol VaultCLIServiceProtocol {
 public protocol VaultMCPServiceProtocol {
     func status(reply: @escaping (VaultReply) -> Void)
     func lock(reply: @escaping (VaultReply) -> Void)
+    func search(_ request: VaultSearchRequest, reply: @escaping (VaultSearchReply) -> Void)
+    func requestMetadataGrant(_ project: String, reply: @escaping (VaultReply) -> Void)
+    func requestAgentGrant(_ service: String, reply: @escaping (VaultReply) -> Void)
     func agent(_ request: VaultAgentRequest, reply: @escaping (VaultAgentReply) -> Void)
 }
 
@@ -586,6 +592,32 @@ public enum VaultWireInterface {
             #selector(VaultMCPServiceProtocol.status(reply:)),
             #selector(VaultMCPServiceProtocol.lock(reply:))
         ] {
+            interface.setClasses(vaultReplyClasses(), for: selector, argumentIndex: 0, ofReply: true)
+        }
+        interface.setClasses(
+            wireClasses([VaultSearchRequest.self, NSString.self]),
+            for: #selector(VaultMCPServiceProtocol.search(_:reply:)),
+            argumentIndex: 0,
+            ofReply: false
+        )
+        interface.setClasses(
+            wireClasses([
+                VaultSearchReply.self, VaultSearchRecord.self, NSArray.self, NSString.self
+            ]),
+            for: #selector(VaultMCPServiceProtocol.search(_:reply:)),
+            argumentIndex: 0,
+            ofReply: true
+        )
+        for selector in [
+            #selector(VaultMCPServiceProtocol.requestMetadataGrant(_:reply:)),
+            #selector(VaultMCPServiceProtocol.requestAgentGrant(_:reply:))
+        ] {
+            interface.setClasses(
+                wireClasses([NSString.self]),
+                for: selector,
+                argumentIndex: 0,
+                ofReply: false
+            )
             interface.setClasses(vaultReplyClasses(), for: selector, argumentIndex: 0, ofReply: true)
         }
         interface.setClasses(

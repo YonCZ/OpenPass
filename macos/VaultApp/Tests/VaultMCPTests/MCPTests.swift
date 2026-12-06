@@ -6,12 +6,19 @@ import VaultProtocol
 private final class MCPRemote: VaultRemote {
     var calls = 0
     var reply = VaultAgentReply(status: .ok, httpStatus: 200, body: "sanitized [REDACTED]")
+    var searchReply = VaultSearchReply(status: .ok)
     var requests: [VaultAgentRequest] = []
+    var searchRequests: [VaultSearchRequest] = []
 
     func status() -> VaultReply { VaultReply(status: .ok) }
     func lock() -> VaultReply { VaultReply(status: .ok) }
     func set(project: String, key: String, value: Data) -> VaultReply { VaultReply(status: .ok) }
     func remove(project: String, key: String) -> VaultReply { VaultReply(status: .ok) }
+
+    func search(project: String, query: String) -> VaultSearchReply {
+        searchRequests.append(VaultSearchRequest(project: project, query: query))
+        return searchReply
+    }
 
     func agent(
         service: String,
@@ -54,6 +61,10 @@ private func call(id: Int = 2, body: String? = nil, extra: String = "") -> Strin
     return "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"tools/call\",\"params\":{\"name\":\"http_request\",\"arguments\":{\"service\":\"github\",\"operation\":\"issues.list\",\"arguments\":{\"owner\":\"acme\",\"repo\":\"vault\"}\(bodyField)\(extraField)}}}\n"
 }
 
+private func searchCall(id: Int = 2, project: String = "acme", query: String = "SUPABASE") -> String {
+    "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"tools/call\",\"params\":{\"name\":\"vault_search\",\"arguments\":{\"project\":\"\(project)\",\"query\":\"\(query)\"}}}\n"
+}
+
 private func object(_ data: Data) throws -> [String: Any] {
     try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
 }
@@ -68,8 +79,9 @@ func initializationListAndConsecutiveCallsUseOnlyTypedTool() throws {
     let listed = try object(responses[0])
     let result = try #require(listed["result"] as? [String: Any])
     let tools = try #require(result["tools"] as? [[String: Any]])
-    #expect(tools.count == 1)
+    #expect(tools.count == 2)
     #expect(tools[0]["name"] as? String == "http_request")
+    #expect(tools[1]["name"] as? String == "vault_search")
     let completed = try object(responses[1])
     let completedResult = try #require(completed["result"] as? [String: Any])
     let structured = try #require(completedResult["structuredContent"] as? [String: Any])
@@ -167,6 +179,72 @@ func invalidFieldsServicesOperationsAndArgumentTypesAreRejectedBeforeClient() th
         #expect(!String(decoding: response, as: UTF8.self).contains(canary))
     }
     #expect(remote.calls == 0)
+}
+
+@Test
+func searchReturnsOnlyRedactedMetadataWithExactKeys() throws {
+    let remote = MCPRemote()
+    remote.searchReply = VaultSearchReply(status: .ok, records: [
+        VaultSearchRecord(project: "acme", name: "SUPABASE_URL", kind: .env),
+        VaultSearchRecord(project: "acme", name: "SUPABASE_KEY", kind: .apiKey),
+    ], truncated: true)
+    let server = initialized(remote)
+    let responses = server.process(text(searchCall(query: "SUPA.*")))
+    #expect(responses.count == 1)
+    let response = try object(responses[0])
+    let result = try #require(response["result"] as? [String: Any])
+    let structured = try #require(result["structuredContent"] as? [String: Any])
+    #expect(Set(structured.keys) == ["records", "truncated"])
+    #expect(structured["truncated"] as? Bool == true)
+    let records = try #require(structured["records"] as? [[String: Any]])
+    #expect(records.count == 2)
+    #expect(records.allSatisfy { Set($0.keys) == ["project", "name", "kind"] })
+    #expect(records[0]["project"] as? String == "acme")
+    #expect(records[0]["name"] as? String == "SUPABASE_URL")
+    #expect(records[0]["kind"] as? String == "env")
+    #expect(records[1]["kind"] as? String == "apiKey")
+    #expect(remote.searchRequests.map(\.query) == ["SUPA.*"])
+    #expect(remote.calls == 0)
+    let canary = "OPENPASS-SEARCH-MCP-VALUE-6c35db68"
+    #expect(!String(decoding: responses[0], as: UTF8.self).contains(canary))
+}
+
+@Test
+func searchRejectsUnknownDuplicateAndOversizedFieldsBeforeClient() throws {
+    let remote = MCPRemote()
+    let server = initialized(remote)
+    let canary = "OPENPASS-SEARCH-MCP-VALUE-6c35db68"
+    let requests = [
+        searchCall().replacingOccurrences(of: "\"query\":\"SUPABASE\"", with: "\"query\":\"SUPABASE\",\"query\":\"\(canary)\""),
+        searchCall().replacingOccurrences(of: "\"query\":\"SUPABASE\"", with: "\"query\":\"SUPABASE\",\"value\":\"\(canary)\""),
+        searchCall().replacingOccurrences(of: "\"query\":\"SUPABASE\"", with: "\"value\":\"SUPABASE\""),
+        searchCall(query: ""),
+        searchCall(project: ""),
+        searchCall(project: String(repeating: "é", count: 129)),
+        searchCall(query: String(repeating: "é", count: 65)),
+        searchCall().replacingOccurrences(of: "\"query\":\"SUPABASE\"", with: "\"query\":7"),
+    ]
+    for request in requests {
+        let responses = server.process(text(request))
+        #expect(responses.count == 1)
+        let response = try #require(responses.first)
+        #expect(try object(response)["error"] != nil)
+        #expect(!String(decoding: response, as: UTF8.self).contains(canary))
+    }
+    #expect(remote.searchRequests.isEmpty)
+    #expect(remote.calls == 0)
+}
+
+@Test
+func searchFailuresHaveFixedErrorsWithoutInputEcho() throws {
+    let remote = MCPRemote()
+    remote.searchReply = VaultSearchReply(status: .denied)
+    let server = initialized(remote)
+    let canary = "OPENPASS-SEARCH-MCP-VALUE-6c35db68"
+    let responses = server.process(text(searchCall(project: canary, query: canary)))
+    #expect(responses.count == 1)
+    #expect(try object(responses[0])["error"] != nil)
+    #expect(!String(decoding: responses[0], as: UTF8.self).contains(canary))
 }
 
 @Test

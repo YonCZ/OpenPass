@@ -37,6 +37,7 @@ final class ConnectionGrantStore: @unchecked Sendable {
     struct Grant {
         let project: String
         let key: String
+        let service: String?
         let expiresAt: UInt64
     }
 
@@ -48,16 +49,22 @@ final class ConnectionGrantStore: @unchecked Sendable {
         self.clock = clock
     }
 
-    func grant(session: UUID, project: String, key: String, expiresAt: UInt64) {
+    func grant(session: UUID, project: String, key: String, service: String? = nil, expiresAt: UInt64) {
         lock.lock()
-        grants[session, default: []].removeAll { $0.project == project && $0.key == key }
-        grants[session, default: []].append(Grant(project: project, key: key, expiresAt: expiresAt))
+        grants[session, default: []].removeAll {
+            $0.project == project && $0.key == key && $0.service == service
+        }
+        grants[session, default: []].append(
+            Grant(project: project, key: key, service: service, expiresAt: expiresAt)
+        )
         lock.unlock()
     }
 
-    func revoke(session: UUID, project: String, key: String) {
+    func revoke(session: UUID, project: String, key: String, service: String? = nil) {
         lock.lock()
-        grants[session]?.removeAll { $0.project == project && $0.key == key }
+        grants[session]?.removeAll {
+            $0.project == project && $0.key == key && $0.service == service
+        }
         lock.unlock()
     }
 
@@ -73,25 +80,90 @@ final class ConnectionGrantStore: @unchecked Sendable {
         lock.unlock()
     }
 
-    func decision(session: UUID, project: String, key: String) -> VaultAuthorizationDecision {
+    func decision(
+        session: UUID,
+        project: String,
+        key: String,
+        service: String? = nil
+    ) -> VaultAuthorizationDecision {
         guard let now = try? clock.now() else { return .recordDenied }
-        return decision(session: session, project: project, key: key, now: now)
+        return decision(session: session, project: project, key: key, service: service, now: now)
     }
 
-    func decision(session: UUID, project: String, key: String, now: UInt64) -> VaultAuthorizationDecision {
+    func decision(
+        session: UUID,
+        project: String,
+        key: String,
+        service: String? = nil,
+        now: UInt64
+    ) -> VaultAuthorizationDecision {
         lock.lock()
-        let candidates = grants[session]?.filter { $0.project == project && $0.key == key } ?? []
+        let candidates = grants[session]?.filter {
+            $0.project == project && $0.key == key && $0.service == service
+        } ?? []
         lock.unlock()
         guard !candidates.isEmpty else { return .recordDenied }
         return candidates.contains { now < $0.expiresAt } ? .allowed : .grantExpired
     }
+}
 
+final class ConnectionMetadataGrantStore: @unchecked Sendable {
+    struct Grant {
+        let project: String
+        let expiresAt: UInt64
+    }
+
+    private let lock = NSLock()
+    private let clock: any VaultClock
+    private var grants: [UUID: [Grant]] = [:]
+
+    init(clock: any VaultClock) {
+        self.clock = clock
+    }
+
+    func grant(session: UUID, project: String, expiresAt: UInt64) {
+        lock.lock()
+        grants[session, default: []].removeAll { $0.project == project }
+        grants[session, default: []].append(Grant(project: project, expiresAt: expiresAt))
+        lock.unlock()
+    }
+
+    func revoke(session: UUID, project: String) {
+        lock.lock()
+        grants[session]?.removeAll { $0.project == project }
+        lock.unlock()
+    }
+
+    func erase(session: UUID) {
+        lock.lock()
+        grants.removeValue(forKey: session)
+        lock.unlock()
+    }
+
+    func eraseAll() {
+        lock.lock()
+        grants.removeAll()
+        lock.unlock()
+    }
+
+    func decision(session: UUID, project: String) -> VaultAuthorizationDecision {
+        guard let now = try? clock.now() else { return .recordDenied }
+        return decision(session: session, project: project, now: now)
+    }
+
+    func decision(session: UUID, project: String, now: UInt64) -> VaultAuthorizationDecision {
+        lock.lock()
+        let granted = grants[session]?.contains { $0.project == project && now < $0.expiresAt } ?? false
+        lock.unlock()
+        return granted ? .allowed : .recordDenied
+    }
 }
 
 final class ScopedVaultAuthorization: VaultAuthorization, @unchecked Sendable {
     private enum Scope {
-        case client(UUID)
+        case client(UUID, String?)
         case ownerPalette
+        case ownerMetadataSearch(String)
     }
 
     private let grants: ConnectionGrantStore
@@ -101,14 +173,19 @@ final class ScopedVaultAuthorization: VaultAuthorization, @unchecked Sendable {
         self.grants = grants
     }
 
-    func scope(to session: UUID) {
+    func scope(to session: UUID, service: String? = nil) {
         precondition(activeScope == nil)
-        activeScope = .client(session)
+        activeScope = .client(session, service)
     }
 
     func scopeToOwnerPalette() {
         precondition(activeScope == nil)
         activeScope = .ownerPalette
+    }
+
+    func scopeToOwnerMetadataSearch(project: String) {
+        precondition(activeScope == nil)
+        activeScope = .ownerMetadataSearch(project)
     }
 
     func clearScope() {
@@ -117,10 +194,12 @@ final class ScopedVaultAuthorization: VaultAuthorization, @unchecked Sendable {
 
     func authorize(project: String, name: String, now: UInt64) throws -> VaultAuthorizationDecision {
         switch activeScope {
-        case .client(let session):
-            grants.decision(session: session, project: project, key: name, now: now)
+        case .client(let session, let service):
+            grants.decision(session: session, project: project, key: name, service: service, now: now)
         case .ownerPalette:
             .allowed
+        case .ownerMetadataSearch(let approvedProject):
+            project == approvedProject ? .allowed : .recordDenied
         case nil:
             .recordDenied
         }
