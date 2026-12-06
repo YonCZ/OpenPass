@@ -30,23 +30,40 @@ public final class MainClipboardScheduler: ClipboardScheduling {
     }
 }
 
-public final class SystemClipboardStore: ClipboardStore {
-    private let pasteboard: NSPasteboard
+protocol SystemPasteboard: AnyObject {
+    var changeCount: Int { get }
+    @discardableResult func clearContents() -> Int
+    func setString(_ string: String, forType type: NSPasteboard.PasteboardType) -> Bool
+    func setData(_ data: Data?, forType type: NSPasteboard.PasteboardType) -> Bool
+}
 
-    public init() {
-        pasteboard = .general
+extension NSPasteboard: SystemPasteboard {}
+
+public final class SystemClipboardStore: ClipboardStore {
+    private let pasteboard: any SystemPasteboard
+
+    public convenience init() {
+        self.init(pasteboard: NSPasteboard.general)
+    }
+
+    init(pasteboard: any SystemPasteboard) {
+        self.pasteboard = pasteboard
     }
 
     public var changeCount: Int { pasteboard.changeCount }
 
     public func write(secret: String, concealedType: String) -> Bool {
-        pasteboard.clearContents()
+        _ = pasteboard.clearContents()
         guard pasteboard.setString(secret, forType: .string) else { return false }
-        return pasteboard.setData(Data([1]), forType: NSPasteboard.PasteboardType(concealedType))
+        guard pasteboard.setData(Data([1]), forType: NSPasteboard.PasteboardType(concealedType)) else {
+            _ = pasteboard.clearContents()
+            return false
+        }
+        return true
     }
 
     public func clear() {
-        pasteboard.clearContents()
+        _ = pasteboard.clearContents()
     }
 }
 
