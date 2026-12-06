@@ -10,6 +10,7 @@ pub mod ffi;
 pub mod format;
 pub mod merge;
 pub mod model;
+pub mod pairing;
 pub mod policy;
 pub mod records;
 pub mod recovery;

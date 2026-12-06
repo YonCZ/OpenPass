@@ -58,6 +58,18 @@ pub enum Error {
     InvalidDeviceKeys,
     #[error("device is not registered")]
     DeviceNotFound,
+    #[error("invalid device or pairing identity")]
+    InvalidDeviceIdentity,
+    #[error("invalid pairing request")]
+    InvalidPairingRequest,
+    #[error("another pairing request is already pending")]
+    PairingAlreadyPending,
+    #[error("pairing request is not pending")]
+    PairingRequestNotFound,
+    #[error("pairing request identifier does not match")]
+    PairingRequestMismatch,
+    #[error("pairing request has expired")]
+    PairingExpired,
     #[error("invalid storage configuration")]
     InvalidStorageConfig,
     #[error("storage failure: {0}")]
