@@ -13,6 +13,7 @@ swift test --package-path macos/VaultApp --arch arm64
 swift build --package-path macos/VaultApp --arch arm64 --product vault
 swift build --package-path macos/VaultApp --arch arm64 --product VaultMCP
 swift build --package-path macos/VaultApp --arch arm64 --product OpenPass
+swift build --package-path macos/VaultApp --arch arm64 --product VaultProvisioning
 ```
 
 Those commands use `target/debug/libopenpass_core.a`. Run the isolated fixture suite separately:
@@ -41,7 +42,7 @@ macos/VaultApp/.build/arm64-apple-macosx/debug/VaultMCP
 macos/VaultApp/.build/arm64-apple-macosx/debug/OpenPass
 ```
 
-`VaultProtocolTests` exercise secure coding, interface class allowlists, invalid enums, invalid UTF-8, class substitution, size limits, and persistent-client ownership. `VaultBrokerCoreTests` use an authorization-aware serving double and real `VaultCore` instances with test providers. They cover grants, reconnects, authorization scoping, agent execution, retained-recipient commit and merge, durable failures, and repeated dedicated-thread core lifecycles. `VaultCLITests` use nonterminal rejection doubles and pseudo-terminals without an interactive prompt. `VaultMCPTests` use an in-memory client double and offline JSON frames. Only the echo-transport test requires the explicitly selected fixture archive; the production suites use `UreqTransport` and never call `api.github.com`.
+`VaultProtocolTests` exercise secure coding, interface class allowlists, invalid enums, invalid UTF-8, class substitution, size limits, and persistent-client ownership. `VaultBrokerCoreTests` use an authorization-aware serving double and real `VaultCore` instances with test providers. They cover grants, reconnects, authorization scoping, agent execution, retained-recipient commit and merge, durable failures, and repeated dedicated-thread core lifecycles. `VaultCLITests` use nonterminal rejection doubles and pseudo-terminals without an interactive prompt. `VaultMCPTests` use an in-memory client double and offline JSON frames. `VaultProvisioningTests` use self-owned nonsecret files and real POSIX metadata checks, with injected failures for ownership and cleanup. Only the echo-transport test requires the explicitly selected fixture archive; the production suites use `UreqTransport` and never call `api.github.com`.
 
 
 ## XPC contract
@@ -107,7 +108,9 @@ vault remove <project> <key>
 
 Nonterminal provisioning is refused before reading input or requesting a grant, so an agent cannot supply a value through a pipe. With terminal stdin, `/dev/tty` is opened directly; termios disables echo and newline echo, and the original flags are restored after success or error. The terminal line delimiter is not part of the value. Secret input must be valid UTF-8 and at most 4 MiB. Output is fixed status text. No command returns a record value or searches metadata, and the legacy rich list is unavailable. Agent discovery exists only through the separately approved MCP `vault_search` surface.
 
-A trusted T3 secret-request provisioning adapter is not implemented. It remains separate external host work; this repository currently supports only the local no-echo terminal path.
+The host-only `VaultProvisioning` library is separate from this CLI boundary. It accepts only a path from a future trusted T3 `request_secret(delivery: "file")` wrapper, checks owner-only `0400` or `0600` regular-file provenance through `lstat` and descriptor `fstat`, caps reads at 4 MiB, calls `VaultRemote.set` once, and attempts deferred unlink plus parent-directory synchronization on every result. Fixed errors and the mutation UUID/revision are its only returned data. A failed deletion returns `cleanupFailed` rather than claiming the file is gone. It adds no XPC selector, MCP tool, CLI argument, or agent plaintext read. [SECURE_FILE_PROVISIONING.md](SECURE_FILE_PROVISIONING.md) specifies the complete checks and lifecycle limits.
+
+The T3 wrapper itself remains external work. Production use also needs host UUID and signature verification and a signed host identity before a request result can be trusted. First-class `secretRef` handling is separate future work, not part of this file fallback.
 
 ## Signed-host work still required
 

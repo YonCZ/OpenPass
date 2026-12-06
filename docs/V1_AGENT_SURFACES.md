@@ -36,7 +36,7 @@ Approval is never a wildcard and never promotes into execution. The MCP client m
 
 A nonterminal CLI `set` fails before secret reading or a grant request. Terminal stdin causes `FDSecretReader` to open `/dev/tty` directly, disable echo and newline echo, bound the line to 4 MiB, and restore the original terminal flags after success or failure. Secret-looking `VAULT...` and `OPENPASS...` environment variables are also refused. No value can arrive through `argv`, a pipe, or a supported environment variable.
 
-A future trusted adapter may provision through T3 `request_secret`. That adapter is separate external host work and is not implemented in this repository. The current local path is only the no-echo terminal flow above.
+`VaultProvisioning` is a host-only fallback for a future trusted T3 `request_secret(delivery: "file")` wrapper. It is not agent-invokable and adds no XPC, MCP, query, or CLI interface. The adapter validates an owner-only regular file, reads at most 4 MiB through a no-follow descriptor, makes one existing `VaultRemote.set` call, attempts deletion after every outcome, and returns only fixed errors or a mutation UUID and revision. The T3 wrapper, host UUID/signature verification, and signed identity are not implemented. [SECURE_FILE_PROVISIONING.md](SECURE_FILE_PROVISIONING.md) distinguishes this fallback from future first-class `secretRef` integration.
 
 ## Owner-only metadata UI
 

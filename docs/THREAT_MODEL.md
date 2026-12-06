@@ -147,7 +147,11 @@ The slice relies on the RustCrypto implementations of ChaCha20-Poly1305, Ed25519
 
 ## Provisioning boundary
 
-Nonterminal CLI provisioning is refused before input reading. The local alternative opens `/dev/tty` with echo disabled and restores terminal state after completion. Secret-looking environment variables and value-bearing arguments are rejected. A separate trusted T3 secret-request adapter is not implemented.
+Nonterminal CLI provisioning is refused before input reading. The local alternative opens `/dev/tty` with echo disabled and restores terminal state after completion. Secret-looking environment variables and value-bearing arguments are rejected.
+
+A separate `VaultProvisioning` library lets a future trusted host adapt a T3 secret-request file to the existing granted `VaultRemote.set` operation. It rejects links, nonregular files, other owners, group/other permissions, and values over 4 MiB. It reads through one no-follow descriptor, wipes its `NSMutableData` staging allocation on exit, attempts deferred unlink and parent-directory synchronization after every outcome, and returns `cleanupFailed` when cleanup fails. Results contain only fixed errors or a mutation UUID and revision. It creates no `.env` output, grant elevation, XPC selector, MCP tool, or plaintext getter. [SECURE_FILE_PROVISIONING.md](SECURE_FILE_PROVISIONING.md) lists the exact provenance checks.
+
+This module does not implement T3 communication or authenticate a host UUID/signature. File deletion does not erase storage snapshots or earlier copies. Swift bridging, UTF-8 decoding, XPC encoding, and grant retries can create copies outside the wiped staging buffer. Production use still requires a verified signed wrapper and the other development-gate controls below.
 
 ## Development gate
 

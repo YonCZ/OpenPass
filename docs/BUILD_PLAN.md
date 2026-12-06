@@ -4,7 +4,7 @@
 **Platforms:** macOS 26+ first (Apple Silicon Secure Enclave); portable Rust core designed for Windows 11 (TPM 2.0 + Windows Hello) in Phase 4.  
 **Constraints:** No cloud at rest. No localhost TCP listeners. No mandatory recovery key (multi-device sync + offline passphrase export).
 
-**V1 boundary:** Agents receive no plaintext record output. Separately approved metadata search returns only project, name, and kind; it grants no credential-use right. Palette copying, browser password flow, and environment execution are post-V1. Local provisioning uses only no-echo `/dev/tty`; a trusted T3 secret-request adapter remains separate external host work and is not implemented.
+**V1 boundary:** Agents receive no plaintext record output. Separately approved metadata search returns only project, name, and kind; it grants no credential-use right. Palette copying, browser password flow, and environment execution are post-V1. Local CLI provisioning uses only no-echo `/dev/tty`. A separate host-only library accepts a future T3 secret-request file and calls the existing granted mutation path. The T3 wrapper and verified production host identity remain unimplemented.
 
 ---
 
@@ -77,7 +77,7 @@ The coding agent **must** enforce these rules across every milestone. Violating 
    * CLI / MCP -> Broker: **Mach XPC** with `XPCPeerRequirement` (macOS 26) or `NSXPCListener.setConnectionCodeSigningRequirement` (Team ID + hardened runtime). Never use Unix domain sockets.
    * Coding Agent -> `VaultMCP`: **stdio** JSON-RPC.
    * Browser stdio transport is post-V1.
-3. **No secrets in `argv`, pipes, or environment injection:** `vault set <project> <key>` reads exclusively through no-echo `/dev/tty` when stdin is a terminal. It refuses nonterminal input and secret-looking environment variables. A future trusted host adapter can use T3 secret requests, but that adapter is not implemented.
+3. **No secrets in `argv`, pipes, or environment injection:** `vault set <project> <key>` reads exclusively through no-echo `/dev/tty` when stdin is a terminal. It refuses nonterminal input and secret-looking environment variables. `VaultProvisioning` is a separate host-only library for future T3 secret requests; it does not add a CLI file argument or agent interface. Its requested file is owner-only, bounded, read through a descriptor, and removed after the single granted mutation attempt. The T3 wrapper and production host authentication remain unimplemented.
 4. **Strict project scoping:** Unlocking the owner metadata palette does not authorize agent search, provisioning, removal, or typed HTTP across projects. Metadata search requires its own exact project grant. Provisioning, removal, and typed HTTP require exact record grants, with HTTP additionally bound to its configured service. A search grant never authorizes a record operation or network call, and V1 exposes no general plaintext command or environment executor.
 5. **Fresh-auth gate for pairing & export:** `vault device add` and `vault export` must ignore any active unlocked session, require a fresh hardware prompt (`touchIDAuthenticationAllowableReuseDuration = 0`), and display a 6-digit verification code in the broker GUI.
 6. **Hardware key isolation:** Store Secure Enclave `dataRepresentation` handles exclusively in the **macOS Data Protection Keychain** (`kSecUseDataProtectionKeychain: true`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, scoped `keychain-access-groups`). Requires a paid Apple Developer Program certificate + embedded provisioning profile.

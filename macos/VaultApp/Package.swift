@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS("26.0")],
     products: [
         .library(name: "VaultProtocol", targets: ["VaultProtocol"]),
+        .library(name: "VaultProvisioning", targets: ["VaultProvisioning"]),
         .library(name: "VaultBrokerCore", targets: ["VaultBrokerCore"]),
         .executable(name: "vault", targets: ["VaultCLI"]),
         .executable(name: "VaultMCP", targets: ["VaultMCP"]),
@@ -16,6 +17,10 @@ let package = Package(
     ],
     targets: [
         .target(name: "VaultProtocol"),
+        .target(
+            name: "VaultProvisioning",
+            dependencies: ["VaultProtocol"]
+        ),
         .target(
             name: "VaultBrokerCore",
             dependencies: [
@@ -39,6 +44,10 @@ let package = Package(
         .testTarget(
             name: "VaultProtocolTests",
             dependencies: ["VaultProtocol"]
+        ),
+        .testTarget(
+            name: "VaultProvisioningTests",
+            dependencies: ["VaultProvisioning", "VaultProtocol"]
         ),
         .testTarget(
             name: "VaultBrokerCoreTests",
