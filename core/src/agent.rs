@@ -54,6 +54,7 @@ impl Method {
 pub enum ArgumentKind {
     Segment,
     NumericId,
+    Identifier,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -166,6 +167,13 @@ pub enum BodyPolicy {
     Optional,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QueryPolicy {
+    Standard,
+    SupabaseList,
+    SupabaseEq,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RouteSpec {
     operation: String,
@@ -174,6 +182,7 @@ pub struct RouteSpec {
     query_keys: Vec<String>,
     fixed_headers: Vec<FixedHeader>,
     body_policy: BodyPolicy,
+    query_policy: QueryPolicy,
 }
 
 impl RouteSpec {
@@ -192,6 +201,40 @@ impl RouteSpec {
             query_keys,
             fixed_headers,
             body_policy,
+            query_policy: QueryPolicy::Standard,
+        };
+        route.validate()?;
+        Ok(route)
+    }
+
+    fn supabase_rows(operation: &str, equality: bool) -> AgentResult<Self> {
+        let table = PathSegment::Argument {
+            name: "table".to_owned(),
+            kind: ArgumentKind::Identifier,
+        };
+        let mut query_keys = ["select", "limit", "offset", "order"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if equality {
+            query_keys.extend(["column".to_owned(), "value".to_owned()]);
+        }
+        let route = Self {
+            operation: operation.to_owned(),
+            method: Method::Get,
+            path: PathTemplate::new(vec![
+                PathSegment::Literal("rest".to_owned()),
+                PathSegment::Literal("v1".to_owned()),
+                table,
+            ])?,
+            query_keys,
+            fixed_headers: Vec::new(),
+            body_policy: BodyPolicy::Forbidden,
+            query_policy: if equality {
+                QueryPolicy::SupabaseEq
+            } else {
+                QueryPolicy::SupabaseList
+            },
         };
         route.validate()?;
         Ok(route)
@@ -249,6 +292,31 @@ impl RouteSpec {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordBinding {
+    project: String,
+    record: String,
+}
+
+impl RecordBinding {
+    pub fn new(project: impl Into<String>, record: impl Into<String>) -> AgentResult<Self> {
+        let binding = Self {
+            project: project.into(),
+            record: record.into(),
+        };
+        validate_record_binding(&binding.project, &binding.record)?;
+        Ok(binding)
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    pub fn record(&self) -> &str {
+        &self.record
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SecretBinding {
     project: String,
     record: String,
@@ -269,12 +337,8 @@ impl SecretBinding {
             header: header.into(),
             prefix: prefix.into(),
         };
-        if binding.project.is_empty()
-            || binding.record.is_empty()
-            || binding.project.len() > 256
-            || binding.record.len() > 256
-            || binding.prefix.len() > MAX_HEADER_PREFIX_BYTES
-        {
+        validate_record_binding(&binding.project, &binding.record)?;
+        if binding.prefix.len() > MAX_HEADER_PREFIX_BYTES {
             return Err(AgentError::InvalidService);
         }
         validate_header_name(&binding.header)?;
@@ -304,7 +368,8 @@ pub struct ServiceSpec {
     name: String,
     origin: String,
     routes: Vec<RouteSpec>,
-    binding: SecretBinding,
+    endpoint: Option<RecordBinding>,
+    bindings: Vec<SecretBinding>,
 }
 
 impl ServiceSpec {
@@ -314,11 +379,22 @@ impl ServiceSpec {
         routes: Vec<RouteSpec>,
         binding: SecretBinding,
     ) -> AgentResult<Self> {
+        Self::with_bindings(name, origin, routes, None, vec![binding])
+    }
+
+    pub fn with_bindings(
+        name: impl Into<String>,
+        origin: impl Into<String>,
+        routes: Vec<RouteSpec>,
+        endpoint: Option<RecordBinding>,
+        bindings: Vec<SecretBinding>,
+    ) -> AgentResult<Self> {
         let service = Self {
             name: name.into(),
             origin: origin.into(),
             routes,
-            binding,
+            endpoint,
+            bindings,
         };
         service.validate()?;
         Ok(service)
@@ -337,25 +413,42 @@ impl ServiceSpec {
     }
 
     pub fn binding(&self) -> &SecretBinding {
-        &self.binding
+        &self.bindings[0]
+    }
+
+    pub fn bindings(&self) -> &[SecretBinding] {
+        &self.bindings
+    }
+
+    pub fn endpoint(&self) -> Option<&RecordBinding> {
+        self.endpoint.as_ref()
     }
 
     fn validate(&self) -> AgentResult<()> {
         validate_operation_name(&self.name, MAX_SERVICE_NAME_BYTES)?;
         validate_origin(&self.origin)?;
-        if self.routes.is_empty() || self.routes.len() > MAX_ROUTES {
+        if self.routes.is_empty()
+            || self.routes.len() > MAX_ROUTES
+            || self.bindings.is_empty()
+            || self.bindings.len() > MAX_HEADERS
+        {
             return Err(AgentError::InvalidService);
         }
         let mut operations = BTreeSet::new();
-        for route in &self.routes {
-            route.validate()?;
-            if !operations.insert(route.operation.as_str()) {
+        let mut injected_headers = BTreeSet::new();
+        for binding in &self.bindings {
+            if !injected_headers.insert(binding.header.as_str()) {
                 return Err(AgentError::InvalidService);
             }
-            if route
-                .fixed_headers
-                .iter()
-                .any(|header| header.name == self.binding.header)
+        }
+        for route in &self.routes {
+            route.validate()?;
+            if !operations.insert(route.operation.as_str())
+                || route.fixed_headers.len() + self.bindings.len() > MAX_HEADERS
+                || route
+                    .fixed_headers
+                    .iter()
+                    .any(|header| injected_headers.contains(header.name.as_str()))
             {
                 return Err(AgentError::InvalidService);
             }
@@ -621,39 +714,73 @@ impl<T: Transport, A: AuditSink> AgentGateway<T, A> {
         service.validate()?;
         let route = route.ok_or(AgentError::Denied)?;
         let mut request = build_request(service, route, typed_args, body)?;
-        let record = records
-            .get(
-                &service.binding.project,
-                &service.binding.record,
-                policy,
-                now,
-            )
-            .map_err(|_| AgentError::Denied)?;
-        let secret = record.value();
-        validate_header_value(secret, MAX_HEADER_VALUE_BYTES).map_err(|_| AgentError::Denied)?;
-        if service
-            .binding
-            .prefix
-            .len()
-            .checked_add(secret.len())
-            .is_none_or(|length| length > MAX_HEADER_VALUE_BYTES)
-        {
-            return Err(AgentError::Denied);
+        let mut resolved = BTreeMap::new();
+        if let Some(endpoint) = &service.endpoint {
+            let record = records
+                .get(&endpoint.project, &endpoint.record, policy, now)
+                .map_err(|_| AgentError::Denied)?;
+            if record.value() != service.origin {
+                return Err(AgentError::Denied);
+            }
+            resolved.insert(
+                (endpoint.project.as_str(), endpoint.record.as_str()),
+                record,
+            );
         }
-        let mut injected = Zeroizing::new(String::with_capacity(
-            service.binding.prefix.len() + secret.len(),
-        ));
-        injected.push_str(&service.binding.prefix);
-        injected.push_str(secret);
-        request.headers.push(RequestHeader {
-            name: service.binding.header.clone(),
-            value: injected.clone(),
-        });
-        let scrub_values = if secret.is_empty() {
-            Vec::new()
-        } else {
-            vec![injected.as_bytes(), secret.as_bytes()]
-        };
+        for binding in &service.bindings {
+            let key = (binding.project.as_str(), binding.record.as_str());
+            if let std::collections::btree_map::Entry::Vacant(entry) = resolved.entry(key) {
+                let record = records
+                    .get(&binding.project, &binding.record, policy, now)
+                    .map_err(|_| AgentError::Denied)?;
+                entry.insert(record);
+            }
+        }
+        for binding in &service.bindings {
+            let record = resolved
+                .get(&(binding.project.as_str(), binding.record.as_str()))
+                .expect("every binding is resolved");
+            validate_header_value(record.value(), MAX_HEADER_VALUE_BYTES)
+                .map_err(|_| AgentError::Denied)?;
+        }
+        let mut injected_values = Vec::with_capacity(service.bindings.len());
+        for binding in &service.bindings {
+            let secret = resolved
+                .get(&(binding.project.as_str(), binding.record.as_str()))
+                .expect("every binding is resolved")
+                .value();
+            if binding
+                .prefix
+                .len()
+                .checked_add(secret.len())
+                .is_none_or(|length| length > MAX_HEADER_VALUE_BYTES)
+            {
+                return Err(AgentError::Denied);
+            }
+            let mut injected =
+                Zeroizing::new(String::with_capacity(binding.prefix.len() + secret.len()));
+            injected.push_str(&binding.prefix);
+            injected.push_str(secret);
+            request.headers.push(RequestHeader {
+                name: binding.header.clone(),
+                value: injected.clone(),
+            });
+            if !secret.is_empty() {
+                injected_values.push(injected);
+            }
+        }
+        let mut scrub_values = service
+            .bindings
+            .iter()
+            .map(|binding| {
+                resolved
+                    .get(&(binding.project.as_str(), binding.record.as_str()))
+                    .expect("every binding is resolved")
+                    .value()
+                    .as_bytes()
+            })
+            .collect::<Vec<_>>();
+        scrub_values.extend(injected_values.iter().map(|value| value.as_bytes()));
         let response = self
             .transport
             .execute(request)
@@ -803,18 +930,22 @@ fn build_request(
             }
         }
     }
-    let query_keys = route
-        .query_keys
-        .iter()
-        .filter(|key| typed_args.contains_key(*key))
-        .collect::<Vec<_>>();
-    for (index, key) in query_keys.iter().enumerate() {
-        let value = &typed_args[*key];
-        validate_query_value(value)?;
-        target.push(if index == 0 { '?' } else { '&' });
-        target.push_str(key);
-        target.push('=');
-        percent_encode(value, &mut target)?;
+    match route.query_policy {
+        QueryPolicy::Standard => {
+            let query_keys = route
+                .query_keys
+                .iter()
+                .filter(|key| typed_args.contains_key(*key))
+                .collect::<Vec<_>>();
+            let mut has_query = false;
+            for key in query_keys {
+                let value = &typed_args[key];
+                append_query_value(&mut target, &mut has_query, key, value)?;
+            }
+        }
+        QueryPolicy::SupabaseList | QueryPolicy::SupabaseEq => {
+            append_supabase_query(&mut target, route.query_policy, typed_args)?;
+        }
     }
     if target.len() > MAX_REQUEST_TARGET_BYTES {
         return Err(AgentError::InvalidArguments);
@@ -827,7 +958,7 @@ fn build_request(
             value: Zeroizing::new(header.value.clone()),
         })
         .collect::<Vec<_>>();
-    headers.reserve(1);
+    headers.reserve(service.bindings.len());
     let url = format!("{}{}", service.origin, target);
     Ok(AgentRequest {
         origin: service.origin.clone(),
@@ -836,6 +967,99 @@ fn build_request(
         headers,
         body: Zeroizing::new(body.to_vec()),
     })
+}
+
+fn append_query_value(
+    target: &mut String,
+    has_query: &mut bool,
+    key: &str,
+    value: &str,
+) -> AgentResult<()> {
+    validate_query_value(value)?;
+    target.push(if *has_query { '&' } else { '?' });
+    *has_query = true;
+    target.push_str(key);
+    target.push('=');
+    percent_encode(value, target)
+}
+
+fn append_supabase_query(
+    target: &mut String,
+    policy: QueryPolicy,
+    typed_args: &TypedArguments,
+) -> AgentResult<()> {
+    const MAX_OFFSET: u64 = 1_000_000;
+
+    let mut has_query = false;
+    if policy == QueryPolicy::SupabaseEq {
+        let column = typed_args
+            .get("column")
+            .ok_or(AgentError::InvalidArguments)?;
+        let value = typed_args
+            .get("value")
+            .ok_or(AgentError::InvalidArguments)?;
+        validate_sql_identifier(column).map_err(|_| AgentError::InvalidArguments)?;
+        validate_query_value(value)?;
+        target.push('?');
+        has_query = true;
+        target.push_str(column);
+        target.push_str("=eq.");
+        percent_encode(value, target)?;
+    }
+    if let Some(select) = typed_args.get("select") {
+        validate_supabase_select(select)?;
+        append_query_value(target, &mut has_query, "select", select)?;
+    }
+    let limit = typed_args.get("limit").map_or("100", String::as_str);
+    if !valid_decimal(limit)
+        || limit
+            .parse::<u16>()
+            .ok()
+            .is_none_or(|limit| !(1..=100).contains(&limit))
+    {
+        return Err(AgentError::InvalidArguments);
+    }
+    append_query_value(target, &mut has_query, "limit", limit)?;
+    if let Some(offset) = typed_args.get("offset") {
+        if !valid_decimal(offset)
+            || offset
+                .parse::<u64>()
+                .ok()
+                .is_none_or(|offset| offset > MAX_OFFSET)
+        {
+            return Err(AgentError::InvalidArguments);
+        }
+        append_query_value(target, &mut has_query, "offset", offset)?;
+    }
+    if let Some(order) = typed_args.get("order") {
+        let valid = order.rsplit_once('.').is_some_and(|(column, direction)| {
+            validate_sql_identifier(column).is_ok() && matches!(direction, "asc" | "desc")
+        });
+        if !valid {
+            return Err(AgentError::InvalidArguments);
+        }
+        append_query_value(target, &mut has_query, "order", order)?;
+    }
+    Ok(())
+}
+
+fn valid_decimal(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn validate_supabase_select(value: &str) -> AgentResult<()> {
+    validate_query_value(value)?;
+    if value == "*" {
+        return Ok(());
+    }
+    if value
+        .split(',')
+        .all(|column| !column.is_empty() && validate_sql_identifier(column).is_ok())
+    {
+        Ok(())
+    } else {
+        Err(AgentError::InvalidArguments)
+    }
 }
 
 fn validate_origin(origin: &str) -> AgentResult<()> {
@@ -916,6 +1140,26 @@ fn validate_identifier(value: &str) -> AgentResult<()> {
     Ok(())
 }
 
+fn validate_sql_identifier(value: &str) -> AgentResult<()> {
+    validate_identifier(value)?;
+    if value
+        .as_bytes()
+        .first()
+        .is_none_or(|byte| !(byte.is_ascii_alphabetic() || *byte == b'_'))
+    {
+        return Err(AgentError::InvalidService);
+    }
+    Ok(())
+}
+
+fn validate_record_binding(project: &str, record: &str) -> AgentResult<()> {
+    if project.is_empty() || record.is_empty() || project.len() > 256 || record.len() > 256 {
+        Err(AgentError::InvalidService)
+    } else {
+        Ok(())
+    }
+}
+
 fn validate_literal_segment(value: &str) -> AgentResult<()> {
     if value.is_empty()
         || value == "."
@@ -944,6 +1188,7 @@ fn validate_path_argument(value: &str, kind: ArgumentKind) -> AgentResult<()> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')),
         ArgumentKind::NumericId => value.bytes().all(|byte| byte.is_ascii_digit()),
+        ArgumentKind::Identifier => validate_sql_identifier(value).is_ok(),
     };
     if !valid
         || value
@@ -1288,6 +1533,30 @@ pub fn github_service(project: &str, record: &str) -> AgentResult<ServiceSpec> {
         "https://api.github.com",
         routes,
         SecretBinding::new(project, record, "authorization", "Bearer ")?,
+    )
+}
+
+pub fn supabase_service(alias: &str, project_ref: &str, project: &str) -> AgentResult<ServiceSpec> {
+    if project_ref.len() != 20
+        || !project_ref
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    {
+        return Err(AgentError::InvalidService);
+    }
+    let origin = format!("https://{project_ref}.supabase.co");
+    ServiceSpec::with_bindings(
+        alias,
+        origin,
+        vec![
+            RouteSpec::supabase_rows("rows.list", false)?,
+            RouteSpec::supabase_rows("rows.eq", true)?,
+        ],
+        Some(RecordBinding::new(project, "SUPABASE_URL")?),
+        vec![
+            SecretBinding::new(project, "SUPABASE_KEY", "apikey", "")?,
+            SecretBinding::new(project, "SUPABASE_KEY", "authorization", "Bearer ")?,
+        ],
     )
 }
 

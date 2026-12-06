@@ -38,6 +38,7 @@ struct State {
     fail_decapsulate: bool,
     reject_writer: bool,
     authorization_status: i32,
+    authorization_calls: Vec<(String, String)>,
     denied_name: Option<String>,
     now: u64,
     fail_clock: bool,
@@ -79,6 +80,7 @@ impl State {
             fail_decapsulate: false,
             reject_writer: false,
             authorization_status: OpStatus::Ok as i32,
+            authorization_calls: Vec::new(),
             denied_name: None,
             now: 100,
             fail_clock: false,
@@ -520,18 +522,23 @@ unsafe extern "C" fn trusted_writer(
 
 unsafe extern "C" fn authorize(
     context: *mut c_void,
-    _project: *const u8,
-    _project_length: usize,
+    project: *const u8,
+    project_length: usize,
     name: *const u8,
     name_length: usize,
     now: u64,
 ) -> i32 {
     let state = unsafe { state(context) };
+    let project = unsafe { slice::from_raw_parts(project, project_length) };
+    let name = unsafe { slice::from_raw_parts(name, name_length) };
+    state.authorization_calls.push((
+        std::str::from_utf8(project).unwrap().to_owned(),
+        std::str::from_utf8(name).unwrap().to_owned(),
+    ));
     if state.authorization_status != OpStatus::Ok as i32 {
         return state.authorization_status;
     }
     assert_eq!(now, state.now);
-    let name = unsafe { slice::from_raw_parts(name, name_length) };
     if state
         .denied_name
         .as_ref()
@@ -914,6 +921,20 @@ fn test_register_github(fixture: &Fixture, project: &str, record: &str) -> i32 {
     }
 }
 
+fn test_register_supabase(fixture: &Fixture, alias: &str, project_ref: &str, project: &str) -> i32 {
+    unsafe {
+        op_core_register_supabase(
+            fixture.core,
+            alias.as_ptr(),
+            alias.len(),
+            project_ref.as_ptr(),
+            project_ref.len(),
+            project.as_ptr(),
+            project.len(),
+        )
+    }
+}
+
 fn test_agent_execute(
     fixture: &Fixture,
     service: &str,
@@ -1117,6 +1138,133 @@ fn agent_registration_and_invalid_requests_return_no_response() {
         assert_eq!(http_status, 0);
         assert!(body_text.is_empty());
     }
+}
+
+#[test]
+fn supabase_registration_rejects_custom_targets_and_duplicate_aliases() {
+    let fixture = Fixture::new();
+    for project_ref in [
+        "abcdefghijklmnopqrs",
+        "abcdefghijklmnopqrstu",
+        "Abcdefghijklmnopqrst",
+        "http://projectref.test",
+        "abcdefghijklmnopqrs/",
+    ] {
+        assert_eq!(
+            test_register_supabase(&fixture, "analytics", project_ref, "acme"),
+            if project_ref.len() > 20 {
+                OpStatus::LimitExceeded as i32
+            } else {
+                OpStatus::InvalidArgument as i32
+            }
+        );
+    }
+    assert_eq!(
+        test_register_supabase(&fixture, "analytics", "abcdefghijklmnopqrst", ""),
+        OpStatus::InvalidArgument as i32
+    );
+    assert_eq!(
+        test_register_supabase(&fixture, "analytics", "abcdefghijklmnopqrst", "acme"),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(
+        test_register_supabase(&fixture, "analytics", "abcdefghijklmnopqrst", "acme"),
+        OpStatus::InvalidState as i32
+    );
+}
+
+#[cfg(feature = "ffi-test-fixtures")]
+#[test]
+fn supabase_c_abi_injects_both_headers_and_stops_before_transport() {
+    let mut fixture = Fixture::new();
+    let key = "OPENPASS-SUPABASE-FFI-CANARY-9f42ad11";
+    fixture.create_record("SUPABASE_URL", "https://abcdefghijklmnopqrst.supabase.co");
+    fixture.create_record("SUPABASE_KEY", key);
+    assert_eq!(
+        test_register_supabase(&fixture, "analytics", "abcdefghijklmnopqrst", "acme"),
+        OpStatus::Ok as i32
+    );
+    fixture.state.authorization_calls.clear();
+    let before = op_core_test_agent_transport_count();
+    let (status, http_status, body) = test_agent_execute(
+        &fixture,
+        "analytics",
+        "rows.eq",
+        &[
+            ("table", "people"),
+            ("column", "name"),
+            ("value", "a,b&role=eq.admin"),
+            ("limit", "20"),
+        ],
+        None,
+    );
+    assert_eq!(status, OpStatus::Ok as i32);
+    assert_eq!(http_status, 200);
+    assert_eq!(op_core_test_agent_transport_count(), before + 1);
+    assert!(body.contains(
+        "GET https://abcdefghijklmnopqrst.supabase.co/rest/v1/people?name=eq.a%2Cb%26role%3Deq.admin&limit=20"
+    ));
+    assert!(body.contains("apikey: [REDACTED]"));
+    assert!(body.contains("authorization: [REDACTED]"));
+    assert!(!body.contains(key));
+    assert_eq!(
+        fixture.state.authorization_calls,
+        vec![
+            ("acme".to_owned(), "SUPABASE_URL".to_owned()),
+            ("acme".to_owned(), "SUPABASE_KEY".to_owned()),
+        ]
+    );
+
+    for (operation, arguments, request_body, expected) in [
+        (
+            "rows.delete",
+            vec![("table", "people")],
+            None,
+            OpStatus::AgentDenied,
+        ),
+        (
+            "rows.list",
+            vec![("table", "people"), ("or", "(id.eq.1)")],
+            None,
+            OpStatus::InvalidArgument,
+        ),
+        (
+            "rows.list",
+            vec![("table", "public.people")],
+            None,
+            OpStatus::InvalidArgument,
+        ),
+        (
+            "rows.list",
+            vec![("table", "people")],
+            Some(&b"forbidden"[..]),
+            OpStatus::InvalidArgument,
+        ),
+    ] {
+        let before = op_core_test_agent_transport_count();
+        fixture.state.authorization_calls.clear();
+        let (status, http_status, body) =
+            test_agent_execute(&fixture, "analytics", operation, &arguments, request_body);
+        assert_eq!(status, expected as i32);
+        assert_eq!(http_status, 0);
+        assert!(body.is_empty());
+        assert_eq!(op_core_test_agent_transport_count(), before);
+        assert!(fixture.state.authorization_calls.is_empty());
+    }
+
+    fixture.state.denied_name = Some("SUPABASE_KEY".to_owned());
+    let before = op_core_test_agent_transport_count();
+    let (status, http_status, body) = test_agent_execute(
+        &fixture,
+        "analytics",
+        "rows.list",
+        &[("table", "people")],
+        None,
+    );
+    assert_eq!(status, OpStatus::AgentDenied as i32);
+    assert_eq!(http_status, 0);
+    assert!(body.is_empty());
+    assert_eq!(op_core_test_agent_transport_count(), before);
 }
 
 #[cfg(feature = "ffi-test-fixtures")]
