@@ -9,38 +9,56 @@ public enum VaultGrantDuration: UInt64, CaseIterable, Sendable {
 
 public enum VaultGrantCapability: Equatable, Sendable {
     case credentialUse(project: String, key: String, service: String?)
+    case supabaseUse(service: String, projectRef: String, project: String)
     case metadataSearch(project: String)
 
     public var project: String {
         switch self {
-        case .credentialUse(let project, _, _), .metadataSearch(let project): project
+        case .credentialUse(let project, _, _), .supabaseUse(_, _, let project),
+             .metadataSearch(let project): project
         }
     }
 
     public var key: String? {
         switch self {
         case .credentialUse(_, let key, _): key
-        case .metadataSearch: nil
+        case .supabaseUse, .metadataSearch: nil
+        }
+    }
+
+    public var records: [String] {
+        switch self {
+        case .credentialUse(_, let key, _): [key]
+        case .supabaseUse: ["SUPABASE_URL", "SUPABASE_KEY"]
+        case .metadataSearch: []
         }
     }
 
     public var service: String? {
         switch self {
         case .credentialUse(_, _, let service): service
+        case .supabaseUse(let service, _, _): service
         case .metadataSearch: nil
+        }
+    }
+
+    public var projectRef: String? {
+        switch self {
+        case .supabaseUse(_, let projectRef, _): projectRef
+        case .credentialUse, .metadataSearch: nil
         }
     }
 
     var requiredRole: VaultConnectionRole {
         switch self {
-        case .metadataSearch: .mcp
+        case .metadataSearch, .supabaseUse: .mcp
         case .credentialUse(_, _, let service): service == nil ? .cli : .mcp
         }
     }
 
     public var maximumDuration: VaultGrantDuration {
         switch self {
-        case .credentialUse: .fifteenMinutes
+        case .credentialUse, .supabaseUse: .fifteenMinutes
         case .metadataSearch: .fiveMinutes
         }
     }

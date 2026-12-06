@@ -164,7 +164,7 @@ private final class MockVault: VaultServing {
     private let clock: TestClock
     private var records: [Record] = []
     private var revision: UInt64 = 0
-    private var githubBinding: (project: String, record: String)?
+    private var agentBindings: [String: VaultAgentBinding] = [:]
     private(set) var auditURL: URL?
     private(set) var commitCount = 0
     private(set) var agentCalls = 0
@@ -362,12 +362,33 @@ private final class MockVault: VaultServing {
     }
 
     func configureGitHub(project: String, record: String) throws {
-        githubBinding = (project, record)
+        agentBindings["github"] = VaultAgentBinding(
+            service: "github",
+            project: project,
+            records: [record]
+        )
     }
 
-    func agentBinding(service: String) -> (project: String, record: String)? {
-        guard service == "github", let githubBinding else { return nil }
-        return githubBinding
+    func configureSupabase(alias: String, projectRef: String, project: String) throws {
+        guard alias.hasPrefix("supabase."), !alias.dropFirst("supabase.".count).isEmpty,
+              projectRef.utf8.count == 20,
+              projectRef.utf8.allSatisfy({
+                  (0x30...0x39).contains($0) || (0x61...0x7a).contains($0)
+              })
+        else { throw VaultCoreError.operation(code: 1, message: "invalid argument") }
+        guard agentBindings[alias] == nil else {
+            throw VaultCoreError.operation(code: 9, message: "invalid state")
+        }
+        agentBindings[alias] = VaultAgentBinding(
+            service: alias,
+            project: project,
+            projectRef: projectRef,
+            records: VaultAgentBinding.supabaseRecordNames
+        )
+    }
+
+    func agentBinding(service: String) -> VaultAgentBinding? {
+        agentBindings[service]
     }
 
     func agentRequest(
@@ -376,15 +397,28 @@ private final class MockVault: VaultServing {
         arguments: [String: String],
         body: String?
     ) throws -> VaultAgentResponse {
-        guard service == "github",
-              let githubBinding,
-              operation == "issues.list",
-              arguments["owner"] == "acme",
-              arguments["repo"] == "vault",
-              arguments["url"] == nil,
-              body == nil
+        guard let binding = agentBindings[service], arguments["url"] == nil,
+              arguments["origin"] == nil, arguments["project"] == nil,
+              arguments["record"] == nil, body == nil
         else { throw VaultCoreError.operation(code: 29, message: "denied") }
-        try require(project: githubBinding.project, key: githubBinding.record)
+        if let projectRef = binding.projectRef {
+            guard service == binding.service,
+                  ["rows.list", "rows.eq"].contains(operation),
+                  arguments["table"] == "people",
+                  projectRef == "abcdefghijklmnopqrst"
+            else { throw VaultCoreError.operation(code: 29, message: "denied") }
+            for record in VaultAgentBinding.supabaseRecordNames {
+                try require(project: binding.project, key: record)
+            }
+        } else {
+            guard service == "github",
+                  operation == "issues.list",
+                  arguments["owner"] == "acme",
+                  arguments["repo"] == "vault",
+                  binding.records.count == 1
+            else { throw VaultCoreError.operation(code: 29, message: "denied") }
+            try require(project: binding.project, key: binding.records[0])
+        }
         agentCalls += 1
         return VaultAgentResponse(status: 200, body: "sanitized")
     }
@@ -981,6 +1015,297 @@ func agentUsesSessionGrantAndRejectsInvalidRoutesWithoutTransport() throws {
     )
     #expect(response { service.agent(injected, reply: $0) }.status == .denied)
     #expect(fixture.core.agentCalls == 1)
+}
+
+@Test
+func supabaseApprovalNamesBothRecordsAndResolvesActualAliasWithoutPromotion() throws {
+    let fixture = try BrokerFixture()
+    let projectRef = "abcdefghijklmnopqrst"
+    let origin = "https://\(projectRef).supabase.co"
+    let canary = "OPENPASS-SUPABASE-BROKER-CANARY-5d8a"
+    try fixture.broker.vault.configureSupabase(
+        alias: "supabase.acme",
+        projectRef: projectRef,
+        project: "acme"
+    )
+    fixture.core.installRecord(project: "acme", name: "SUPABASE_URL", kind: .env, value: origin)
+    fixture.core.installRecord(project: "acme", name: "SUPABASE_KEY", kind: .apiKey, value: canary)
+    let (service, session) = fixture.broker.makeConnection(role: .mcp)
+    let request = VaultAgentRequest(
+        service: "supabase.acme",
+        operation: "rows.list",
+        arguments: ["table": "people"]
+    )
+
+    fixture.metadataGrant(session)
+    let found = search(service, query: "SUPABASE")
+    #expect(found.status == .ok)
+    #expect(found.records.map(\.name) == ["SUPABASE_KEY", "SUPABASE_URL"])
+    #expect(!String(reflecting: found).contains(canary))
+    #expect(!String(reflecting: found).contains(origin))
+    #expect(response { service.agent(request, reply: $0) }.status == .denied)
+    #expect(fixture.core.agentCalls == 0)
+
+    let unknown = response { service.requestAgentGrant("supabase.missing", reply: $0) }
+    #expect(unknown.status == .denied)
+    #expect(fixture.broker.approvals.pendingRequest == nil)
+
+    fixture.grant(session, key: "SUPABASE_URL", service: "supabase.acme")
+    service.requestAgentGrant("supabase.acme") { _ in }
+    let approval = try #require(fixture.broker.approvals.pendingRequest)
+    #expect(approval.capability == .supabaseUse(
+        service: "supabase.acme",
+        projectRef: projectRef,
+        project: "acme"
+    ))
+    #expect(approval.capability.records == ["SUPABASE_URL", "SUPABASE_KEY"])
+    #expect(!String(reflecting: approval).contains(canary))
+    #expect(!String(reflecting: approval).contains(origin))
+    #expect(fixture.broker.approveGrant(id: approval.id, duration: .fiveMinutes) == .ok)
+    #expect(response { service.agent(request, reply: $0) }.body == "sanitized")
+    #expect(fixture.core.agentCalls == 1)
+
+    let repeated = response { service.requestAgentGrant("supabase.acme", reply: $0) }
+    #expect(repeated.status == .ok)
+    #expect(fixture.broker.approvals.pendingRequest == nil)
+    #expect(response { service.agent(request, reply: $0) }.status == .ok)
+    #expect(fixture.core.agentCalls == 2)
+}
+
+@Test
+func supabasePartialWrongAndExpiredGrantsNeverReachTransport() throws {
+    let fixture = try BrokerFixture()
+    try fixture.broker.vault.configureSupabase(
+        alias: "supabase.acme",
+        projectRef: "abcdefghijklmnopqrst",
+        project: "acme"
+    )
+    let (service, session) = fixture.broker.makeConnection(role: .mcp)
+    let request = VaultAgentRequest(
+        service: "supabase.acme",
+        operation: "rows.eq",
+        arguments: ["table": "people", "column": "id", "value": "1"]
+    )
+    #expect(response { service.agent(request, reply: $0) }.status == .denied)
+
+    fixture.grant(session, key: "SUPABASE_KEY", service: "supabase.acme")
+    #expect(response { service.agent(request, reply: $0) }.status == .denied)
+    fixture.broker.grants.revoke(
+        session: session.id,
+        project: "acme",
+        key: "SUPABASE_KEY",
+        service: "supabase.acme"
+    )
+    fixture.grant(session, key: "SUPABASE_URL", service: "supabase.acme")
+    #expect(response { service.agent(request, reply: $0) }.status == .denied)
+    for key in VaultAgentBinding.supabaseRecordNames {
+        fixture.grant(session, project: "other", key: key, service: "supabase.acme")
+        fixture.grant(session, key: key, service: "supabase.other")
+    }
+    #expect(response { service.agent(request, reply: $0) }.status == .denied)
+    #expect(fixture.core.agentCalls == 0)
+
+    for key in VaultAgentBinding.supabaseRecordNames {
+        fixture.grant(session, key: key, service: "supabase.acme", expiry: 100)
+    }
+    fixture.clock.value = 100
+    #expect(response { service.agent(request, reply: $0) }.status == .grantExpired)
+    #expect(fixture.core.agentCalls == 0)
+}
+
+@Test
+func supabaseGrantRollbackRestoresPreviousStateWithoutPartialAuthorization() {
+    let clock = TestClock()
+    let grants = ConnectionGrantStore(clock: clock)
+    let session = UUID()
+    grants.grant(
+        session: session,
+        project: "acme",
+        key: "SUPABASE_URL",
+        service: "supabase.acme",
+        expiresAt: 150
+    )
+    let credentials = VaultAgentBinding.supabaseRecordNames.map {
+        (project: "acme", key: $0, service: Optional("supabase.acme"))
+    }
+    #expect(!grants.grantAll(
+        session: session,
+        credentials: credentials,
+        expiresAt: 400,
+        isActive: { false }
+    ))
+    #expect(grants.decision(
+        session: session,
+        project: "acme",
+        key: "SUPABASE_URL",
+        service: "supabase.acme"
+    ) == .allowed)
+    #expect(grants.decision(
+        session: session,
+        project: "acme",
+        key: "SUPABASE_KEY",
+        service: "supabase.acme"
+    ) == .recordDenied)
+    clock.value = 150
+    #expect(grants.decision(
+        session: session,
+        project: "acme",
+        key: "SUPABASE_URL",
+        service: "supabase.acme"
+    ) == .grantExpired)
+
+    let fresh = UUID()
+    #expect(!grants.grantAll(
+        session: fresh,
+        credentials: credentials,
+        expiresAt: 400,
+        isActive: { false }
+    ))
+    for key in VaultAgentBinding.supabaseRecordNames {
+        #expect(grants.decision(
+            session: fresh,
+            project: "acme",
+            key: key,
+            service: "supabase.acme"
+        ) == .recordDenied)
+    }
+}
+
+@Test
+func supabaseDisconnectAndApprovalReplayClearBothGrants() throws {
+    let fixture = try BrokerFixture()
+    try fixture.broker.vault.configureSupabase(
+        alias: "supabase.acme",
+        projectRef: "abcdefghijklmnopqrst",
+        project: "acme"
+    )
+    let identity = try XPCClientIdentity(
+        teamID: "ABCDE12345",
+        bundleID: "com.openpass.mcp",
+        role: .mcp
+    )
+    let connection = FakeConnection()
+    let session = ConnectionAdmission(identity: identity, broker: fixture.broker).accept(connection)
+    let service = connection.exportedObject as! VaultConnection
+    service.requestAgentGrant("supabase.acme") { _ in }
+    let approval = try #require(fixture.broker.approvals.pendingRequest)
+    #expect(fixture.broker.approveGrant(id: approval.id, duration: .fiveMinutes) == .ok)
+    for key in VaultAgentBinding.supabaseRecordNames {
+        #expect(fixture.broker.grants.decision(
+            session: session.id,
+            project: "acme",
+            key: key,
+            service: "supabase.acme"
+        ) == .allowed)
+    }
+    connection.interruptionHandler?()
+    #expect(fixture.broker.approveGrant(id: approval.id, duration: .fiveMinutes) == .denied)
+    for key in VaultAgentBinding.supabaseRecordNames {
+        #expect(fixture.broker.grants.decision(
+            session: session.id,
+            project: "acme",
+            key: key,
+            service: "supabase.acme"
+        ) == .recordDenied)
+    }
+}
+
+@Test
+func supabaseApprovalRequiresMatchingRoleEpochAndDeadline() throws {
+    let fixture = try BrokerFixture()
+    try fixture.broker.vault.configureSupabase(
+        alias: "supabase.acme",
+        projectRef: "abcdefghijklmnopqrst",
+        project: "acme"
+    )
+    let (_, session) = fixture.broker.makeConnection(role: .mcp)
+    let snapshot = fixture.broker.vault.snapshot()
+    let id = UUID()
+    func request(
+        role: VaultConnectionRole = .mcp,
+        epoch: UInt64? = nil,
+        deadline: UInt64 = 160
+    ) -> VaultGrantRequest {
+        VaultGrantRequest(
+            id: id,
+            sessionID: session.id,
+            role: role,
+            capability: .supabaseUse(
+                service: "supabase.acme",
+                projectRef: "abcdefghijklmnopqrst",
+                project: "acme"
+            ),
+            duration: .fiveMinutes,
+            epoch: epoch ?? snapshot.epoch,
+            deadline: deadline
+        )
+    }
+    for candidate in [
+        request(role: .cli),
+        request(epoch: snapshot.epoch + 1),
+        request(deadline: 100)
+    ] {
+        #expect(fixture.broker.vault.approveGrant(
+            request: candidate,
+            session: session,
+            now: 100
+        ) == .denied)
+    }
+    for key in VaultAgentBinding.supabaseRecordNames {
+        #expect(fixture.broker.grants.decision(
+            session: session.id,
+            project: "acme",
+            key: key,
+            service: "supabase.acme"
+        ) == .recordDenied)
+    }
+    #expect(fixture.broker.vault.approveGrant(
+        request: request(),
+        session: session,
+        now: 100
+    ) == .ok)
+    for key in VaultAgentBinding.supabaseRecordNames {
+        #expect(fixture.broker.grants.decision(
+            session: session.id,
+            project: "acme",
+            key: key,
+            service: "supabase.acme"
+        ) == .allowed)
+    }
+}
+
+@Test
+func coreServingRetainsDistinctSupabaseAliases() throws {
+    let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 12, count: 32))
+    let core = try servingCore(
+        deviceID: UUID(),
+        recipientIDs: [UUID()],
+        signingKey: signingKey
+    )
+    let serving = CoreVaultServing(core: core, recipientID: UUID()) { _ in }
+    try serving.configureSupabase(
+        alias: "supabase.acme",
+        projectRef: "abcdefghijklmnopqrst",
+        project: "acme"
+    )
+    try serving.configureSupabase(
+        alias: "supabase.other",
+        projectRef: "tsrqponmlkjihgfedcba",
+        project: "other"
+    )
+    let acme = try #require(serving.agentBinding(service: "supabase.acme"))
+    #expect(acme.project == "acme")
+    #expect(acme.projectRef == "abcdefghijklmnopqrst")
+    #expect(acme.records == ["SUPABASE_URL", "SUPABASE_KEY"])
+    #expect(serving.agentBinding(service: "supabase.other")?.project == "other")
+    #expect(serving.agentBinding(service: "supabase.missing") == nil)
+    #expect(throws: VaultCoreError.operation(code: 9, message: "invalid state")) {
+        try serving.configureSupabase(
+            alias: "supabase.acme",
+            projectRef: "abcdefghijklmnopqrst",
+            project: "acme"
+        )
+    }
 }
 
 @Test
