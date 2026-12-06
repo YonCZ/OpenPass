@@ -10,6 +10,7 @@ use openpass_core::format::{self, KeyProvider, RecipientStanza, StanzaKind};
 use openpass_core::model::{SecretKind, VaultPayload, VaultRecord};
 use openpass_core::records::VaultRecords;
 use openpass_core::sync::{MergeCryptography, merge_remote};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -120,14 +121,24 @@ fn remote_envelope(
         .unwrap()
 }
 
-fn public_keys() -> DevicePublicKeys {
-    let mut p256_public_key = vec![0; 65];
-    p256_public_key[0] = 4;
+fn public_keys(seed: u8) -> DevicePublicKeys {
+    let p256_public_key = p256::SecretKey::from_slice(&[seed; 32])
+        .unwrap()
+        .public_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec();
     DevicePublicKeys {
         stanza_kind: StanzaKind::MacSepPqHybrid,
-        mlkem_public_key: vec![1; 1184],
+        mlkem_public_key: vec![seed; 1184],
         p256_public_key,
     }
+}
+
+fn writer_public_key(seed: u8) -> [u8; 32] {
+    SigningKey::from_bytes(&[seed; 32])
+        .verifying_key()
+        .to_bytes()
 }
 
 #[test]
@@ -367,28 +378,53 @@ fn merge_results_are_commutative_and_deterministic() {
 
 #[test]
 fn device_directory_validates_keys_unique_ids_and_limits() {
-    let mut invalid_keys = public_keys();
+    let mut invalid_keys = public_keys(1);
     invalid_keys.mlkem_public_key.pop();
     let mut directory = DeviceDirectory::default();
     assert!(matches!(
-        directory.add(LOCAL_WRITER, FIRST_RECIPIENT, invalid_keys),
+        directory.add(
+            LOCAL_WRITER,
+            FIRST_RECIPIENT,
+            invalid_keys,
+            writer_public_key(1)
+        ),
         Err(Error::InvalidDeviceKeys)
     ));
-    let mut invalid_keys = public_keys();
+    let mut invalid_keys = public_keys(1);
     invalid_keys.p256_public_key[0] = 2;
     assert!(matches!(
-        directory.add(LOCAL_WRITER, FIRST_RECIPIENT, invalid_keys),
+        directory.add(
+            LOCAL_WRITER,
+            FIRST_RECIPIENT,
+            invalid_keys,
+            writer_public_key(1)
+        ),
         Err(Error::InvalidDeviceKeys)
     ));
     directory
-        .add(LOCAL_WRITER, FIRST_RECIPIENT, public_keys())
+        .add(
+            LOCAL_WRITER,
+            FIRST_RECIPIENT,
+            public_keys(1),
+            writer_public_key(1),
+        )
         .unwrap();
     assert!(matches!(
-        directory.add(LOCAL_WRITER, SECOND_RECIPIENT, public_keys()),
+        directory.add(
+            LOCAL_WRITER,
+            SECOND_RECIPIENT,
+            public_keys(2),
+            writer_public_key(2)
+        ),
         Err(Error::DuplicateDevice)
     ));
     assert!(matches!(
-        directory.add(REMOTE_WRITER, FIRST_RECIPIENT, public_keys()),
+        directory.add(
+            REMOTE_WRITER,
+            FIRST_RECIPIENT,
+            public_keys(2),
+            writer_public_key(2)
+        ),
         Err(Error::DuplicateDevice)
     ));
     for index in 1..=15u8 {
@@ -396,7 +432,8 @@ fn device_directory_validates_keys_unique_ids_and_limits() {
             .add(
                 Uuid::from_bytes([index; 16]),
                 Uuid::from_bytes([index.wrapping_add(16); 16]),
-                public_keys(),
+                public_keys(index.wrapping_add(16)),
+                writer_public_key(index.wrapping_add(16)),
             )
             .unwrap();
     }
@@ -404,7 +441,8 @@ fn device_directory_validates_keys_unique_ids_and_limits() {
         directory.add(
             Uuid::from_bytes([99; 16]),
             Uuid::from_bytes([100; 16]),
-            public_keys()
+            public_keys(99),
+            writer_public_key(99)
         ),
         Err(Error::LimitExceeded)
     ));
@@ -414,18 +452,36 @@ fn device_directory_validates_keys_unique_ids_and_limits() {
 fn pure_recipient_removal_and_last_writer_refusal_stay_explicit() {
     let mut directory = DeviceDirectory::new();
     directory
-        .add(LOCAL_WRITER, FIRST_RECIPIENT, public_keys())
+        .add(
+            LOCAL_WRITER,
+            FIRST_RECIPIENT,
+            public_keys(1),
+            writer_public_key(1),
+        )
         .unwrap();
     directory
-        .add(REMOTE_WRITER, SECOND_RECIPIENT, public_keys())
+        .add(
+            REMOTE_WRITER,
+            SECOND_RECIPIENT,
+            public_keys(2),
+            writer_public_key(2),
+        )
         .unwrap();
     let plan = DevicePlan::new(LOCAL_WRITER, directory).unwrap();
     assert!(matches!(
-        plan.clone().remove(LOCAL_WRITER),
+        plan.clone().remove(VAULT, LOCAL_WRITER),
         Err(Error::LastWriter)
     ));
-    let retained = plan.remove(REMOTE_WRITER).unwrap();
-    assert_eq!(retained.retained_recipient_ids(), vec![FIRST_RECIPIENT]);
+    let revocation = plan.remove(VAULT, REMOTE_WRITER).unwrap();
+    assert_eq!(revocation.retained_recipient_ids, vec![FIRST_RECIPIENT]);
+    assert_eq!(revocation.revoked_device.device_id, REMOTE_WRITER);
+    assert_eq!(revocation.revoked_device.recipient_id, SECOND_RECIPIENT);
+    assert_eq!(
+        revocation.revoked_device.writer_verifying_key,
+        writer_public_key(2)
+    );
+    assert_eq!(revocation.revision_cleanup.vault_id, VAULT);
+    assert_eq!(revocation.revision_cleanup.writer_device_id, REMOTE_WRITER);
 
     let first = TestProvider::new(FIRST_RECIPIENT);
     let second = TestProvider::new(SECOND_RECIPIENT);
@@ -445,6 +501,11 @@ fn pure_recipient_removal_and_last_writer_refusal_stay_explicit() {
         |_| Some(signing_key.verifying_key()),
     )
     .unwrap();
+    let retained = format::open(merged.as_bytes(), &first, VAULT, |_| {
+        Some(signing_key.verifying_key())
+    })
+    .unwrap();
+    assert_eq!(retained, *merged.pending.records.payload());
     assert!(matches!(
         format::open(merged.as_bytes(), &second, VAULT, |_| {
             Some(signing_key.verifying_key())
