@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import LocalAuthentication
 import Testing
@@ -28,6 +29,36 @@ private final class ClipboardDouble: ClipboardStore {
     func replaceExternally() {
         changeCount += 1
         value = "unrelated user copy"
+    }
+}
+
+private final class PasteboardDouble: SystemPasteboard {
+    private(set) var changeCount = 0
+    private(set) var value: String?
+    private(set) var concealedData: Data?
+    private(set) var clearCalls = 0
+    var concealedWriteSucceeds = true
+
+    func clearContents() -> Int {
+        changeCount += 1
+        if value != nil { clearCalls += 1 }
+        value = nil
+        concealedData = nil
+        return changeCount
+    }
+
+    func setString(_ string: String, forType type: NSPasteboard.PasteboardType) -> Bool {
+        guard type == .string else { return false }
+        value = string
+        return true
+    }
+
+    func setData(_ data: Data?, forType type: NSPasteboard.PasteboardType) -> Bool {
+        guard type == NSPasteboard.PasteboardType(SecureClipboard.concealedType), concealedWriteSucceeds else {
+            return false
+        }
+        concealedData = data
+        return true
     }
 }
 
@@ -110,6 +141,24 @@ func clipboardWritesConcealedValueAndCancelsPriorClear() {
     scheduler.tasks[1].fire()
     #expect(store.clearCalls == 1)
     #expect(store.value == nil)
+}
+
+@Test
+func concealedTypeFailureClearsSecretAndSuccessfulWriteAddsNoCleanup() {
+    let failedPasteboard = PasteboardDouble()
+    failedPasteboard.concealedWriteSucceeds = false
+    let failedStore = SystemClipboardStore(pasteboard: failedPasteboard)
+    #expect(!failedStore.write(secret: "palette fixture value", concealedType: SecureClipboard.concealedType))
+    #expect(failedPasteboard.clearCalls == 1)
+    #expect(failedPasteboard.value == nil)
+    #expect(failedPasteboard.concealedData == nil)
+
+    let successfulPasteboard = PasteboardDouble()
+    let successfulStore = SystemClipboardStore(pasteboard: successfulPasteboard)
+    #expect(successfulStore.write(secret: "palette fixture value", concealedType: SecureClipboard.concealedType))
+    #expect(successfulPasteboard.clearCalls == 0)
+    #expect(successfulPasteboard.value == "palette fixture value")
+    #expect(successfulPasteboard.concealedData == Data([1]))
 }
 
 @Test
