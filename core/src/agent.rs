@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -289,7 +290,7 @@ impl RouteSpec {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RecordBinding {
     project: String,
     record: String,
@@ -464,6 +465,140 @@ impl ServiceSpec {
 
 pub type TypedArguments = BTreeMap<String, String>;
 pub type TypedHeaders = BTreeMap<String, String>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentRequestPlan {
+    service: String,
+    operation: String,
+    origin: String,
+    target: String,
+    method: Method,
+    records: Vec<RecordBinding>,
+    headers_digest: [u8; 32],
+    body_digest: [u8; 32],
+    request_digest: [u8; 32],
+}
+
+impl AgentRequestPlan {
+    pub fn new(
+        service: &ServiceSpec,
+        method: Method,
+        path: &str,
+        headers: &TypedHeaders,
+        body: Option<&[u8]>,
+    ) -> AgentResult<Self> {
+        service.validate()?;
+        let route = matching_route(service, method, path).ok_or(AgentError::Denied)?;
+        let prepared = build_request(service, route, method, path, headers, body)?;
+        let target = render_request_target(route, path)?;
+        let records = service
+            .endpoint
+            .iter()
+            .cloned()
+            .chain(service.bindings.iter().map(|binding| RecordBinding {
+                project: binding.project.clone(),
+                record: binding.record.clone(),
+            }))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let headers_digest = digest_headers(headers);
+        let body_digest = digest_body(body);
+        let mut plan = Self {
+            service: service.name.clone(),
+            operation: route.operation.clone(),
+            origin: service.origin.clone(),
+            target,
+            method,
+            records,
+            headers_digest,
+            body_digest,
+            request_digest: [0; 32],
+        };
+        plan.request_digest = plan.calculate_request_digest();
+        debug_assert_eq!(prepared.request.body(), body.unwrap_or_default());
+        Ok(plan)
+    }
+
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    pub fn operation(&self) -> &str {
+        &self.operation
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    pub fn records(&self) -> &[RecordBinding] {
+        &self.records
+    }
+
+    pub fn headers_digest(&self) -> &[u8; 32] {
+        &self.headers_digest
+    }
+
+    pub fn body_digest(&self) -> &[u8; 32] {
+        &self.body_digest
+    }
+
+    pub fn request_digest(&self) -> &[u8; 32] {
+        &self.request_digest
+    }
+
+    fn calculate_request_digest(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        for field in [
+            self.service.as_bytes(),
+            self.operation.as_bytes(),
+            self.origin.as_bytes(),
+            self.target.as_bytes(),
+            self.method.as_str().as_bytes(),
+        ] {
+            update_digest_field(&mut digest, field);
+        }
+        for record in &self.records {
+            update_digest_field(&mut digest, record.project.as_bytes());
+            update_digest_field(&mut digest, record.record.as_bytes());
+        }
+        digest.update(self.headers_digest);
+        digest.update(self.body_digest);
+        digest.finalize().into()
+    }
+}
+
+fn update_digest_field(digest: &mut Sha256, value: &[u8]) {
+    digest.update((value.len() as u64).to_be_bytes());
+    digest.update(value);
+}
+
+fn digest_headers(headers: &TypedHeaders) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    for (name, value) in headers {
+        update_digest_field(&mut digest, name.as_bytes());
+        update_digest_field(&mut digest, value.as_bytes());
+    }
+    digest.finalize().into()
+}
+
+fn digest_body(body: Option<&[u8]>) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update([u8::from(body.is_some())]);
+    if let Some(body) = body {
+        digest.update(body);
+    }
+    digest.finalize().into()
+}
 
 struct PreparedRequest {
     request: AgentRequest,

@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 
 use openpass_core::agent::{
-    AgentError, AgentGateway, AgentRequest, Method, ServiceSpec, Transport, TransportError,
-    TransportResponse, TypedHeaders, rest_service,
+    AgentError, AgentGateway, AgentRequest, AgentRequestPlan, Method, ServiceSpec, Transport,
+    TransportError, TransportResponse, TypedHeaders, rest_service,
 };
 use openpass_core::audit::{AuditEntry, AuditLog, AuditSink};
 use openpass_core::error::{Error, Result};
@@ -117,6 +117,28 @@ fn gateway(response: Option<Vec<u8>>) -> AgentGateway<FakeTransport> {
 
 fn service() -> ServiceSpec {
     rest_service("supabase.analytics", ORIGIN, "acme").unwrap()
+}
+
+#[test]
+fn plan_normalizes_target_and_deduplicates_shared_endpoint_and_header_records() {
+    let plan = AgentRequestPlan::new(
+        &service(),
+        Method::Get,
+        "/rest/v1/people",
+        &rest_headers(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(plan.origin(), ORIGIN);
+    assert_eq!(plan.target(), "/rest/v1/people?limit=100");
+    assert_eq!(plan.method(), Method::Get);
+    assert_eq!(
+        plan.records()
+            .iter()
+            .map(|record| (record.project(), record.record()))
+            .collect::<Vec<_>>(),
+        vec![("acme", "SUPABASE_KEY"), ("acme", "SUPABASE_URL")]
+    );
 }
 
 #[test]

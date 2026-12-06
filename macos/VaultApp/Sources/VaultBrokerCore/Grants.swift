@@ -205,9 +205,103 @@ final class ConnectionMetadataGrantStore: @unchecked Sendable {
     }
 }
 
+final class OperationGrantStore: @unchecked Sendable {
+    static let lifetime: UInt64 = 60
+
+    struct ApprovedOperation {
+        let plan: VaultAgentRequestPlan
+        let records: Set<VaultAgentRecordBinding>
+    }
+
+    enum ConsumeResult {
+        case approved(ApprovedOperation)
+        case denied
+        case expired
+    }
+
+    private struct Entry {
+        let session: UUID
+        let role: VaultConnectionRole
+        let plan: VaultAgentRequestPlan
+        let epoch: UInt64
+        let expiresAt: UInt64
+    }
+
+    private let lock = NSLock()
+    private let clock: any VaultClock
+    private var entries: [UUID: Entry] = [:]
+
+    init(clock: any VaultClock = SystemVaultClock()) {
+        self.clock = clock
+    }
+
+    func insert(
+        id: UUID,
+        session: ConnectionSession,
+        plan: VaultAgentRequestPlan,
+        epoch: UInt64,
+        expiresAt: UInt64,
+        isActive: () -> Bool
+    ) -> Bool {
+        lock.lock()
+        guard isActive() else {
+            lock.unlock()
+            return false
+        }
+        entries[id] = Entry(
+            session: session.id,
+            role: session.role,
+            plan: plan,
+            epoch: epoch,
+            expiresAt: expiresAt
+        )
+        lock.unlock()
+        return true
+    }
+
+    func consume(
+        id: UUID?,
+        session: ConnectionSession,
+        plan: VaultAgentRequestPlan,
+        epoch: UInt64,
+        isActive: () -> Bool
+    ) -> ConsumeResult {
+        guard let id, let now = try? clock.now() else { return .denied }
+        lock.lock()
+        guard let entry = entries[id],
+              isActive(),
+              session.role == .mcp,
+              entry.session == session.id,
+              entry.role == session.role,
+              entry.plan == plan,
+              entry.epoch == epoch
+        else {
+            lock.unlock()
+            return .denied
+        }
+        entries.removeValue(forKey: id)
+        lock.unlock()
+        guard now < entry.expiresAt else { return .expired }
+        return .approved(ApprovedOperation(plan: entry.plan, records: Set(entry.plan.records)))
+    }
+
+    func erase(session: UUID) {
+        lock.lock()
+        entries = entries.filter { $0.value.session != session }
+        lock.unlock()
+    }
+
+    func eraseAll() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
+    }
+}
+
 final class ScopedVaultAuthorization: VaultAuthorization, @unchecked Sendable {
     private enum Scope {
-        case client(UUID, String?)
+        case client(UUID)
+        case approvedOperation(Set<VaultAgentRecordBinding>)
         case ownerPalette
         case ownerMetadataSearch(String)
     }
@@ -219,9 +313,14 @@ final class ScopedVaultAuthorization: VaultAuthorization, @unchecked Sendable {
         self.grants = grants
     }
 
-    func scope(to session: UUID, service: String? = nil) {
+    func scope(to session: UUID) {
         precondition(activeScope == nil)
-        activeScope = .client(session, service)
+        activeScope = .client(session)
+    }
+
+    func scopeToApprovedOperation(_ records: Set<VaultAgentRecordBinding>) {
+        precondition(activeScope == nil)
+        activeScope = .approvedOperation(records)
     }
 
     func scopeToOwnerPalette() {
@@ -240,8 +339,10 @@ final class ScopedVaultAuthorization: VaultAuthorization, @unchecked Sendable {
 
     func authorize(project: String, name: String, now: UInt64) throws -> VaultAuthorizationDecision {
         switch activeScope {
-        case .client(let session, let service):
-            grants.decision(session: session, project: project, key: name, service: service, now: now)
+        case .client(let session):
+            grants.decision(session: session, project: project, key: name, now: now)
+        case .approvedOperation(let records):
+            records.contains(VaultAgentRecordBinding(project: project, record: name)) ? .allowed : .recordDenied
         case .ownerPalette:
             .allowed
         case .ownerMetadataSearch(let approvedProject):

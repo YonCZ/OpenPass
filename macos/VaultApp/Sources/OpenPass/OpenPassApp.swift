@@ -1,5 +1,6 @@
 import SwiftUI
 import VaultBrokerCore
+import VaultCoreFFI
 import VaultProtocol
 
 private let ink = Color(red: 11 / 255, green: 14 / 255, blue: 19 / 255)
@@ -172,11 +173,18 @@ private struct GrantApprovalView: View {
                 if let service = request.service {
                     LabeledContent("Service", value: service)
                 }
+                if case .agentRequest(let plan) = request.capability {
+                    LabeledContent("Origin", value: plan.origin)
+                    LabeledContent("Path", value: plan.target)
+                    LabeledContent("Method", value: plan.method)
+                }
                 LabeledContent("Client", value: request.role == .mcp ? "MCP agent" : "Command line")
             }
-            Picker("Access duration", selection: $model.selectedDuration) {
-                ForEach(durations, id: \.self) { duration in
-                    Text(duration.label).tag(duration)
+            if !request.capability.isOneShot {
+                Picker("Access duration", selection: $model.selectedDuration) {
+                    ForEach(durations, id: \.self) { duration in
+                        Text(duration.label).tag(duration)
+                    }
                 }
             }
             Text(detail)
@@ -200,9 +208,8 @@ private struct GrantApprovalView: View {
     private var title: String {
         switch request.capability {
         case .metadataSearch: "Allow metadata search"
-        case .restUse: "Allow REST reads"
-        case .credentialUse(_, _, .some): "Allow typed service access"
-        case .credentialUse(_, _, .none): "Allow command-line access"
+        case .agentRequest: "Allow one HTTP request"
+        case .credentialUse: "Allow command-line access"
         }
     }
 
@@ -210,11 +217,9 @@ private struct GrantApprovalView: View {
         switch request.capability {
         case .metadataSearch:
             "Metadata search returns only project, record name, and kind. It does not return secrets."
-        case .credentialUse(_, _, .some):
-            "Approval applies only to this service credential and the current MCP connection."
-        case .restUse:
-            "Approval grants read use of the named records for this service and project on the current MCP connection. No record values or origin are shown."
-        case .credentialUse(_, _, .none):
+        case .agentRequest:
+            "Approval allows exactly this request once on the current MCP connection. It expires after one minute."
+        case .credentialUse:
             "Approval applies only to this record and the current command-line connection."
         }
     }

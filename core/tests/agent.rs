@@ -2,9 +2,9 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use openpass_core::agent::{
-    AgentError, AgentGateway, AgentRequest, BodyPolicy, FixedHeader, Method, PathTemplate,
-    RouteSpec, SecretBinding, ServiceSpec, Transport, TransportError, TransportResponse,
-    TypedHeaders, UreqTransport, github_service, reject_unknown_service,
+    AgentError, AgentGateway, AgentRequest, AgentRequestPlan, BodyPolicy, FixedHeader, Method,
+    PathTemplate, RouteSpec, SecretBinding, ServiceSpec, Transport, TransportError,
+    TransportResponse, TypedHeaders, UreqTransport, github_service, reject_unknown_service,
 };
 use openpass_core::audit::{
     AuditEntry, AuditKind, AuditLog, AuditSink, MAX_EVENTS, PersistentAuditLog, SharedAudit,
@@ -183,6 +183,73 @@ fn custom_service(method: Method, prefix: &str) -> ServiceSpec {
         SecretBinding::new("acme", "GITHUB_TOKEN", "authorization", prefix).unwrap(),
     )
     .unwrap()
+}
+
+#[test]
+fn request_plan_binds_canonical_request_without_secret_resolution_or_body_disclosure() {
+    let service = custom_service(Method::Post, "Bearer ");
+    let body = br#"{"title":"private-body-canary"}"#;
+    let plan = AgentRequestPlan::new(
+        &service,
+        Method::Post,
+        "/v1/items/42?state=open",
+        &custom_headers("Bearer "),
+        Some(body),
+    )
+    .unwrap();
+    assert_eq!(plan.service(), "test");
+    assert_eq!(plan.operation(), "test.read");
+    assert_eq!(plan.origin(), "https://api.example.com");
+    assert_eq!(plan.target(), "/v1/items/42?state=open");
+    assert_eq!(plan.method(), Method::Post);
+    assert_eq!(plan.records().len(), 1);
+    assert_eq!(plan.records()[0].project(), "acme");
+    assert_eq!(plan.records()[0].record(), "GITHUB_TOKEN");
+    assert_ne!(plan.request_digest(), &[0; 32]);
+    let debug = format!("{plan:?}");
+    assert!(!debug.contains("private-body-canary"));
+    assert!(!debug.contains(SECRET));
+    assert!(!debug.contains("text/plain"));
+
+    let changed_body = AgentRequestPlan::new(
+        &service,
+        Method::Post,
+        "/v1/items/42?state=open",
+        &custom_headers("Bearer "),
+        Some(br#"{"title":"changed"}"#),
+    )
+    .unwrap();
+    assert_ne!(plan.body_digest(), changed_body.body_digest());
+    assert_ne!(plan.request_digest(), changed_body.request_digest());
+
+    let changed_headers = AgentRequestPlan::new(
+        &service,
+        Method::Post,
+        "/v1/items/42?state=open",
+        &custom_headers("Token "),
+        Some(body),
+    );
+    assert_eq!(changed_headers, Err(AgentError::InvalidArguments));
+
+    let absent_body = AgentRequestPlan::new(
+        &service,
+        Method::Post,
+        "/v1/items/42?state=open",
+        &custom_headers("Bearer "),
+        None,
+    )
+    .unwrap();
+    assert_ne!(plan.body_digest(), absent_body.body_digest());
+    assert_eq!(
+        AgentRequestPlan::new(
+            &service,
+            Method::Get,
+            "/v1/items/42?state=open",
+            &custom_headers("Bearer "),
+            Some(body),
+        ),
+        Err(AgentError::Denied)
+    );
 }
 
 #[test]

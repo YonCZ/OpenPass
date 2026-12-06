@@ -1072,6 +1072,50 @@ func agentRejectsOversizedAndMalformedInputsWithoutResponseBuffers() throws {
 }
 
 @Test
+func agentPlanExportsCanonicalMetadataAndDigestsWithoutAuthorization() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    let origin = "https://abcdefghijklmnopqrst.supabase.co"
+    try host.core.configureRest(alias: "supabase.acme", origin: origin, project: "acme")
+    host.authorization.clearCalls()
+    let headers = [
+        "apikey": "${SUPABASE_KEY}",
+        "authorization": "Bearer ${SUPABASE_KEY}",
+    ]
+    let plan = try host.core.agentPlan(
+        service: "supabase.acme",
+        method: "GET",
+        path: "/rest/v1/people?select=id%2Cname",
+        headers: headers,
+        body: nil
+    )
+    #expect(plan.service == "supabase.acme")
+    #expect(plan.operation == "rest.read")
+    #expect(plan.origin == origin)
+    #expect(plan.target == "/rest/v1/people?select=id%2Cname&limit=100")
+    #expect(plan.method == "GET")
+    #expect(plan.project == "acme")
+    #expect(plan.records == [
+        VaultAgentRecordBinding(project: "acme", record: "SUPABASE_KEY"),
+        VaultAgentRecordBinding(project: "acme", record: "SUPABASE_URL"),
+    ])
+    #expect(plan.headersDigest.count == 32)
+    #expect(plan.bodyDigest.count == 32)
+    #expect(plan.requestDigest.count == 32)
+    #expect(host.authorization.calls.isEmpty)
+    host.expectStatus(OP_STATUS_INVALID_ARGUMENT) {
+        _ = try host.core.agentPlan(
+            service: "supabase.acme",
+            method: "GET",
+            path: "/rest/v1/people",
+            headers: headers,
+            body: "private body"
+        )
+    }
+    #expect(host.authorization.calls.isEmpty)
+}
+
+@Test
 func p256X963PublicKeyMatchesFFIWidth() throws {
     let key = P256.KeyAgreement.PrivateKey()
     #expect(key.publicKey.x963Representation.count == 65)

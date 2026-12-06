@@ -38,7 +38,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "OpenPass",
-            dependencies: ["VaultProtocol", "VaultBrokerCore"],
+            dependencies: [
+                "VaultProtocol",
+                "VaultBrokerCore",
+                .product(name: "VaultCoreFFI", package: "VaultCoreFFI")
+            ],
             resources: [.process("Resources")]
         ),
         .testTarget(

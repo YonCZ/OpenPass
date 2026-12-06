@@ -469,6 +469,51 @@ public final class VaultAgentRequest: NSObject, NSSecureCoding, @unchecked Senda
     public override var debugDescription: String { "VaultAgentRequest" }
 }
 
+@objc(VaultAgentGrantReply)
+public final class VaultAgentGrantReply: NSObject, NSSecureCoding, @unchecked Sendable {
+    public static var supportsSecureCoding: Bool { true }
+    public let statusRaw: Int32
+    public let approvalID: UUID?
+
+    public var status: VaultWireStatus? {
+        VaultWireStatus(rawValue: statusRaw)
+    }
+
+    public init(status: VaultWireStatus, approvalID: UUID? = nil) {
+        statusRaw = status.rawValue
+        self.approvalID = approvalID
+    }
+
+    public required init?(coder: NSCoder) {
+        guard coder.containsValue(forKey: "status") else { return nil }
+        statusRaw = coder.decodeInt32(forKey: "status")
+        if let rawID = coder.decodeObject(of: NSUUID.self, forKey: "approvalID") {
+            approvalID = rawID as UUID
+        } else {
+            if coder.containsValue(forKey: "approvalID") { return nil }
+            approvalID = nil
+        }
+        super.init()
+        guard validationFailure() == nil else { return nil }
+    }
+
+    public func encode(with coder: NSCoder) {
+        coder.encode(statusRaw, forKey: "status")
+        if let approvalID { coder.encode(approvalID as NSUUID, forKey: "approvalID") }
+    }
+
+    public func validationFailure() -> VaultWireStatus? {
+        guard let status else { return .invalidRequest }
+        if status == .ok && approvalID == nil || status != .ok && approvalID != nil {
+            return .invalidRequest
+        }
+        return nil
+    }
+
+    public override var description: String { "VaultAgentGrantReply" }
+    public override var debugDescription: String { "VaultAgentGrantReply" }
+}
+
 @objc(VaultAgentReply)
 public final class VaultAgentReply: NSObject, NSSecureCoding, @unchecked Sendable {
     public static var supportsSecureCoding: Bool { true }
@@ -544,8 +589,12 @@ public protocol VaultMCPServiceProtocol {
     func lock(reply: @escaping (VaultReply) -> Void)
     func search(_ request: VaultSearchRequest, reply: @escaping (VaultSearchReply) -> Void)
     func requestMetadataGrant(_ project: String, reply: @escaping (VaultReply) -> Void)
-    func requestAgentGrant(_ service: String, reply: @escaping (VaultReply) -> Void)
-    func agent(_ request: VaultAgentRequest, reply: @escaping (VaultAgentReply) -> Void)
+    func requestAgentGrant(_ request: VaultAgentRequest, reply: @escaping (VaultAgentGrantReply) -> Void)
+    func agent(
+        _ request: VaultAgentRequest,
+        approvalID: NSUUID?,
+        reply: @escaping (VaultAgentReply) -> Void
+    )
 }
 
 private func wireClasses(_ classes: [AnyClass]) -> Set<AnyHashable> {
@@ -620,27 +669,44 @@ public enum VaultWireInterface {
             argumentIndex: 0,
             ofReply: true
         )
-        for selector in [
-            #selector(VaultMCPServiceProtocol.requestMetadataGrant(_:reply:)),
-            #selector(VaultMCPServiceProtocol.requestAgentGrant(_:reply:))
-        ] {
-            interface.setClasses(
-                wireClasses([NSString.self]),
-                for: selector,
-                argumentIndex: 0,
-                ofReply: false
-            )
-            interface.setClasses(vaultReplyClasses(), for: selector, argumentIndex: 0, ofReply: true)
-        }
         interface.setClasses(
-            wireClasses([VaultAgentRequest.self, NSDictionary.self, NSString.self, NSData.self]),
-            for: #selector(VaultMCPServiceProtocol.agent(_:reply:)),
+            wireClasses([NSString.self]),
+            for: #selector(VaultMCPServiceProtocol.requestMetadataGrant(_:reply:)),
             argumentIndex: 0,
             ofReply: false
         )
         interface.setClasses(
+            vaultReplyClasses(),
+            for: #selector(VaultMCPServiceProtocol.requestMetadataGrant(_:reply:)),
+            argumentIndex: 0,
+            ofReply: true
+        )
+        for selector in [
+            #selector(VaultMCPServiceProtocol.requestAgentGrant(_:reply:)),
+            #selector(VaultMCPServiceProtocol.agent(_:approvalID:reply:))
+        ] {
+            interface.setClasses(
+                wireClasses([VaultAgentRequest.self, NSDictionary.self, NSString.self, NSData.self]),
+                for: selector,
+                argumentIndex: 0,
+                ofReply: false
+            )
+        }
+        interface.setClasses(
+            wireClasses([VaultAgentGrantReply.self, NSUUID.self, NSString.self]),
+            for: #selector(VaultMCPServiceProtocol.requestAgentGrant(_:reply:)),
+            argumentIndex: 0,
+            ofReply: true
+        )
+        interface.setClasses(
+            wireClasses([NSUUID.self]),
+            for: #selector(VaultMCPServiceProtocol.agent(_:approvalID:reply:)),
+            argumentIndex: 1,
+            ofReply: false
+        )
+        interface.setClasses(
             wireClasses([VaultAgentReply.self, NSString.self]),
-            for: #selector(VaultMCPServiceProtocol.agent(_:reply:)),
+            for: #selector(VaultMCPServiceProtocol.agent(_:approvalID:reply:)),
             argumentIndex: 0,
             ofReply: true
         )

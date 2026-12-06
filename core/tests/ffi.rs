@@ -1109,6 +1109,134 @@ fn test_agent_execute(
     (status, response_status, text)
 }
 
+#[cfg(feature = "ffi-test-fixtures")]
+struct PlanSnapshot {
+    origin: String,
+    target: String,
+    method: String,
+    records: Vec<(String, String)>,
+    headers_digest: [u8; 32],
+    body_digest: [u8; 32],
+    request_digest: [u8; 32],
+}
+
+#[cfg(feature = "ffi-test-fixtures")]
+fn test_agent_plan(
+    fixture: &Fixture,
+    service: &str,
+    operation: &str,
+    arguments: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> (i32, Option<PlanSnapshot>) {
+    let (path, request_headers) = test_request_parts(operation, arguments);
+    let headers = request_headers
+        .iter()
+        .map(|(name, value)| OpAgentHeader {
+            name: name.as_ptr(),
+            name_length: name.len(),
+            value: value.as_ptr(),
+            value_length: value.len(),
+        })
+        .collect::<Vec<_>>();
+    let mut output: OpAgentRequestPlan = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        op_core_agent_plan(
+            fixture.core,
+            service.as_ptr(),
+            service.len(),
+            b"GET".as_ptr(),
+            3,
+            path.as_ptr(),
+            path.len(),
+            headers.as_ptr(),
+            headers.len(),
+            body.map_or(ptr::null(), |body| body.as_ptr()),
+            body.map_or(0, |body| body.len()),
+            &mut output,
+        )
+    };
+    let snapshot = (status == OpStatus::Ok as i32).then(|| PlanSnapshot {
+        origin: buffer_text(&output.origin).to_owned(),
+        target: buffer_text(&output.target).to_owned(),
+        method: buffer_text(&output.method).to_owned(),
+        records: unsafe { slice::from_raw_parts(output.records, output.record_count) }
+            .iter()
+            .map(|record| {
+                (
+                    buffer_text(&record.project).to_owned(),
+                    buffer_text(&record.record).to_owned(),
+                )
+            })
+            .collect(),
+        headers_digest: output.headers_digest,
+        body_digest: output.body_digest,
+        request_digest: output.request_digest,
+    });
+    unsafe { op_agent_request_plan_free(&mut output) };
+    assert!(output.records.is_null());
+    assert_eq!(output.record_count, 0);
+    (status, snapshot)
+}
+
+#[cfg(feature = "ffi-test-fixtures")]
+#[test]
+fn agent_plan_has_no_record_audit_or_transport_side_effects() {
+    use openpass_core::audit::PersistentAuditLog;
+
+    let directory = std::env::temp_dir().join(format!("openpass-plan-audit-{}", Uuid::new_v4()));
+    let path = directory.join("agent.cbor");
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        test_configure_agent_audit(&fixture, &path),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(
+        test_register_rest(
+            &fixture,
+            "analytics",
+            "https://abcdefghijklmnopqrst.supabase.co",
+            "acme"
+        ),
+        OpStatus::Ok as i32
+    );
+    fixture.state.authorization_calls.clear();
+    let transport_calls = op_core_test_agent_transport_count();
+    let (status, plan) = test_agent_plan(&fixture, "analytics", "rows.list", &[], None);
+    assert_eq!(status, OpStatus::Ok as i32);
+    let plan = plan.unwrap();
+    assert_eq!(plan.origin, "https://abcdefghijklmnopqrst.supabase.co");
+    assert_eq!(plan.target, "/rest/v1/missing?limit=100");
+    assert_eq!(plan.method, "GET");
+    assert_eq!(
+        plan.records,
+        vec![
+            ("acme".to_owned(), "SUPABASE_KEY".to_owned()),
+            ("acme".to_owned(), "SUPABASE_URL".to_owned())
+        ]
+    );
+    assert_ne!(plan.request_digest, [0; 32]);
+    assert_ne!(plan.headers_digest, [0; 32]);
+    assert_ne!(plan.body_digest, [0; 32]);
+    for (service, operation, body, expected) in [
+        ("analytics", "unknown", None, OpStatus::AgentDenied),
+        ("missing", "rows.list", None, OpStatus::AgentDenied),
+        (
+            "analytics",
+            "rows.list",
+            Some(b"private-body".as_slice()),
+            OpStatus::InvalidArgument,
+        ),
+    ] {
+        let (status, plan) = test_agent_plan(&fixture, service, operation, &[], body);
+        assert_eq!(status, expected as i32);
+        assert!(plan.is_none());
+    }
+    assert!(fixture.state.authorization_calls.is_empty());
+    assert_eq!(op_core_test_agent_transport_count(), transport_calls);
+    assert_eq!(PersistentAuditLog::open(&path).unwrap().events().len(), 0);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn persistent_agent_audit_is_shared_reloaded_and_redacted() {
     use openpass_core::audit::PersistentAuditLog;

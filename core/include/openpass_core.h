@@ -114,6 +114,24 @@ typedef struct OpAgentResponse {
     OpBuffer body;
 } OpAgentResponse;
 
+typedef struct OpAgentRecordBinding {
+    OpBuffer project;
+    OpBuffer record;
+} OpAgentRecordBinding;
+
+typedef struct OpAgentRequestPlan {
+    OpBuffer service;
+    OpBuffer operation;
+    OpBuffer origin;
+    OpBuffer target;
+    OpBuffer method;
+    OpAgentRecordBinding *records;
+    size_t record_count;
+    uint8_t headers_digest[32];
+    uint8_t body_digest[32];
+    uint8_t request_digest[32];
+} OpAgentRequestPlan;
+
 typedef struct OpHybridPublicMaterial {
     uint8_t *mlkem_ciphertext;
     size_t mlkem_ciphertext_length;
@@ -327,6 +345,20 @@ OpStatus op_core_register_rest(
     const uint8_t *project,
     size_t project_length);
 
+OpStatus op_core_agent_plan(
+    OpCore *core,
+    const uint8_t *service,
+    size_t service_length,
+    const uint8_t *method,
+    size_t method_length,
+    const uint8_t *path,
+    size_t path_length,
+    const OpAgentHeader *headers,
+    size_t header_count,
+    const uint8_t *body,
+    size_t body_length,
+    OpAgentRequestPlan *output);
+
 OpStatus op_core_agent_execute(
     OpCore *core,
     const uint8_t *service,
@@ -341,6 +373,7 @@ OpStatus op_core_agent_execute(
     size_t body_length,
     OpAgentResponse *output);
 
+void op_agent_request_plan_free(OpAgentRequestPlan *plan);
 void op_agent_response_free(OpAgentResponse *response);
 void op_record_metadata_free(OpRecordMetadata *metadata);
 void op_record_list_free(OpRecordList *list);

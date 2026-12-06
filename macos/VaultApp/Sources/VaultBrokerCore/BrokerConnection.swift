@@ -39,6 +39,7 @@ extension NSXPCConnection: XPCConnectionManaging {}
 public final class VaultBroker: @unchecked Sendable {
     let grants: ConnectionGrantStore
     let metadataGrants: ConnectionMetadataGrantStore
+    let operationGrants: OperationGrantStore
     public let vault: SerializedVault
     public let approvals: GrantCoordinator
     private let clock: any VaultClock
@@ -54,7 +55,12 @@ public final class VaultBroker: @unchecked Sendable {
         self.approvals = approvals
         grants = ConnectionGrantStore(clock: clock)
         metadataGrants = ConnectionMetadataGrantStore(clock: clock)
-        vault = SerializedVault(grants: grants, metadataGrants: metadataGrants)
+        operationGrants = OperationGrantStore(clock: clock)
+        vault = SerializedVault(
+            grants: grants,
+            metadataGrants: metadataGrants,
+            operationGrants: operationGrants
+        )
     }
 
     func makeConnection(role: VaultConnectionRole = .cli) -> (VaultConnection, ConnectionSession) {
@@ -70,6 +76,7 @@ public final class VaultBroker: @unchecked Sendable {
         approvals.cancel(session: session.id)
         grants.erase(session: session.id)
         metadataGrants.erase(session: session.id)
+        operationGrants.erase(session: session.id)
         sessionLock.lock()
         sessions.removeValue(forKey: session.id)
         sessionLock.unlock()
@@ -150,7 +157,7 @@ public final class VaultBroker: @unchecked Sendable {
         }
         approvals.waitForSubmission(
             session: session,
-            capability: .credentialUse(project: request.project, key: request.key, service: nil),
+            capability: .credentialUse(project: request.project, key: request.key),
             epoch: snapshot.epoch,
             now: now,
             reply: reply
@@ -194,53 +201,30 @@ public final class VaultBroker: @unchecked Sendable {
 
     func requestAgentGrant(
         session: ConnectionSession,
-        service: String,
-        reply: @escaping (VaultReply) -> Void
+        request: VaultAgentRequest,
+        reply: @escaping (VaultAgentGrantReply) -> Void
     ) {
         guard session.isActive, session.role == .mcp else {
-            reply(VaultReply(status: .denied))
+            reply(VaultAgentGrantReply(status: .denied))
             return
         }
-        guard VaultAgentRequest(service: service, method: "GET", path: "/").validationFailure() == nil,
-              let now = now()
-        else {
-            reply(VaultReply(status: .denied))
+        guard request.validationFailure() == nil, let now = now() else {
+            reply(VaultAgentGrantReply(status: .denied))
             return
         }
         let snapshot = vault.snapshot()
         guard snapshot.status == .ok else {
-            reply(VaultReply(status: snapshot.status))
+            reply(VaultAgentGrantReply(status: snapshot.status))
             return
         }
-        guard let binding = vault.agentBinding(service: service) else {
-            reply(VaultReply(status: .denied))
+        let planned = vault.agentPlan(request: request)
+        guard let plan = planned.plan else {
+            reply(VaultAgentGrantReply(status: planned.status))
             return
         }
-        let decisions = binding.records.map { record in
-            grants.decision(
-                session: session.id,
-                project: binding.project,
-                key: record,
-                service: service,
-                now: now
-            )
-        }
-        guard !decisions.allSatisfy({ $0 == .allowed }) else {
-            reply(VaultReply(status: .ok))
-            return
-        }
-        let capability: VaultGrantCapability = if binding.records.count == 1 {
-            .credentialUse(
-                project: binding.project,
-                key: binding.records[0],
-                service: service
-            )
-        } else {
-            .restUse(service: service, project: binding.project, records: binding.records)
-        }
-        approvals.waitForSubmission(
+        approvals.waitForAgentSubmission(
             session: session,
-            capability: capability,
+            plan: plan,
             epoch: snapshot.epoch,
             now: now,
             reply: reply
@@ -259,6 +243,7 @@ public final class VaultBroker: @unchecked Sendable {
     private func invalidateAuthorization() {
         grants.eraseAll()
         metadataGrants.eraseAll()
+        operationGrants.eraseAll()
     }
 }
 
@@ -361,19 +346,26 @@ final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceP
         broker.requestMetadataGrant(session: session, project: project, reply: reply)
     }
 
-    func requestAgentGrant(_ service: String, reply: @escaping (VaultReply) -> Void) {
+    func requestAgentGrant(
+        _ request: VaultAgentRequest,
+        reply: @escaping (VaultAgentGrantReply) -> Void
+    ) {
         guard allows([.mcp]) else {
-            reply(VaultReply(status: .denied))
+            reply(VaultAgentGrantReply(status: .denied))
             return
         }
-        if let failure = VaultAgentRequest(service: service, method: "GET", path: "/").validationFailure() {
-            reply(VaultReply(status: failure))
+        if let failure = request.validationFailure() {
+            reply(VaultAgentGrantReply(status: failure))
             return
         }
-        broker.requestAgentGrant(session: session, service: service, reply: reply)
+        broker.requestAgentGrant(session: session, request: request, reply: reply)
     }
 
-    func agent(_ request: VaultAgentRequest, reply: @escaping (VaultAgentReply) -> Void) {
+    func agent(
+        _ request: VaultAgentRequest,
+        approvalID: NSUUID?,
+        reply: @escaping (VaultAgentReply) -> Void
+    ) {
         guard allows([.mcp]) else {
             reply(VaultAgentReply(status: .denied))
             return
@@ -382,7 +374,11 @@ final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceP
             reply(VaultAgentReply(status: failure))
             return
         }
-        reply(broker.vault.agent(session: session, request: request))
+        reply(broker.vault.agent(
+            session: session,
+            request: request,
+            approvalID: approvalID.map { $0 as UUID }
+        ))
     }
 
     private func allows(_ roles: [VaultConnectionRole]) -> Bool {

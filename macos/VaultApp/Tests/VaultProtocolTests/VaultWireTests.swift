@@ -195,6 +195,16 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
     )) == nil)
     #expect(VaultAgentReply(status: .denied, httpStatus: 200, body: canary).validationFailure() == .invalidRequest)
     #expect(VaultAgentReply(status: .ok).validationFailure() == .invalidRequest)
+    let approvalID = UUID()
+    let grant = VaultAgentGrantReply(status: .ok, approvalID: approvalID)
+    let decodedGrant = try #require(try NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultAgentGrantReply.self,
+        from: archive(grant)
+    ))
+    #expect(decodedGrant.approvalID == approvalID)
+    #expect(decodedGrant.validationFailure() == nil)
+    #expect(VaultAgentGrantReply(status: .ok).validationFailure() == .invalidRequest)
+    #expect(VaultAgentGrantReply(status: .denied, approvalID: approvalID).validationFailure() == .invalidRequest)
     #expect(VaultAgentRequest(service: "", method: "GET", path: "/").validationFailure() == .invalidRequest)
     #expect(VaultAgentRequest(
         service: "github",
@@ -211,7 +221,7 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
 
     let interface = VaultWireInterface.make(role: .mcp)
     let requestClasses = interface.classes(
-        for: #selector(VaultMCPServiceProtocol.agent(_:reply:)),
+        for: #selector(VaultMCPServiceProtocol.agent(_:approvalID:reply:)),
         argumentIndex: 0,
         ofReply: false
     )
@@ -219,12 +229,20 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
     #expect(includesClass(requestClasses, NSDictionary.self))
     #expect(!includesClass(requestClasses, VaultSetRequest.self))
     let replyClasses = interface.classes(
-        for: #selector(VaultMCPServiceProtocol.agent(_:reply:)),
+        for: #selector(VaultMCPServiceProtocol.agent(_:approvalID:reply:)),
         argumentIndex: 0,
         ofReply: true
     )
     #expect(includesClass(replyClasses, VaultAgentReply.self))
     #expect(!includesClass(replyClasses, VaultReply.self))
+    let grantClasses = interface.classes(
+        for: #selector(VaultMCPServiceProtocol.requestAgentGrant(_:reply:)),
+        argumentIndex: 0,
+        ofReply: true
+    )
+    #expect(includesClass(grantClasses, VaultAgentGrantReply.self))
+    #expect(includesClass(grantClasses, NSUUID.self))
+    #expect(!includesClass(grantClasses, VaultReply.self))
 }
 
 @Test

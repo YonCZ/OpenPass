@@ -11,6 +11,21 @@ private final class TestClock: VaultClock {
     func now() throws -> UInt64 { value }
 }
 
+private final class OperationConsumeRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var approved = 0
+    private(set) var denied = 0
+
+    func record(_ result: OperationGrantStore.ConsumeResult) {
+        lock.lock()
+        switch result {
+        case .approved: approved += 1
+        case .denied, .expired: denied += 1
+        }
+        lock.unlock()
+    }
+}
+
 private struct ServingAuthorization: VaultAuthorization {
     func authorize(project: String, name: String, now: UInt64) throws -> VaultAuthorizationDecision {
         .allowed
@@ -172,6 +187,7 @@ private final class MockVault: VaultServing {
     private(set) var closed = false
     var failUpdate: (any Error)?
     var failCommit: (any Error)?
+    var failAgent: (any Error)?
 
     init(authorization: any VaultAuthorization, clock: TestClock = TestClock()) {
         self.authorization = authorization
@@ -389,6 +405,67 @@ private final class MockVault: VaultServing {
         agentBindings[service]
     }
 
+    func agentPlan(
+        service: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: String?
+    ) throws -> VaultAgentRequestPlan {
+        guard let binding = agentBindings[service], method == "GET", body == nil,
+              !path.contains("url="), !path.contains("origin="),
+              !path.contains("project="), !path.contains("record=")
+        else { throw VaultCoreError.operation(code: 29, message: "denied") }
+        let origin: String
+        let operation: String
+        if binding.records.count > 1 {
+            guard service == binding.service,
+                  path.hasPrefix("/rest/v1/people"),
+                  let configuredOrigin = restOrigins[service],
+                  headers == [
+                      "apikey": "${SUPABASE_KEY}",
+                      "authorization": "Bearer ${SUPABASE_KEY}",
+                  ]
+            else { throw VaultCoreError.operation(code: 29, message: "denied") }
+            origin = configuredOrigin
+            operation = "rest.read"
+        } else {
+            guard service == "github",
+                  path.hasPrefix("/repos/acme/vault/issues"),
+                  binding.records.count == 1,
+                  headers["accept"] == "application/vnd.github+json",
+                  headers["authorization"] == "Bearer ${\(binding.records[0])}",
+                  headers["user-agent"] == "openpass-agent",
+                  headers["x-github-api-version"] == "2022-11-28"
+            else { throw VaultCoreError.operation(code: 29, message: "denied") }
+            origin = "https://api.github.com"
+            operation = "issues.list"
+        }
+        var canonical = Data("\(service)\0\(operation)\0\(origin)\0\(path)\0\(method)".utf8)
+        for record in binding.records {
+            canonical.append(Data("\(binding.project)\0\(record)".utf8))
+        }
+        for name in headers.keys.sorted() {
+            canonical.append(Data("\(name)\0\(headers[name] ?? "")".utf8))
+        }
+        canonical.append(Data([body == nil ? 0 : 1]))
+        if let body { canonical.append(Data(body.utf8)) }
+        let digest = Data(SHA256.hash(data: canonical))
+        return VaultAgentRequestPlan(
+            service: service,
+            operation: operation,
+            origin: origin,
+            target: path,
+            method: method,
+            records: binding.records.map {
+                VaultAgentRecordBinding(project: binding.project, record: $0)
+            },
+            headersDigest: digest,
+            bodyDigest: digest,
+            requestDigest: digest
+        )
+    }
+
     func agentRequest(
         service: String,
         method: String,
@@ -424,6 +501,7 @@ private final class MockVault: VaultServing {
             try require(project: binding.project, key: binding.records[0])
         }
         agentCalls += 1
+        if let failAgent { throw failAgent }
         return VaultAgentResponse(status: 200, body: "sanitized")
     }
 
@@ -503,6 +581,30 @@ private func response<T>(_ operation: (@escaping (T) -> Void) -> Void) -> T {
     var output: T?
     operation { output = $0 }
     return output!
+}
+
+private func approveAgent(
+    _ fixture: BrokerFixture,
+    _ service: VaultConnection,
+    request: VaultAgentRequest
+) throws -> UUID {
+    var grant: VaultAgentGrantReply?
+    service.requestAgentGrant(request) { grant = $0 }
+    let pending = try #require(fixture.broker.approvals.pendingRequest)
+    #expect(pending.duration == .oneMinute)
+    #expect(fixture.broker.approveGrant(id: pending.id, duration: .fiveMinutes) == .ok)
+    let approved = try #require(grant)
+    #expect(approved.status == .ok)
+    #expect(approved.approvalID == pending.id)
+    return try #require(approved.approvalID)
+}
+
+private func executeAgent(
+    _ service: VaultConnection,
+    _ request: VaultAgentRequest,
+    approvalID: UUID? = nil
+) -> VaultAgentReply {
+    response { service.agent(request, approvalID: approvalID.map { $0 as NSUUID }, reply: $0) }
 }
 
 private func set(
@@ -596,16 +698,12 @@ func metadataApprovalCannotMutateOrAuthorizeTransportAndIsNotPromoted() throws {
         operation: "issues.list",
         arguments: ["owner": "acme", "repo": "vault"]
     )
-    #expect(response { service.agent(agent, reply: $0) }.status == .denied)
+    #expect(executeAgent(service, agent).status == .denied)
     #expect(fixture.core.agentCalls == 0)
 
-    var grantReplies: [VaultReply] = []
-    service.requestAgentGrant("github") { grantReplies.append($0) }
-    let request = try #require(fixture.broker.approvals.pendingRequest)
-    #expect(request.capability == .credentialUse(project: "acme", key: "TOKEN", service: "github"))
-    #expect(fixture.broker.approveGrant(id: request.id, duration: .fiveMinutes) == .ok)
-    #expect(grantReplies.map(\.status) == [.ok])
-    #expect(response { service.agent(agent, reply: $0) }.status == .ok)
+    let approvalID = try approveAgent(fixture, service, request: agent)
+    #expect(executeAgent(service, agent, approvalID: approvalID).status == .ok)
+    #expect(executeAgent(service, agent, approvalID: approvalID).status == .denied)
     #expect(fixture.core.agentCalls == 1)
     #expect(search(service, query: "TOKEN").status == .ok)
 }
@@ -663,14 +761,22 @@ func metadataGrantsClearOnLockReloadAndDisconnect() throws {
 }
 
 @Test
-func configuredCredentialGrantSkipsDuplicateAgentApproval() throws {
+func legacyServiceGrantNeverSkipsAgentApprovalOrPermitsTransport() throws {
     let fixture = try BrokerFixture()
     try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
     let (service, session) = fixture.broker.makeConnection(role: .mcp)
     fixture.grant(session, service: "github")
-    let reply = response { service.requestAgentGrant("github", reply: $0) }
-    #expect(reply.status == .ok)
-    #expect(fixture.broker.approvals.pendingRequest == nil)
+    let request = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: ["owner": "acme", "repo": "vault"]
+    )
+    #expect(executeAgent(service, request).status == .denied)
+    #expect(fixture.core.agentCalls == 0)
+    var grant: VaultAgentGrantReply?
+    service.requestAgentGrant(request) { grant = $0 }
+    #expect(grant == nil)
+    #expect(fixture.broker.approvals.pendingRequest != nil)
     fixture.metadataGrant(session)
     #expect(search(service, query: "TOKEN").status == .ok)
 }
@@ -787,7 +893,7 @@ func rolesExposeOnlyAssignedMethodsAndExactSigningRequirements() throws {
     }.status == .uiUnavailable)
     #expect(fixture.broker.approvals.pendingRequest == nil)
     let agent = VaultAgentRequest(service: "github", operation: "issues.list")
-    #expect(response { cli.agent(agent, reply: $0) }.status == .denied)
+    #expect(executeAgent(cli, agent).status == .denied)
     #expect(response { mcp.set(
         VaultSetRequest(project: "acme", key: "TOKEN", kind: .apiKey, value: Data()),
         reply: $0
@@ -998,39 +1104,56 @@ func invalidationErasesGrantsAndUIEntryPointsRemainUnavailable() throws {
 }
 
 @Test
-func agentUsesSessionGrantAndRejectsInvalidRoutesWithoutTransport() throws {
+func agentConsumesOneExactPlanAndRejectsDivergentRequestsWithoutTransport() throws {
     let fixture = try BrokerFixture()
     try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
     let (service, session) = fixture.broker.makeConnection(role: .mcp)
-    let arguments = ["owner": "acme", "repo": "vault"]
-    let request = VaultAgentRequest(service: "github", operation: "issues.list", arguments: arguments)
-    #expect(response { service.agent(request, reply: $0) }.status == .denied)
+    let request = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: ["owner": "acme", "repo": "vault"]
+    )
+    #expect(executeAgent(service, request).status == .denied)
+    fixture.grant(session, service: "github", expiry: 100)
+    fixture.clock.value = 100
+    #expect(executeAgent(service, request).status == .denied)
     #expect(fixture.core.agentCalls == 0)
 
-    fixture.grant(session, service: "github", expiry: 200)
-    fixture.clock.value = 200
-    #expect(response { service.agent(request, reply: $0) }.status == .grantExpired)
-    #expect(fixture.core.agentCalls == 0)
     fixture.clock.value = 100
-    let allowed = response { service.agent(request, reply: $0) }
+    let approvalID = try approveAgent(fixture, service, request: request)
+    let divergent = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: ["owner": "acme", "repo": "vault", "per_page": "1"]
+    )
+    #expect(executeAgent(service, divergent, approvalID: approvalID).status == .denied)
+    #expect(fixture.core.agentCalls == 0)
+    let allowed = executeAgent(service, request, approvalID: approvalID)
     #expect(allowed.status == .ok)
     #expect(allowed.httpStatus == 200)
     #expect(allowed.body == "sanitized")
+    #expect(executeAgent(service, request, approvalID: approvalID).status == .denied)
     #expect(fixture.core.agentCalls == 1)
 
-    let other = VaultAgentRequest(service: "github", operation: "unknown", arguments: arguments)
-    #expect(response { service.agent(other, reply: $0) }.status == .denied)
-    let injected = VaultAgentRequest(
+    let invalid = VaultAgentRequest(service: "github", operation: "unknown")
+    #expect(executeAgent(service, invalid).status == .denied)
+    let forbiddenBody = VaultAgentRequest(
         service: "github",
         operation: "issues.list",
-        arguments: arguments.merging(["url": "https://invalid.example"]) { _, _ in fatalError() }
+        arguments: ["owner": "acme", "repo": "vault"],
+        body: Data("private body".utf8)
     )
-    #expect(response { service.agent(injected, reply: $0) }.status == .denied)
+    for rejected in [invalid, forbiddenBody] {
+        let grant = response { service.requestAgentGrant(rejected, reply: $0) }
+        #expect(grant.status == .denied || grant.status == .invalidRequest)
+        #expect(grant.approvalID == nil)
+        #expect(fixture.broker.approvals.pendingRequest == nil)
+    }
     #expect(fixture.core.agentCalls == 1)
 }
 
 @Test
-func supabaseApprovalNamesBothRecordsAndResolvesActualAliasWithoutPromotion() throws {
+func supabaseApprovalBindsBothRecordsAndCanonicalTargetWithoutSecretContent() throws {
     let fixture = try BrokerFixture()
     let projectRef = "abcdefghijklmnopqrst"
     let origin = "https://\(projectRef).supabase.co"
@@ -1046,7 +1169,7 @@ func supabaseApprovalNamesBothRecordsAndResolvesActualAliasWithoutPromotion() th
     let request = VaultAgentRequest(
         service: "supabase.acme",
         operation: "rows.list",
-        arguments: ["table": "people"]
+        arguments: ["table": "people", "select": "id,name"]
     )
 
     fixture.metadataGrant(session)
@@ -1054,38 +1177,39 @@ func supabaseApprovalNamesBothRecordsAndResolvesActualAliasWithoutPromotion() th
     #expect(found.status == .ok)
     #expect(found.records.map(\.name) == ["SUPABASE_KEY", "SUPABASE_URL"])
     #expect(!String(reflecting: found).contains(canary))
-    #expect(!String(reflecting: found).contains(origin))
-    #expect(response { service.agent(request, reply: $0) }.status == .denied)
+    #expect(executeAgent(service, request).status == .denied)
     #expect(fixture.core.agentCalls == 0)
 
-    let unknown = response { service.requestAgentGrant("supabase.missing", reply: $0) }
+    let unknownRequest = VaultAgentRequest(
+        service: "supabase.missing",
+        operation: "rows.list",
+        arguments: ["table": "people"]
+    )
+    let unknown = response { service.requestAgentGrant(unknownRequest, reply: $0) }
     #expect(unknown.status == .denied)
     #expect(fixture.broker.approvals.pendingRequest == nil)
 
     fixture.grant(session, key: "SUPABASE_URL", service: "supabase.acme")
-    service.requestAgentGrant("supabase.acme") { _ in }
+    service.requestAgentGrant(request) { _ in }
     let approval = try #require(fixture.broker.approvals.pendingRequest)
-    #expect(approval.capability == .restUse(
-        service: "supabase.acme",
-        project: "acme",
-        records: VaultAgentBinding.restRecordNames
-    ))
-    #expect(approval.capability.records == ["SUPABASE_URL", "SUPABASE_KEY"])
+    guard case .agentRequest(let plan) = approval.capability else {
+        Issue.record("expected an agent request plan")
+        return
+    }
+    #expect(plan.origin == origin)
+    #expect(plan.target == request.path)
+    #expect(plan.method == "GET")
+    #expect(plan.project == "acme")
+    #expect(Set(plan.recordNames) == Set(VaultAgentBinding.restRecordNames))
     #expect(!String(reflecting: approval).contains(canary))
-    #expect(!String(reflecting: approval).contains(origin))
     #expect(fixture.broker.approveGrant(id: approval.id, duration: .fiveMinutes) == .ok)
-    #expect(response { service.agent(request, reply: $0) }.body == "sanitized")
+    #expect(executeAgent(service, request, approvalID: approval.id).body == "sanitized")
+    #expect(executeAgent(service, request, approvalID: approval.id).status == .denied)
     #expect(fixture.core.agentCalls == 1)
-
-    let repeated = response { service.requestAgentGrant("supabase.acme", reply: $0) }
-    #expect(repeated.status == .ok)
-    #expect(fixture.broker.approvals.pendingRequest == nil)
-    #expect(response { service.agent(request, reply: $0) }.status == .ok)
-    #expect(fixture.core.agentCalls == 2)
 }
 
 @Test
-func supabasePartialWrongAndExpiredGrantsNeverReachTransport() throws {
+func supabasePartialWrongAndExpiredLegacyGrantsNeverReachTransport() throws {
     let fixture = try BrokerFixture()
     try fixture.broker.vault.configureRest(
         alias: "supabase.acme",
@@ -1098,10 +1222,10 @@ func supabasePartialWrongAndExpiredGrantsNeverReachTransport() throws {
         operation: "rows.eq",
         arguments: ["table": "people", "column": "id", "value": "1"]
     )
-    #expect(response { service.agent(request, reply: $0) }.status == .denied)
+    #expect(executeAgent(service, request).status == .denied)
 
     fixture.grant(session, key: "SUPABASE_KEY", service: "supabase.acme")
-    #expect(response { service.agent(request, reply: $0) }.status == .denied)
+    #expect(executeAgent(service, request).status == .denied)
     fixture.broker.grants.revoke(
         session: session.id,
         project: "acme",
@@ -1109,19 +1233,13 @@ func supabasePartialWrongAndExpiredGrantsNeverReachTransport() throws {
         service: "supabase.acme"
     )
     fixture.grant(session, key: "SUPABASE_URL", service: "supabase.acme")
-    #expect(response { service.agent(request, reply: $0) }.status == .denied)
+    #expect(executeAgent(service, request).status == .denied)
     for key in VaultAgentBinding.restRecordNames {
         fixture.grant(session, project: "other", key: key, service: "supabase.acme")
         fixture.grant(session, key: key, service: "supabase.other")
-    }
-    #expect(response { service.agent(request, reply: $0) }.status == .denied)
-    #expect(fixture.core.agentCalls == 0)
-
-    for key in VaultAgentBinding.restRecordNames {
         fixture.grant(session, key: key, service: "supabase.acme", expiry: 100)
     }
-    fixture.clock.value = 100
-    #expect(response { service.agent(request, reply: $0) }.status == .grantExpired)
+    #expect(executeAgent(service, request).status == .denied)
     #expect(fixture.core.agentCalls == 0)
 }
 
@@ -1184,7 +1302,7 @@ func supabaseGrantRollbackRestoresPreviousStateWithoutPartialAuthorization() {
 }
 
 @Test
-func supabaseDisconnectAndApprovalReplayClearBothGrants() throws {
+func supabaseDisconnectErasesApprovedOperationAndApprovalReplay() throws {
     let fixture = try BrokerFixture()
     try fixture.broker.vault.configureRest(
         alias: "supabase.acme",
@@ -1199,38 +1317,33 @@ func supabaseDisconnectAndApprovalReplayClearBothGrants() throws {
     let connection = FakeConnection()
     let session = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
     let service = connection.exportedObject as! VaultConnection
-    service.requestAgentGrant("supabase.acme") { _ in }
-    let approval = try #require(fixture.broker.approvals.pendingRequest)
-    #expect(fixture.broker.approveGrant(id: approval.id, duration: .fiveMinutes) == .ok)
-    for key in VaultAgentBinding.restRecordNames {
-        #expect(fixture.broker.grants.decision(
-            session: session.id,
-            project: "acme",
-            key: key,
-            service: "supabase.acme"
-        ) == .allowed)
-    }
+    let request = VaultAgentRequest(
+        service: "supabase.acme",
+        operation: "rows.list",
+        arguments: ["table": "people"]
+    )
+    let approvalID = try approveAgent(fixture, service, request: request)
     connection.interruptionHandler?()
-    #expect(fixture.broker.approveGrant(id: approval.id, duration: .fiveMinutes) == .denied)
-    for key in VaultAgentBinding.restRecordNames {
-        #expect(fixture.broker.grants.decision(
-            session: session.id,
-            project: "acme",
-            key: key,
-            service: "supabase.acme"
-        ) == .recordDenied)
-    }
+    #expect(fixture.broker.approveGrant(id: approvalID, duration: .fiveMinutes) == .denied)
+    #expect(executeAgent(service, request, approvalID: approvalID).status == .denied)
+    #expect(fixture.core.agentCalls == 0)
 }
 
 @Test
-func supabaseApprovalRequiresMatchingRoleEpochAndDeadline() throws {
+func operationApprovalRequiresMatchingRoleEpochAndDeadline() throws {
     let fixture = try BrokerFixture()
     try fixture.broker.vault.configureRest(
         alias: "supabase.acme",
         origin: "https://abcdefghijklmnopqrst.supabase.co",
         project: "acme"
     )
-    let (_, session) = fixture.broker.makeConnection(role: .mcp)
+    let (service, session) = fixture.broker.makeConnection(role: .mcp)
+    let agentRequest = VaultAgentRequest(
+        service: "supabase.acme",
+        operation: "rows.list",
+        arguments: ["table": "people"]
+    )
+    let plan = try #require(fixture.broker.vault.agentPlan(request: agentRequest).plan)
     let snapshot = fixture.broker.vault.snapshot()
     let id = UUID()
     func request(
@@ -1242,12 +1355,8 @@ func supabaseApprovalRequiresMatchingRoleEpochAndDeadline() throws {
             id: id,
             sessionID: session.id,
             role: role,
-            capability: .restUse(
-                service: "supabase.acme",
-                project: "acme",
-                records: VaultAgentBinding.restRecordNames
-            ),
-            duration: .fiveMinutes,
+            capability: .agentRequest(plan: plan),
+            duration: .oneMinute,
             epoch: epoch ?? snapshot.epoch,
             deadline: deadline
         )
@@ -1262,28 +1371,16 @@ func supabaseApprovalRequiresMatchingRoleEpochAndDeadline() throws {
             session: session,
             now: 100
         ) == .denied)
-    }
-    for key in VaultAgentBinding.restRecordNames {
-        #expect(fixture.broker.grants.decision(
-            session: session.id,
-            project: "acme",
-            key: key,
-            service: "supabase.acme"
-        ) == .recordDenied)
+        #expect(executeAgent(service, agentRequest, approvalID: id).status == .denied)
     }
     #expect(fixture.broker.vault.approveGrant(
         request: request(),
         session: session,
         now: 100
     ) == .ok)
-    for key in VaultAgentBinding.restRecordNames {
-        #expect(fixture.broker.grants.decision(
-            session: session.id,
-            project: "acme",
-            key: key,
-            service: "supabase.acme"
-        ) == .allowed)
-    }
+    #expect(executeAgent(service, agentRequest, approvalID: id).status == .ok)
+    #expect(executeAgent(service, agentRequest, approvalID: id).status == .denied)
+    #expect(fixture.core.agentCalls == 1)
 }
 
 @Test
@@ -1575,6 +1672,262 @@ private func acceptTestConnection(
         broker: broker,
         peerValidator: AcceptedTestPeer()
     ).accept(connection))
+
+@Test
+func transportAndAuditFailuresConsumeOperationApprovalExactlyOnce() throws {
+    for code in [30, 33] {
+        let fixture = try BrokerFixture()
+        try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
+        let (service, _) = fixture.broker.makeConnection(role: .mcp)
+        let request = VaultAgentRequest(
+            service: "github",
+            operation: "issues.list",
+            arguments: ["owner": "acme", "repo": "vault"]
+        )
+        let approvalID = try approveAgent(fixture, service, request: request)
+        fixture.core.failAgent = VaultCoreError.operation(code: Int32(code), message: "failure")
+        #expect(executeAgent(service, request, approvalID: approvalID).status == .unavailable)
+        #expect(fixture.core.agentCalls == 1)
+        #expect(executeAgent(service, request, approvalID: approvalID).status == .denied)
+        #expect(fixture.core.agentCalls == 1)
+    }
+}
+
+@Test
+func operationExpiryAndLockPreventExecutionWithoutTransport() throws {
+    let fixture = try BrokerFixture()
+    try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
+    let (service, _) = fixture.broker.makeConnection(role: .mcp)
+    let request = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: ["owner": "acme", "repo": "vault"]
+    )
+    let expiredID = try approveAgent(fixture, service, request: request)
+    fixture.clock.value = 160
+    #expect(executeAgent(service, request, approvalID: expiredID).status == .grantExpired)
+    #expect(executeAgent(service, request, approvalID: expiredID).status == .denied)
+    #expect(fixture.core.agentCalls == 0)
+
+    fixture.clock.value = 100
+    let lockedID = try approveAgent(fixture, service, request: request)
+    _ = fixture.broker.lock()
+    #expect(executeAgent(service, request, approvalID: lockedID).status == .locked)
+    #expect(fixture.core.agentCalls == 0)
+}
+
+private func operationPlan(
+    service: String = "github",
+    target: String = "/repos/acme/vault/issues",
+    method: String = "GET",
+    project: String = "acme",
+    record: String = "TOKEN",
+    headerMarker: String = "headers",
+    bodyMarker: String = "body"
+) -> VaultAgentRequestPlan {
+    let digest = Data("\(service)\0\(target)\0\(method)\0\(project)\0\(record)".utf8)
+    return VaultAgentRequestPlan(
+        service: service,
+        operation: "issues.list",
+        origin: "https://api.github.com",
+        target: target,
+        method: method,
+        records: [VaultAgentRecordBinding(project: project, record: record)],
+        headersDigest: Data(headerMarker.utf8),
+        bodyDigest: Data(bodyMarker.utf8),
+        requestDigest: digest
+    )
+}
+
+@Test
+func operationStoreConsumesOnlyMatchingApprovalSessionPlanAndEpoch() {
+    let clock = TestClock()
+    let store = OperationGrantStore(clock: clock)
+    let session = ConnectionSession(role: .mcp)
+    let otherSession = ConnectionSession(role: .mcp)
+    let cliSession = ConnectionSession(role: .cli)
+    let plan = operationPlan()
+    let approvalID = UUID()
+    #expect(store.insert(
+        id: approvalID,
+        session: session,
+        plan: plan,
+        epoch: 7,
+        expiresAt: 160,
+        isActive: { true }
+    ))
+    for result in [
+        store.consume(
+            id: nil,
+            session: session,
+            plan: plan,
+            epoch: 7,
+            isActive: { true }
+        ),
+        store.consume(
+            id: UUID(),
+            session: session,
+            plan: plan,
+            epoch: 7,
+            isActive: { true }
+        ),
+        store.consume(
+            id: approvalID,
+            session: session,
+            plan: operationPlan(target: "/repos/acme/vault/pulls"),
+            epoch: 7,
+            isActive: { true }
+        ),
+        store.consume(
+            id: approvalID,
+            session: session,
+            plan: operationPlan(service: "other"),
+            epoch: 7,
+            isActive: { true }
+        ),
+        store.consume(
+            id: approvalID,
+            session: session,
+            plan: operationPlan(method: "POST"),
+            epoch: 7,
+            isActive: { true }
+        ),
+        store.consume(
+            id: approvalID,
+            session: session,
+            plan: operationPlan(project: "other"),
+            epoch: 7,
+            isActive: { true }
+        ),
+        store.consume(
+            id: approvalID,
+            session: session,
+            plan: operationPlan(record: "OTHER"),
+            epoch: 7,
+            isActive: { true }
+        ),
+        store.consume(
+            id: approvalID,
+            session: session,
+            plan: operationPlan(headerMarker: "changed"),
+            epoch: 7,
+            isActive: { true }
+        ),
+        store.consume(
+            id: approvalID,
+            session: session,
+            plan: operationPlan(bodyMarker: "changed"),
+            epoch: 7,
+            isActive: { true }
+        ),
+        store.consume(
+            id: approvalID,
+            session: otherSession,
+            plan: plan,
+            epoch: 7,
+            isActive: { true }
+        ),
+        store.consume(
+            id: approvalID,
+            session: cliSession,
+            plan: plan,
+            epoch: 7,
+            isActive: { true }
+        ),
+        store.consume(
+            id: approvalID,
+            session: session,
+            plan: plan,
+            epoch: 8,
+            isActive: { true }
+        ),
+    ] {
+        guard case .denied = result else {
+            Issue.record("divergent request consumed an approval")
+            return
+        }
+    }
+    guard case .approved(let operation) = store.consume(
+        id: approvalID,
+        session: session,
+        plan: plan,
+        epoch: 7,
+        isActive: { true }
+    ) else {
+        Issue.record("matching request did not consume its approval")
+        return
+    }
+    #expect(operation.records == Set(plan.records))
+    guard case .denied = store.consume(
+        id: approvalID,
+        session: session,
+        plan: plan,
+        epoch: 7,
+        isActive: { true }
+    ) else {
+        Issue.record("replayed approval was accepted")
+        return
+    }
+}
+
+@Test
+func operationStoreConcurrentReplayHasOneWinnerAndExpiryErasesApproval() {
+    let clock = TestClock()
+    let store = OperationGrantStore(clock: clock)
+    let session = ConnectionSession(role: .mcp)
+    let plan = operationPlan()
+    let approvalID = UUID()
+    #expect(store.insert(
+        id: approvalID,
+        session: session,
+        plan: plan,
+        epoch: 7,
+        expiresAt: 160,
+        isActive: { true }
+    ))
+    let recorder = OperationConsumeRecorder()
+    DispatchQueue.concurrentPerform(iterations: 32) { _ in
+        recorder.record(store.consume(
+            id: approvalID,
+            session: session,
+            plan: plan,
+            epoch: 7,
+            isActive: { true }
+        ))
+    }
+    #expect(recorder.approved == 1)
+    #expect(recorder.denied == 31)
+
+    let expiredID = UUID()
+    #expect(store.insert(
+        id: expiredID,
+        session: session,
+        plan: plan,
+        epoch: 7,
+        expiresAt: 160,
+        isActive: { true }
+    ))
+    clock.value = 160
+    guard case .expired = store.consume(
+        id: expiredID,
+        session: session,
+        plan: plan,
+        epoch: 7,
+        isActive: { true }
+    ) else {
+        Issue.record("expired approval was not consumed as expired")
+        return
+    }
+    guard case .denied = store.consume(
+        id: expiredID,
+        session: session,
+        plan: plan,
+        epoch: 7,
+        isActive: { true }
+    ) else {
+        Issue.record("expired approval remained reusable")
+        return
+    }
 }
 
 private final class FakeConnection: XPCConnectionManaging {

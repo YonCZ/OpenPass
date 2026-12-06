@@ -180,6 +180,36 @@ public struct VaultAgentResponse: Equatable, Sendable {
     }
 }
 
+public struct VaultAgentRecordBinding: Equatable, Hashable, Sendable {
+    public let project: String
+    public let record: String
+
+    public init(project: String, record: String) {
+        self.project = project
+        self.record = record
+    }
+}
+
+public struct VaultAgentRequestPlan: Equatable, Sendable {
+    public let service: String
+    public let operation: String
+    public let origin: String
+    public let target: String
+    public let method: String
+    public let records: [VaultAgentRecordBinding]
+    public let headersDigest: Data
+    public let bodyDigest: Data
+    public let requestDigest: Data
+
+    public var project: String {
+        Set(records.map(\.project)).sorted().joined(separator: ", ")
+    }
+
+    public var recordNames: [String] {
+        records.map(\.record)
+    }
+}
+
 public enum VaultCoreError: Error, Equatable {
     case invalidBuffer
     case operation(code: Int32, message: String)
@@ -581,6 +611,58 @@ public final class VaultCore {
         }
     }
 
+    public func agentPlan(
+        service: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: String?
+    ) throws -> VaultAgentRequestPlan {
+        let handle = try currentHandle()
+        let encoded = headers.map {
+            (name: Array($0.key.utf8), value: Array($0.value.utf8))
+        }
+        var pairs = [OpAgentHeader](
+            repeating: OpAgentHeader(name: nil, name_length: 0, value: nil, value_length: 0),
+            count: encoded.count
+        )
+        return try withStringBytes(service) { servicePointer, serviceLength in
+            try withStringBytes(method) { methodPointer, methodLength in
+                try withStringBytes(path) { pathPointer, pathLength in
+                    func invoke(index: Int) throws -> VaultAgentRequestPlan {
+                        if index == encoded.count {
+                            return try pairs.withUnsafeBufferPointer { pairBuffer in
+                                try invokeAgentPlan(
+                                    handle: handle,
+                                    service: servicePointer,
+                                    serviceLength: serviceLength,
+                                    method: methodPointer,
+                                    methodLength: methodLength,
+                                    path: pathPointer,
+                                    pathLength: pathLength,
+                                    pairs: pairBuffer,
+                                    body: body
+                                )
+                            }
+                        }
+                        return try encoded[index].name.withUnsafeBytes { nameBytes in
+                            try encoded[index].value.withUnsafeBytes { valueBytes in
+                                pairs[index] = OpAgentHeader(
+                                    name: nameBytes.bindMemory(to: UInt8.self).baseAddress,
+                                    name_length: nameBytes.count,
+                                    value: valueBytes.bindMemory(to: UInt8.self).baseAddress,
+                                    value_length: valueBytes.count
+                                )
+                                return try invoke(index: index + 1)
+                            }
+                        }
+                    }
+                    return try invoke(index: 0)
+                }
+            }
+        }
+    }
+
     public func agentRequest(
         service: String,
         method: String,
@@ -663,6 +745,84 @@ public final class VaultCore {
             throw VaultCoreError.operation(code: status, message: message)
         }
     }
+}
+
+private func invokeAgentPlan(
+    handle: OpaquePointer,
+    service: UnsafePointer<UInt8>?,
+    serviceLength: Int,
+    method: UnsafePointer<UInt8>?,
+    methodLength: Int,
+    path: UnsafePointer<UInt8>?,
+    pathLength: Int,
+    pairs: UnsafeBufferPointer<OpAgentHeader>,
+    body: String?
+) throws -> VaultAgentRequestPlan {
+    func plan(bodyPointer: UnsafePointer<UInt8>?, bodyLength: Int) throws -> VaultAgentRequestPlan {
+        var output = OpAgentRequestPlan(
+            service: OpBuffer(data: nil, length: 0),
+            operation: OpBuffer(data: nil, length: 0),
+            origin: OpBuffer(data: nil, length: 0),
+            target: OpBuffer(data: nil, length: 0),
+            method: OpBuffer(data: nil, length: 0),
+            records: nil,
+            record_count: 0,
+            headers_digest: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            body_digest: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            request_digest: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        )
+        defer { op_agent_request_plan_free(&output) }
+        try VaultCore.check(
+            op_core_agent_plan(
+                handle,
+                service,
+                serviceLength,
+                method,
+                methodLength,
+                path,
+                pathLength,
+                pairs.baseAddress,
+                pairs.count,
+                bodyPointer,
+                bodyLength,
+                &output
+            )
+        )
+        guard output.record_count == 0 || output.records != nil else {
+            throw VaultCoreError.invalidBuffer
+        }
+        let rawRecords = try UnsafeBufferPointer(
+            start: output.records,
+            count: output.record_count
+        ).map {
+            VaultAgentRecordBinding(
+                project: try requiredString(from: $0.project),
+                record: try requiredString(from: $0.record)
+            )
+        }
+        return VaultAgentRequestPlan(
+            service: try requiredString(from: output.service),
+            operation: try requiredString(from: output.operation),
+            origin: try requiredString(from: output.origin),
+            target: try requiredString(from: output.target),
+            method: try requiredString(from: output.method),
+            records: rawRecords,
+            headersDigest: fixedData(output.headers_digest),
+            bodyDigest: fixedData(output.body_digest),
+            requestDigest: fixedData(output.request_digest)
+        )
+    }
+    guard let body else { return try plan(bodyPointer: nil, bodyLength: 0) }
+    return try Array(body.utf8).withUnsafeBytes { bytes in
+        try plan(
+            bodyPointer: bytes.bindMemory(to: UInt8.self).baseAddress,
+            bodyLength: bytes.count
+        )
+    }
+}
+
+private func fixedData<T>(_ value: T) -> Data {
+    withUnsafeBytes(of: value) { Data($0) }
 }
 
 private func invokeAgent(

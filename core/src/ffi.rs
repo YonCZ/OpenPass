@@ -273,6 +273,69 @@ impl OpAgentResponse {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct OpAgentRecordBinding {
+    pub project: OpBuffer,
+    pub record: OpBuffer,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct OpAgentRequestPlan {
+    pub service: OpBuffer,
+    pub operation: OpBuffer,
+    pub origin: OpBuffer,
+    pub target: OpBuffer,
+    pub method: OpBuffer,
+    pub records: *mut OpAgentRecordBinding,
+    pub record_count: usize,
+    pub headers_digest: [u8; 32],
+    pub body_digest: [u8; 32],
+    pub request_digest: [u8; 32],
+}
+
+impl OpAgentRequestPlan {
+    fn empty() -> Self {
+        Self {
+            service: OpBuffer::empty(),
+            operation: OpBuffer::empty(),
+            origin: OpBuffer::empty(),
+            target: OpBuffer::empty(),
+            method: OpBuffer::empty(),
+            records: ptr::null_mut(),
+            record_count: 0,
+            headers_digest: [0; 32],
+            body_digest: [0; 32],
+            request_digest: [0; 32],
+        }
+    }
+
+    fn from_plan(plan: agent::AgentRequestPlan) -> Self {
+        let records = plan
+            .records()
+            .iter()
+            .map(|record| OpAgentRecordBinding {
+                project: OpBuffer::from_vec(record.project().as_bytes().to_vec()),
+                record: OpBuffer::from_vec(record.record().as_bytes().to_vec()),
+            })
+            .collect::<Vec<_>>();
+        let (records, record_count) = into_raw_slice(records);
+        Self {
+            service: OpBuffer::from_vec(plan.service().as_bytes().to_vec()),
+            operation: OpBuffer::from_vec(plan.operation().as_bytes().to_vec()),
+            origin: OpBuffer::from_vec(plan.origin().as_bytes().to_vec()),
+            target: OpBuffer::from_vec(plan.target().as_bytes().to_vec()),
+            method: OpBuffer::from_vec(plan.method().as_str().as_bytes().to_vec()),
+            records,
+            record_count,
+            headers_digest: *plan.headers_digest(),
+            body_digest: *plan.body_digest(),
+            request_digest: *plan.request_digest(),
+        }
+    }
+}
+
 #[cfg(not(feature = "ffi-test-fixtures"))]
 type CoreTransport = UreqTransport;
 
@@ -1820,6 +1883,96 @@ pub unsafe extern "C" fn op_core_register_rest(
 
 #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_agent_plan(
+    core: *mut OpCore,
+    service: *const u8,
+    service_length: usize,
+    method: *const u8,
+    method_length: usize,
+    path: *const u8,
+    path_length: usize,
+    headers: *const OpAgentHeader,
+    header_count: usize,
+    body: *const u8,
+    body_length: usize,
+    output: *mut OpAgentRequestPlan,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpAgentRequestPlan::empty()) };
+    core_value(core, |core| {
+        if service_length > agent::MAX_SERVICE_NAME_BYTES
+            || method_length > 8
+            || path_length > agent::MAX_REQUEST_TARGET_BYTES
+            || header_count > agent::MAX_HEADERS
+            || body_length > agent::MAX_REQUEST_BODY_BYTES
+        {
+            return Err(OpStatus::LimitExceeded);
+        }
+        if header_count != 0 && headers.is_null() {
+            return Err(OpStatus::InvalidArgument);
+        }
+        let raw_headers = if header_count == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(headers, header_count) }
+        };
+        for header in raw_headers {
+            if header.name_length > agent::MAX_HEADER_NAME_BYTES
+                || header.value_length > agent::MAX_HEADER_VALUE_BYTES
+            {
+                return Err(OpStatus::LimitExceeded);
+            }
+            if (header.name.is_null() && header.name_length != 0)
+                || (header.value.is_null() && header.value_length != 0)
+            {
+                return Err(OpStatus::InvalidArgument);
+            }
+        }
+        if body.is_null() && body_length != 0 {
+            return Err(OpStatus::InvalidArgument);
+        }
+        let service = agent_text(service, service_length, agent::MAX_SERVICE_NAME_BYTES)?;
+        let method = agent_text(method, method_length, 8)?;
+        let method = Method::parse(method).map_err(agent_status)?;
+        let path = agent_text(path, path_length, agent::MAX_REQUEST_TARGET_BYTES)?;
+        let mut typed_headers = TypedHeaders::new();
+        for header in raw_headers {
+            let name = agent_text(
+                header.name,
+                header.name_length,
+                agent::MAX_HEADER_NAME_BYTES,
+            )?;
+            let value = agent_text(
+                header.value,
+                header.value_length,
+                agent::MAX_HEADER_VALUE_BYTES,
+            )?;
+            if typed_headers
+                .insert(name.to_owned(), value.to_owned())
+                .is_some()
+            {
+                return Err(OpStatus::InvalidArgument);
+            }
+        }
+        let body = if body.is_null() {
+            None
+        } else {
+            Some(unsafe { slice::from_raw_parts(body, body_length) })
+        };
+        let registered = core.agents.get(service).ok_or(OpStatus::AgentDenied)?;
+        let plan =
+            agent::AgentRequestPlan::new(&registered.service, method, path, &typed_headers, body)
+                .map_err(agent_status)?;
+        unsafe { output.write(OpAgentRequestPlan::from_plan(plan)) };
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_core_agent_execute(
     core: *mut OpCore,
     service: *const u8,
@@ -1933,6 +2086,37 @@ pub unsafe extern "C" fn op_core_agent_execute(
         Ok(OpStatus::Ok as i32)
     })
     .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_agent_request_plan_free(plan: *mut OpAgentRequestPlan) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if plan.is_null() {
+            return;
+        }
+        let mut owned = unsafe { plan.replace(OpAgentRequestPlan::empty()) };
+        for buffer in [
+            &mut owned.service,
+            &mut owned.operation,
+            &mut owned.origin,
+            &mut owned.target,
+            &mut owned.method,
+        ] {
+            unsafe { op_buffer_free(buffer) };
+        }
+        if !owned.records.is_null() {
+            let records = unsafe {
+                Vec::from_raw_parts(owned.records, owned.record_count, owned.record_count)
+            };
+            for mut record in records {
+                unsafe {
+                    op_buffer_free(&mut record.project);
+                    op_buffer_free(&mut record.record);
+                }
+            }
+        }
+    }));
 }
 
 #[allow(clippy::missing_safety_doc)]

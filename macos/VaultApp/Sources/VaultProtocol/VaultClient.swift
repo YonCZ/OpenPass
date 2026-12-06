@@ -133,18 +133,24 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
             headers: headers,
             body: body.map { Data($0.utf8) }
         )
-        let execute = {
+        func execute(approvalID: UUID? = nil) -> VaultAgentReply {
             self.perform { proxy, complete in
-                (proxy as? any VaultMCPServiceProtocol)?.agent(request, reply: complete)
+                (proxy as? any VaultMCPServiceProtocol)?.agent(
+                    request,
+                    approvalID: approvalID.map { $0 as NSUUID },
+                    reply: complete
+                )
             } ?? VaultAgentReply(status: .unavailable)
         }
         let first = execute()
         guard role == .mcp, first.status == .denied || first.status == .grantExpired else { return first }
         let grant = perform { proxy, complete in
-            (proxy as? any VaultMCPServiceProtocol)?.requestAgentGrant(service, reply: complete)
-        } ?? VaultReply(status: .unavailable)
-        guard grant.status == .ok else { return VaultAgentReply(status: grant.status ?? .denied) }
-        return execute()
+            (proxy as? any VaultMCPServiceProtocol)?.requestAgentGrant(request, reply: complete)
+        } ?? VaultAgentGrantReply(status: .unavailable)
+        guard grant.status == .ok, let approvalID = grant.approvalID else {
+            return VaultAgentReply(status: grant.status ?? .denied)
+        }
+        return execute(approvalID: approvalID)
     }
 
     private func performWithGrant(
@@ -188,6 +194,12 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
     private func perform(
         _ operation: (Any, @escaping (VaultReply) -> Void) -> Void
     ) -> VaultReply? {
+        perform(operation) { $0.validationFailure() == nil }
+    }
+
+    private func perform(
+        _ operation: (Any, @escaping (VaultAgentGrantReply) -> Void) -> Void
+    ) -> VaultAgentGrantReply? {
         perform(operation) { $0.validationFailure() == nil }
     }
 

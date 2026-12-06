@@ -173,6 +173,13 @@ public protocol VaultServing {
     func configureGitHub(project: String, record: String) throws
     func configureRest(alias: String, origin: String, project: String) throws
     func agentBinding(service: String) -> VaultAgentBinding?
+    func agentPlan(
+        service: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: String?
+    ) throws -> VaultAgentRequestPlan
     func agentRequest(
         service: String,
         method: String,
@@ -340,6 +347,22 @@ public final class CoreVaultServing: VaultServing {
         agentBindings[service]
     }
 
+    public func agentPlan(
+        service: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: String?
+    ) throws -> VaultAgentRequestPlan {
+        try core.agentPlan(
+            service: service,
+            method: method,
+            path: path,
+            headers: headers,
+            body: body
+        )
+    }
+
     public func agentRequest(
         service: String,
         method: String,
@@ -371,6 +394,7 @@ public final class SerializedVault: @unchecked Sendable {
     let executor = VaultCoreExecutor()
     private let grants: ConnectionGrantStore
     private let metadataGrants: ConnectionMetadataGrantStore
+    private let operationGrants: OperationGrantStore
     private let authorization: ScopedVaultAuthorization
     private var core: (any VaultServing)?
     private var state = State.locked
@@ -378,12 +402,21 @@ public final class SerializedVault: @unchecked Sendable {
 
     public convenience init(clock: any VaultClock = SystemVaultClock()) {
         let grants = ConnectionGrantStore(clock: clock)
-        self.init(grants: grants, metadataGrants: ConnectionMetadataGrantStore(clock: clock))
+        self.init(
+            grants: grants,
+            metadataGrants: ConnectionMetadataGrantStore(clock: clock),
+            operationGrants: OperationGrantStore()
+        )
     }
 
-    init(grants: ConnectionGrantStore, metadataGrants: ConnectionMetadataGrantStore) {
+    init(
+        grants: ConnectionGrantStore,
+        metadataGrants: ConnectionMetadataGrantStore,
+        operationGrants: OperationGrantStore
+    ) {
         self.grants = grants
         self.metadataGrants = metadataGrants
+        self.operationGrants = operationGrants
         authorization = ScopedVaultAuthorization(grants: grants)
     }
 
@@ -460,17 +493,19 @@ public final class SerializedVault: @unchecked Sendable {
                   duration <= request.capability.maximumDuration.rawValue
             else { return state == .locked ? .locked : state == .reloadRequired ? .reloadRequired : .denied }
             switch request.capability {
-            case .credentialUse(let project, let key, let service):
+            case .credentialUse(let project, let key):
                 guard grants.grantAll(
                     session: session.id,
-                    credentials: [(project, key, service)],
+                    credentials: [(project, key, nil)],
                     expiresAt: now + duration,
                     isActive: { session.isActive }
                 ) else { return .denied }
-            case .restUse(let service, let project, let records):
-                guard grants.grantAll(
-                    session: session.id,
-                    credentials: records.map { (project, $0, service) },
+            case .agentRequest(let plan):
+                guard operationGrants.insert(
+                    id: request.id,
+                    session: session,
+                    plan: plan,
+                    epoch: request.epoch,
                     expiresAt: now + duration,
                     isActive: { session.isActive }
                 ) else { return .denied }
@@ -554,6 +589,36 @@ public final class SerializedVault: @unchecked Sendable {
         }
     }
 
+    func agentPlan(
+        request: VaultAgentRequest
+    ) -> (status: VaultWireStatus, plan: VaultAgentRequestPlan?) {
+        executor.sync { [self] in
+            guard state == .ready, let core else {
+                return (stateReply().status ?? .denied, nil)
+            }
+            do {
+                let body = try request.body.map {
+                    guard let text = String(data: $0, encoding: .utf8) else { throw InputFailure.invalid }
+                    return text
+                }
+                let plan = try core.agentPlan(
+                    service: request.service,
+                    method: request.method,
+                    path: request.path,
+                    headers: request.headers,
+                    body: body
+                )
+                return (.ok, plan)
+            } catch InputFailure.limit {
+                return (.limitExceeded, nil)
+            } catch InputFailure.invalid {
+                return (.invalidRequest, nil)
+            } catch {
+                return (Self.agentReply(for: error).status ?? .denied, nil)
+            }
+        }
+    }
+
     public func configureAgentAudit(url: URL) throws {
         try executor.sync { [self] in
             guard state == .ready, let core else { throw VaultCoreError.invalidBuffer }
@@ -575,28 +640,33 @@ public final class SerializedVault: @unchecked Sendable {
         }
     }
 
-    func agent(session: ConnectionSession, request: VaultAgentRequest) -> VaultAgentReply {
+    func agent(
+        session: ConnectionSession,
+        request: VaultAgentRequest,
+        approvalID: UUID?
+    ) -> VaultAgentReply {
         executor.sync { [self] in
             guard let core = usableCore(session) else {
                 return VaultAgentReply(status: stateReply().status ?? .denied)
             }
-            guard let binding = core.agentBinding(service: request.service) else {
+            let planned = agentPlan(request: request)
+            guard let plan = planned.plan else {
+                return VaultAgentReply(status: planned.status)
+            }
+            switch operationGrants.consume(
+                id: approvalID,
+                session: session,
+                plan: plan,
+                epoch: epoch,
+                isActive: { session.isActive }
+            ) {
+            case .denied:
                 return VaultAgentReply(status: .denied)
+            case .expired:
+                return VaultAgentReply(status: .grantExpired)
+            case .approved(let operation):
+                authorization.scopeToApprovedOperation(operation.records)
             }
-            let decisions = binding.records.map { record in
-                grants.decision(
-                    session: session.id,
-                    project: binding.project,
-                    key: record,
-                    service: request.service
-                )
-            }
-            guard decisions.allSatisfy({ $0 == .allowed }) else {
-                return VaultAgentReply(
-                    status: decisions.contains(.grantExpired) ? .grantExpired : .denied
-                )
-            }
-            authorization.scope(to: session.id, service: request.service)
             defer { authorization.clearScope() }
             do {
                 let body = try request.body.map {

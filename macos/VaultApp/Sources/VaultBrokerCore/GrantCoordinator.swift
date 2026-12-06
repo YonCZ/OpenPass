@@ -1,4 +1,5 @@
 import Foundation
+import VaultCoreFFI
 import VaultProtocol
 
 public enum VaultGrantDuration: UInt64, CaseIterable, Sendable {
@@ -8,52 +9,58 @@ public enum VaultGrantDuration: UInt64, CaseIterable, Sendable {
 }
 
 public enum VaultGrantCapability: Equatable, Sendable {
-    case credentialUse(project: String, key: String, service: String?)
-    case restUse(service: String, project: String, records: [String])
+    case credentialUse(project: String, key: String)
+    case agentRequest(plan: VaultAgentRequestPlan)
     case metadataSearch(project: String)
 
     public var project: String {
         switch self {
-        case .credentialUse(let project, _, _), .restUse(_, let project, _),
-             .metadataSearch(let project): project
+        case .credentialUse(let project, _), .metadataSearch(let project): project
+        case .agentRequest(let plan): plan.project
         }
     }
 
     public var key: String? {
         switch self {
-        case .credentialUse(_, let key, _): key
-        case .restUse, .metadataSearch: nil
+        case .credentialUse(_, let key): key
+        case .agentRequest, .metadataSearch: nil
         }
     }
 
     public var records: [String] {
         switch self {
-        case .credentialUse(_, let key, _): [key]
-        case .restUse(_, _, let records): records
+        case .credentialUse(_, let key): [key]
+        case .agentRequest(let plan): plan.recordNames
         case .metadataSearch: []
         }
     }
 
     public var service: String? {
         switch self {
-        case .credentialUse(_, _, let service): service
-        case .restUse(let service, _, _): service
+        case .credentialUse: nil
+        case .agentRequest(let plan): plan.service
         case .metadataSearch: nil
         }
     }
 
     var requiredRole: VaultConnectionRole {
         switch self {
-        case .metadataSearch, .restUse: .mcp
-        case .credentialUse(_, _, let service): service == nil ? .cli : .mcp
+        case .metadataSearch, .agentRequest: .mcp
+        case .credentialUse: .cli
         }
     }
 
     public var maximumDuration: VaultGrantDuration {
         switch self {
-        case .credentialUse, .restUse: .fifteenMinutes
+        case .credentialUse: .fifteenMinutes
+        case .agentRequest: .oneMinute
         case .metadataSearch: .fiveMinutes
         }
+    }
+
+    public var isOneShot: Bool {
+        if case .agentRequest = self { return true }
+        return false
     }
 }
 
@@ -102,7 +109,7 @@ public struct VaultGrantRequest: Identifiable, Equatable, Sendable {
             id: id,
             sessionID: sessionID,
             role: role,
-            capability: .credentialUse(project: project, key: key, service: nil),
+            capability: .credentialUse(project: project, key: key),
             duration: duration,
             epoch: epoch,
             deadline: deadline
@@ -131,7 +138,7 @@ extension DispatchWorkItem: GrantDeadlineCancellable {}
 public final class GrantCoordinator: @unchecked Sendable {
     private struct Pending {
         let request: VaultGrantRequest
-        let completion: (VaultReply) -> Void
+        let completion: (VaultWireStatus, UUID?) -> Void
         let timer: any GrantDeadlineCancellable
     }
 
@@ -169,11 +176,40 @@ public final class GrantCoordinator: @unchecked Sendable {
         now: UInt64,
         reply: @escaping (VaultReply) -> Void
     ) {
+        waitForSubmission(session: session, capability: capability, epoch: epoch, now: now) { status, _ in
+            reply(VaultReply(status: status))
+        }
+    }
+
+    func waitForAgentSubmission(
+        session: ConnectionSession,
+        plan: VaultAgentRequestPlan,
+        epoch: UInt64,
+        now: UInt64,
+        reply: @escaping (VaultAgentGrantReply) -> Void
+    ) {
+        waitForSubmission(
+            session: session,
+            capability: .agentRequest(plan: plan),
+            epoch: epoch,
+            now: now
+        ) { status, approvalID in
+            reply(VaultAgentGrantReply(status: status, approvalID: status == .ok ? approvalID : nil))
+        }
+    }
+
+    private func waitForSubmission(
+        session: ConnectionSession,
+        capability: VaultGrantCapability,
+        epoch: UInt64,
+        now: UInt64,
+        reply: @escaping (VaultWireStatus, UUID?) -> Void
+    ) {
         guard session.isActive,
               session.role == capability.requiredRole,
               now <= UInt64.max - Self.promptLifetime
         else {
-            reply(VaultReply(status: .denied))
+            reply(.denied, nil)
             return
         }
         let id = UUID()
@@ -182,7 +218,7 @@ public final class GrantCoordinator: @unchecked Sendable {
             sessionID: session.id,
             role: session.role,
             capability: capability,
-            duration: .fiveMinutes,
+            duration: capability.isOneShot ? .oneMinute : .fiveMinutes,
             epoch: epoch,
             deadline: now + Self.promptLifetime
         )
@@ -191,7 +227,7 @@ public final class GrantCoordinator: @unchecked Sendable {
         }
         let replaced = replace(Pending(request: grantRequest, completion: reply, timer: timer))
         replaced?.timer.cancel()
-        replaced?.completion(VaultReply(status: .denied))
+        replaced?.completion(.denied, nil)
         publish(grantRequest)
     }
 
@@ -209,15 +245,16 @@ public final class GrantCoordinator: @unchecked Sendable {
             finish(id: id, status: .grantExpired)
             return .grantExpired
         }
-        guard duration.rawValue <= pending.request.capability.maximumDuration.rawValue else {
+        let approvedDuration = pending.request.capability.isOneShot ? .oneMinute : duration
+        guard approvedDuration.rawValue <= pending.request.capability.maximumDuration.rawValue else {
             finish(id: id, status: .denied)
             return .denied
         }
-        let confirmation = pending.request.confirming(duration: duration)
+        let confirmation = pending.request.confirming(duration: approvedDuration)
         let taken = take(id: id)
         guard let taken else { return .denied }
         let status = insert(confirmation, now)
-        taken.completion(VaultReply(status: status))
+        taken.completion(status, status == .ok ? id : nil)
         return status
     }
 
@@ -238,14 +275,14 @@ public final class GrantCoordinator: @unchecked Sendable {
         guard let pending else { return }
         pending.timer.cancel()
         publish(nil)
-        pending.completion(VaultReply(status: .denied))
+        pending.completion(.denied, nil)
     }
 
     func invalidateAll() {
         let pending = takeCurrent()
         pending?.timer.cancel()
         publish(nil)
-        pending?.completion(VaultReply(status: .denied))
+        pending?.completion(.denied, nil)
     }
 
     private func expire(id: UUID) {
@@ -254,7 +291,7 @@ public final class GrantCoordinator: @unchecked Sendable {
 
     private func finish(id: UUID, status: VaultWireStatus) {
         guard let pending = take(id: id) else { return }
-        pending.completion(VaultReply(status: status))
+        pending.completion(status, nil)
     }
 
     private func replace(_ pending: Pending) -> Pending? {

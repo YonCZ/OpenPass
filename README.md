@@ -14,7 +14,7 @@ Implemented in `core`:
 - Atomic `vault.bin` storage with `fsync`, atomic rename, and ten rotating backups outside the sync directory.
 - Offline `LVRC` v1 recovery archives with Argon2id passphrase wrapping, authenticated manifests, bounded import, and atomic owner-only export.
 - Hash-chained in-memory or persistent audit events shared by every service gateway in a core.
-- Exact project/key/TTL grants and secret scrubbing.
+- Exact project/key/TTL CLI grants, one-use request-bound agent HTTP approvals, and secret scrubbing.
 - Typed outbound HTTPS with immutable routes, strict origin and header validation, bounded responses, no redirects, internal record injection, and sanitized results. C, Swift, role-scoped XPC, and stdio MCP retain this path.
 - `zeroize`-backed record values and redacted debug output.
 - Authenticated encrypted merge with retained-recipient sealing and two-revision validation.

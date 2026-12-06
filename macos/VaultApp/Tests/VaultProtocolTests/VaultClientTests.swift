@@ -34,11 +34,18 @@ private final class PersistentProxy: NSObject, VaultCLIServiceProtocol, VaultMCP
         reply(VaultReply(status: .denied))
     }
 
-    func requestAgentGrant(_ service: String, reply: @escaping (VaultReply) -> Void) {
-        reply(VaultReply(status: .denied))
+    func requestAgentGrant(
+        _ request: VaultAgentRequest,
+        reply: @escaping (VaultAgentGrantReply) -> Void
+    ) {
+        reply(VaultAgentGrantReply(status: .denied))
     }
 
-    func agent(_ request: VaultAgentRequest, reply: @escaping (VaultAgentReply) -> Void) {
+    func agent(
+        _ request: VaultAgentRequest,
+        approvalID: NSUUID?,
+        reply: @escaping (VaultAgentReply) -> Void
+    ) {
         calls += 1
         reply(VaultAgentReply(status: .ok, httpStatus: 200, body: "sanitized"))
     }
@@ -152,6 +159,10 @@ private final class ApprovingMCPProxy: NSObject, VaultMCPServiceProtocol {
     var metadataGrantCalls = 0
     var agentGrantCalls = 0
     var grantedService: String?
+    var grantedRequest: VaultAgentRequest?
+    var approvalIDs: [UUID?] = []
+    var agentRequests: [VaultAgentRequest] = []
+    let approvalID = UUID()
     var grantedProject: String?
     var metadataGrantStatus = VaultWireStatus.ok
     var agentGrantStatus = VaultWireStatus.ok
@@ -176,14 +187,27 @@ private final class ApprovingMCPProxy: NSObject, VaultMCPServiceProtocol {
         reply(VaultReply(status: metadataGrantStatus))
     }
 
-    func requestAgentGrant(_ service: String, reply: @escaping (VaultReply) -> Void) {
+    func requestAgentGrant(
+        _ request: VaultAgentRequest,
+        reply: @escaping (VaultAgentGrantReply) -> Void
+    ) {
         agentGrantCalls += 1
-        grantedService = service
-        reply(VaultReply(status: agentGrantStatus))
+        grantedService = request.service
+        grantedRequest = request
+        reply(VaultAgentGrantReply(
+            status: agentGrantStatus,
+            approvalID: agentGrantStatus == .ok ? approvalID : nil
+        ))
     }
 
-    func agent(_ request: VaultAgentRequest, reply: @escaping (VaultAgentReply) -> Void) {
+    func agent(
+        _ request: VaultAgentRequest,
+        approvalID: NSUUID?,
+        reply: @escaping (VaultAgentReply) -> Void
+    ) {
         agentCalls += 1
+        agentRequests.append(request)
+        approvalIDs.append(approvalID.map { $0 as UUID })
         guard agentCalls > 1 else {
             reply(VaultAgentReply(status: .denied))
             return
@@ -217,6 +241,16 @@ func mcpOperationsRequestTheirOwnGrantsAndRetryOnce() throws {
     #expect(proxy.agentGrantCalls == 1)
     #expect(proxy.metadataGrantCalls == 1)
     #expect(proxy.grantedService == "github")
+    #expect(proxy.approvalIDs.count == 2)
+    #expect(proxy.approvalIDs[0] == nil)
+    #expect(proxy.approvalIDs[1] == proxy.approvalID)
+    #expect(proxy.grantedRequest?.service == "github")
+    #expect(proxy.grantedRequest?.path == "/repos/acme/vault/issues")
+    #expect(proxy.agentRequests.count == 2)
+    #expect(proxy.agentRequests[0] === proxy.grantedRequest)
+    #expect(proxy.agentRequests[1] === proxy.grantedRequest)
+    #expect(proxy.agentRequests[0].headers == proxy.agentRequests[1].headers)
+    #expect(proxy.agentRequests[0].body == proxy.agentRequests[1].body)
 }
 
 @Test
