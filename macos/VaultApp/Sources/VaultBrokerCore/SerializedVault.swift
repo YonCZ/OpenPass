@@ -126,17 +126,15 @@ final class VaultCoreExecutor: @unchecked Sendable {
 }
 
 public struct VaultAgentBinding: Equatable {
-    public static let supabaseRecordNames = ["SUPABASE_URL", "SUPABASE_KEY"]
+    public static let restRecordNames = ["SUPABASE_URL", "SUPABASE_KEY"]
 
     public let service: String
     public let project: String
-    public let projectRef: String?
     public let records: [String]
 
-    init(service: String, project: String, projectRef: String? = nil, records: [String]) {
+    init(service: String, project: String, records: [String]) {
         self.service = service
         self.project = project
-        self.projectRef = projectRef
         self.records = records
     }
 }
@@ -173,12 +171,13 @@ public protocol VaultServing {
     func merge(_ envelope: Data, vaultID: UUID) throws -> Data
     func configureAgentAudit(url: URL) throws
     func configureGitHub(project: String, record: String) throws
-    func configureSupabase(alias: String, projectRef: String, project: String) throws
+    func configureRest(alias: String, origin: String, project: String) throws
     func agentBinding(service: String) -> VaultAgentBinding?
     func agentRequest(
         service: String,
-        operation: String,
-        arguments: [String: String],
+        method: String,
+        path: String,
+        headers: [String: String],
         body: String?
     ) throws -> VaultAgentResponse
     func close() throws
@@ -328,13 +327,12 @@ public final class CoreVaultServing: VaultServing {
         )
     }
 
-    public func configureSupabase(alias: String, projectRef: String, project: String) throws {
-        try core.configureSupabase(alias: alias, projectRef: projectRef, project: project)
+    public func configureRest(alias: String, origin: String, project: String) throws {
+        try core.configureRest(alias: alias, origin: origin, project: project)
         agentBindings[alias] = VaultAgentBinding(
             service: alias,
             project: project,
-            projectRef: projectRef,
-            records: VaultAgentBinding.supabaseRecordNames
+            records: VaultAgentBinding.restRecordNames
         )
     }
 
@@ -344,14 +342,16 @@ public final class CoreVaultServing: VaultServing {
 
     public func agentRequest(
         service: String,
-        operation: String,
-        arguments: [String: String],
+        method: String,
+        path: String,
+        headers: [String: String],
         body: String?
     ) throws -> VaultAgentResponse {
         try core.agentRequest(
             service: service,
-            operation: operation,
-            arguments: arguments,
+            method: method,
+            path: path,
+            headers: headers,
             body: body
         )
     }
@@ -467,10 +467,10 @@ public final class SerializedVault: @unchecked Sendable {
                     expiresAt: now + duration,
                     isActive: { session.isActive }
                 ) else { return .denied }
-            case .supabaseUse(let service, _, let project):
+            case .restUse(let service, let project, let records):
                 guard grants.grantAll(
                     session: session.id,
-                    credentials: VaultAgentBinding.supabaseRecordNames.map { (project, $0, service) },
+                    credentials: records.map { (project, $0, service) },
                     expiresAt: now + duration,
                     isActive: { session.isActive }
                 ) else { return .denied }
@@ -568,10 +568,10 @@ public final class SerializedVault: @unchecked Sendable {
         }
     }
 
-    public func configureSupabase(alias: String, projectRef: String, project: String) throws {
+    public func configureRest(alias: String, origin: String, project: String) throws {
         try executor.sync { [self] in
             guard state == .ready, let core else { throw VaultCoreError.invalidBuffer }
-            try core.configureSupabase(alias: alias, projectRef: projectRef, project: project)
+            try core.configureRest(alias: alias, origin: origin, project: project)
         }
     }
 
@@ -605,8 +605,9 @@ public final class SerializedVault: @unchecked Sendable {
                 }
                 let response = try core.agentRequest(
                     service: request.service,
-                    operation: request.operation,
-                    arguments: request.arguments,
+                    method: request.method,
+                    path: request.path,
+                    headers: request.headers,
                     body: body
                 )
                 guard session.isActive else { return VaultAgentReply(status: .denied) }

@@ -201,7 +201,7 @@ public final class VaultBroker: @unchecked Sendable {
             reply(VaultReply(status: .denied))
             return
         }
-        guard VaultAgentRequest(service: service, operation: "grant").validationFailure() == nil,
+        guard VaultAgentRequest(service: service, method: "GET", path: "/").validationFailure() == nil,
               let now = now()
         else {
             reply(VaultReply(status: .denied))
@@ -229,14 +229,14 @@ public final class VaultBroker: @unchecked Sendable {
             reply(VaultReply(status: .ok))
             return
         }
-        let capability: VaultGrantCapability = if let projectRef = binding.projectRef {
-            .supabaseUse(service: service, projectRef: projectRef, project: binding.project)
-        } else {
+        let capability: VaultGrantCapability = if binding.records.count == 1 {
             .credentialUse(
                 project: binding.project,
                 key: binding.records[0],
                 service: service
             )
+        } else {
+            .restUse(service: service, project: binding.project, records: binding.records)
         }
         approvals.waitForSubmission(
             session: session,
@@ -366,7 +366,7 @@ final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceP
             reply(VaultReply(status: .denied))
             return
         }
-        if let failure = VaultAgentRequest(service: service, operation: "grant").validationFailure() {
+        if let failure = VaultAgentRequest(service: service, method: "GET", path: "/").validationFailure() {
             reply(VaultReply(status: failure))
             return
         }

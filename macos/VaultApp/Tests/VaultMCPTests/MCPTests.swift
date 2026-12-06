@@ -22,15 +22,17 @@ private final class MCPRemote: VaultRemote {
 
     func agent(
         service: String,
-        operation: String,
-        arguments: [String: String],
+        method: String,
+        path: String,
+        headers: [String: String],
         body: String?
     ) -> VaultAgentReply {
         calls += 1
         requests.append(VaultAgentRequest(
             service: service,
-            operation: operation,
-            arguments: arguments,
+            method: method,
+            path: path,
+            headers: headers,
             body: body.map { Data($0.utf8) }
         ))
         return reply
@@ -55,23 +57,33 @@ private func initialized(_ remote: MCPRemote) -> MCPServer {
     return server
 }
 
+private let githubHeaders = #"{"accept":"application/vnd.github+json","authorization":"Bearer ${GITHUB_TOKEN}","user-agent":"openpass-agent","x-github-api-version":"2022-11-28"}"#
+private let restHeaders = #"{"apikey":"${SUPABASE_KEY}","authorization":"Bearer ${SUPABASE_KEY}"}"#
+
 private func call(id: Int = 2, body: String? = nil, extra: String = "") -> String {
-    let bodyField = body.map { ",\"body\":\"" + $0 + "\"" } ?? ""
-    let extraField = extra.isEmpty ? "" : "," + extra
-    return "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"tools/call\",\"params\":{\"name\":\"http_request\",\"arguments\":{\"service\":\"github\",\"operation\":\"issues.list\",\"arguments\":{\"owner\":\"acme\",\"repo\":\"vault\"}\(bodyField)\(extraField)}}}\n"
+    httpCall(
+        id: id,
+        service: "github",
+        method: "GET",
+        path: "/repos/acme/vault/issues",
+        headers: githubHeaders,
+        body: body,
+        extra: extra
+    )
 }
 
-private func supabaseCall(
+private func httpCall(
     id: Int = 2,
     service: String = "supabase.acme",
-    operation: String = "rows.list",
+    method: String = "GET",
+    path: String = "/rest/v1/people?select=id,name&limit=25",
+    headers: String = restHeaders,
+    body: String? = nil,
     extra: String = ""
 ) -> String {
-    let arguments = operation == "rows.eq"
-        ? "\"table\":\"people\",\"column\":\"id\",\"value\":\"1\""
-        : "\"table\":\"people\",\"select\":\"id,name\",\"limit\":\"25\""
+    let bodyField = body.map { ",\"body\":\"" + $0 + "\"" } ?? ""
     let extraField = extra.isEmpty ? "" : "," + extra
-    return "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"tools/call\",\"params\":{\"name\":\"http_request\",\"arguments\":{\"service\":\"\(service)\",\"operation\":\"\(operation)\",\"arguments\":{\(arguments)\(extraField)}}}}\n"
+    return "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"tools/call\",\"params\":{\"name\":\"http_request\",\"arguments\":{\"service\":\"\(service)\",\"method\":\"\(method)\",\"path\":\"\(path)\",\"headers\":\(headers)\(bodyField)\(extraField)}}}\n"
 }
 
 private func searchCall(id: Int = 2, project: String = "acme", query: String = "SUPABASE") -> String {
@@ -83,7 +95,7 @@ private func object(_ data: Data) throws -> [String: Any] {
 }
 
 @Test
-func initializationListAndConsecutiveCallsUseOnlyTypedTool() throws {
+func initializationListAndConsecutiveCallsUseApprovedRequestShape() throws {
     let remote = MCPRemote()
     let server = initialized(remote)
     let input = text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n" + call(id: 3) + call(id: 4))
@@ -101,7 +113,10 @@ func initializationListAndConsecutiveCallsUseOnlyTypedTool() throws {
     #expect(structured["status"] as? Int == 200)
     #expect(structured["body"] as? String == "sanitized [REDACTED]")
     #expect(remote.calls == 2)
-    #expect(remote.requests.allSatisfy { $0.service == "github" && $0.operation == "issues.list" })
+    #expect(remote.requests.allSatisfy {
+        $0.service == "github" && $0.method == "GET" && $0.path == "/repos/acme/vault/issues"
+    })
+    #expect(remote.requests[0].headers["authorization"] == "Bearer ${GITHUB_TOKEN}")
 }
 
 @Test
@@ -135,7 +150,7 @@ func malformedJSONBatchesAndDuplicateKeysNeverCallClient() throws {
         "[]\n",
         "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}]\n",
         "{\"jsonrpc\":\"2.0\",\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"http_request\",\"arguments\":{\"service\":\"github\",\"operation\":\"issues.list\",\"arguments\":{\"owner\":\"acme\",\"owner\":\"\(canary)\",\"repo\":\"vault\"}}}}\n",
+        call().replacingOccurrences(of: "\"accept\":\"application/vnd.github+json\"", with: "\"accept\":\"first\",\"accept\":\"\(canary)\""),
     ]
     for input in inputs {
         let responses = server.process(text(input))
@@ -161,7 +176,7 @@ func callsBeforeInitializationAndSideEffectNotificationsDoNotExecute() throws {
 }
 
 @Test
-func invalidFieldsServicesOperationsAndArgumentTypesAreRejectedBeforeClient() throws {
+func invalidFieldsMethodsPathsAndHeaderTypesAreRejectedBeforeClient() throws {
     let remote = MCPRemote()
     let server = initialized(remote)
     let canary = "OPENPASS-MCP-CANARY-916a57fe"
@@ -171,19 +186,22 @@ func invalidFieldsServicesOperationsAndArgumentTypesAreRejectedBeforeClient() th
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"extra\":\"\(canary)\"}\n",
         call(extra: "\"url\":\"https://\(canary).invalid\""),
         call(extra: "\"origin\":\"https://\(canary).invalid\""),
-        call(extra: "\"method\":\"POST\""),
-        call(extra: "\"headers\":{\"authorization\":\"\(canary)\"}"),
+        call(extra: "\"operation\":\"issues.list\""),
+        call(extra: "\"arguments\":{}"),
         call(extra: "\"project\":\"\(canary)\""),
         call(extra: "\"record\":\"\(canary)\""),
         call(extra: "\"unexpected\":\"\(canary)\""),
         call(body: String(repeating: "x", count: 65_537)),
+        httpCall(method: "POST"),
+        httpCall(method: "get"),
+        httpCall(path: "https://evil.example/rest/v1/people"),
+        httpCall(path: ""),
+        httpCall(service: "bad alias"),
+        httpCall(headers: "[]"),
+        httpCall(headers: #"{"apikey":7}"#),
+        httpCall().replacingOccurrences(of: "\"path\":", with: "\"path2\":"),
     ]
-    for service in ["unknown", canary] {
-        requests.append(call().replacingOccurrences(of: "\"service\":\"github\"", with: "\"service\":\"\(service)\""))
-    }
-    requests.append(call().replacingOccurrences(of: "issues.list", with: "unknown"))
-    requests.append(call().replacingOccurrences(of: "\"repo\":\"vault\"", with: "\"repo\":7"))
-    requests.append(call().replacingOccurrences(of: "\"repo\":\"vault\"", with: "\"repo\":\"\(canary)\",\"url\":\"\(canary)\""))
+    requests.append(httpCall(headers: String(repeating: "x", count: 1_025)))
     for request in requests {
         let responses = server.process(text(request))
         #expect(responses.count == 1)
@@ -195,14 +213,14 @@ func invalidFieldsServicesOperationsAndArgumentTypesAreRejectedBeforeClient() th
 }
 
 @Test
-func supabaseAliasesAllowOnlyTypedReadOperations() throws {
+func restAliasesCarryOnlyMethodPathAndApprovedHeaderExpressions() throws {
     let remote = MCPRemote()
     let server = initialized(remote)
-    let first = server.process(text(supabaseCall()))
-    let second = server.process(text(supabaseCall(
+    let first = server.process(text(httpCall()))
+    let second = server.process(text(httpCall(
         id: 3,
         service: "supabase.other-service_2",
-        operation: "rows.eq"
+        path: "/rest/v1/people?id=eq.1"
     )))
     #expect(first.count == 1 && second.count == 1)
     for response in first + second {
@@ -214,25 +232,12 @@ func supabaseAliasesAllowOnlyTypedReadOperations() throws {
         #expect(structured["body"] as? String == "sanitized [REDACTED]")
     }
     #expect(remote.requests.map(\.service) == ["supabase.acme", "supabase.other-service_2"])
-    #expect(remote.requests.map(\.operation) == ["rows.list", "rows.eq"])
-
-    let accepted = remote.calls
-    var rejected = [
-        supabaseCall(service: "supabase.acme", operation: "rows.delete"),
-        supabaseCall(service: "supabase.acme.evil"),
-        supabaseCall(service: "acme"),
-        supabaseCall(service: "supabase."),
-        supabaseCall(service: "supabase.abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdef")
-    ]
-    for name in ["url", "origin", "method", "header", "headers", "project", "record", "projectRef"] {
-        rejected.append(supabaseCall(extra: "\"\(name)\":\"forbidden\""))
-    }
-    for request in rejected {
-        let response = server.process(text(request))
-        #expect(response.count == 1)
-        #expect(try object(response[0])["result"] == nil)
-    }
-    #expect(remote.calls == accepted)
+    #expect(remote.requests.map(\.method) == ["GET", "GET"])
+    #expect(remote.requests[1].path == "/rest/v1/people?id=eq.1")
+    #expect(remote.requests.allSatisfy {
+        $0.headers["apikey"] == "${SUPABASE_KEY}" &&
+            $0.headers["authorization"] == "Bearer ${SUPABASE_KEY}"
+    })
 }
 
 @Test

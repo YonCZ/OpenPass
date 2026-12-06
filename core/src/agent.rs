@@ -48,22 +48,33 @@ impl Method {
             Self::Delete => "DELETE",
         }
     }
+
+    pub fn parse(value: &str) -> AgentResult<Self> {
+        match value {
+            "GET" => Ok(Self::Get),
+            "POST" => Ok(Self::Post),
+            "PUT" => Ok(Self::Put),
+            "PATCH" => Ok(Self::Patch),
+            "DELETE" => Ok(Self::Delete),
+            _ => Err(AgentError::InvalidArguments),
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ArgumentKind {
     Segment,
     NumericId,
     Identifier,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum PathSegment {
     Literal(String),
     Argument { name: String, kind: ArgumentKind },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct PathTemplate {
     segments: Vec<PathSegment>,
 }
@@ -170,8 +181,7 @@ pub enum BodyPolicy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QueryPolicy {
     Standard,
-    SupabaseList,
-    SupabaseEq,
+    RestRead,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -207,34 +217,22 @@ impl RouteSpec {
         Ok(route)
     }
 
-    fn supabase_rows(operation: &str, equality: bool) -> AgentResult<Self> {
-        let table = PathSegment::Argument {
-            name: "table".to_owned(),
-            kind: ArgumentKind::Identifier,
-        };
-        let mut query_keys = ["select", "limit", "offset", "order"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        if equality {
-            query_keys.extend(["column".to_owned(), "value".to_owned()]);
-        }
+    fn rest_read() -> AgentResult<Self> {
         let route = Self {
-            operation: operation.to_owned(),
+            operation: "rest.read".to_owned(),
             method: Method::Get,
             path: PathTemplate::new(vec![
                 PathSegment::Literal("rest".to_owned()),
                 PathSegment::Literal("v1".to_owned()),
-                table,
+                PathSegment::Argument {
+                    name: "table".to_owned(),
+                    kind: ArgumentKind::Identifier,
+                },
             ])?,
-            query_keys,
+            query_keys: Vec::new(),
             fixed_headers: Vec::new(),
             body_policy: BodyPolicy::Forbidden,
-            query_policy: if equality {
-                QueryPolicy::SupabaseEq
-            } else {
-                QueryPolicy::SupabaseList
-            },
+            query_policy: QueryPolicy::RestRead,
         };
         route.validate()?;
         Ok(route)
@@ -338,6 +336,7 @@ impl SecretBinding {
             prefix: prefix.into(),
         };
         validate_record_binding(&binding.project, &binding.record)?;
+        validate_placeholder_name(&binding.record)?;
         if binding.prefix.len() > MAX_HEADER_PREFIX_BYTES {
             return Err(AgentError::InvalidService);
         }
@@ -360,6 +359,10 @@ impl SecretBinding {
 
     pub fn prefix(&self) -> &str {
         &self.prefix
+    }
+
+    pub fn expression(&self) -> String {
+        format!("{}${{{}}}", self.prefix, self.record)
     }
 }
 
@@ -441,9 +444,11 @@ impl ServiceSpec {
                 return Err(AgentError::InvalidService);
             }
         }
+        let mut targets = BTreeSet::new();
         for route in &self.routes {
             route.validate()?;
             if !operations.insert(route.operation.as_str())
+                || !targets.insert((route.method, route.path.clone()))
                 || route.fixed_headers.len() + self.bindings.len() > MAX_HEADERS
                 || route
                     .fixed_headers
@@ -458,6 +463,12 @@ impl ServiceSpec {
 }
 
 pub type TypedArguments = BTreeMap<String, String>;
+pub type TypedHeaders = BTreeMap<String, String>;
+
+struct PreparedRequest {
+    request: AgentRequest,
+    injections: Vec<(usize, usize)>,
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum AgentError {
@@ -680,23 +691,23 @@ impl<T: Transport, A: AuditSink> AgentGateway<T, A> {
         &mut self,
         records: &VaultRecords,
         service: &ServiceSpec,
-        operation: &str,
-        typed_args: &TypedArguments,
+        method: Method,
+        path: &str,
+        headers: &TypedHeaders,
         body: Option<&[u8]>,
         policy: &dyn Authorization,
         now: u64,
     ) -> AgentResult<AgentResponse> {
-        let route = service
-            .routes
-            .iter()
-            .find(|route| route.operation == operation);
+        let route = matching_route(service, method, path);
         let audit_service = audit_label(&service.name, MAX_SERVICE_NAME_BYTES);
         let audit_method = route.map_or("UNKNOWN", |route| route.method.as_str());
         let audit_operation = route.map_or("UNKNOWN", |route| {
             audit_label(&route.operation, MAX_OPERATION_BYTES)
         });
         self.audit_preflight(audit_service, audit_operation, audit_method, now)?;
-        let result = self.execute_inner(records, service, route, typed_args, body, policy, now);
+        let result = self.execute_inner(
+            records, service, route, method, path, headers, body, policy, now,
+        );
         self.finish(audit_service, audit_operation, audit_method, result, now)
     }
 
@@ -706,14 +717,19 @@ impl<T: Transport, A: AuditSink> AgentGateway<T, A> {
         records: &VaultRecords,
         service: &ServiceSpec,
         route: Option<&RouteSpec>,
-        typed_args: &TypedArguments,
+        method: Method,
+        path: &str,
+        headers: &TypedHeaders,
         body: Option<&[u8]>,
         policy: &dyn Authorization,
         now: u64,
     ) -> AgentResult<AgentResponse> {
         service.validate()?;
         let route = route.ok_or(AgentError::Denied)?;
-        let mut request = build_request(service, route, typed_args, body)?;
+        let PreparedRequest {
+            mut request,
+            injections,
+        } = build_request(service, route, method, path, headers, body)?;
         let mut resolved = BTreeMap::new();
         if let Some(endpoint) = &service.endpoint {
             let record = records
@@ -740,31 +756,28 @@ impl<T: Transport, A: AuditSink> AgentGateway<T, A> {
             let record = resolved
                 .get(&(binding.project.as_str(), binding.record.as_str()))
                 .expect("every binding is resolved");
-            validate_header_value(record.value(), MAX_HEADER_VALUE_BYTES)
-                .map_err(|_| AgentError::Denied)?;
+            let length = binding
+                .prefix
+                .len()
+                .checked_add(record.value().len())
+                .ok_or(AgentError::Denied)?;
+            if length > MAX_HEADER_VALUE_BYTES {
+                return Err(AgentError::Denied);
+            }
+            validate_header_value(record.value(), length).map_err(|_| AgentError::Denied)?;
         }
-        let mut injected_values = Vec::with_capacity(service.bindings.len());
-        for binding in &service.bindings {
+        let mut injected_values = Vec::with_capacity(injections.len());
+        for (header_index, binding_index) in injections {
+            let binding = &service.bindings[binding_index];
             let secret = resolved
                 .get(&(binding.project.as_str(), binding.record.as_str()))
                 .expect("every binding is resolved")
                 .value();
-            if binding
-                .prefix
-                .len()
-                .checked_add(secret.len())
-                .is_none_or(|length| length > MAX_HEADER_VALUE_BYTES)
-            {
-                return Err(AgentError::Denied);
-            }
             let mut injected =
                 Zeroizing::new(String::with_capacity(binding.prefix.len() + secret.len()));
             injected.push_str(&binding.prefix);
             injected.push_str(secret);
-            request.headers.push(RequestHeader {
-                name: binding.header.clone(),
-                value: injected.clone(),
-            });
+            request.headers[header_index].value = injected.clone();
             if !secret.is_empty() {
                 injected_values.push(injected);
             }
@@ -886,13 +899,70 @@ fn agent_audit_entry(
     ))
 }
 
+fn matching_route<'a>(
+    service: &'a ServiceSpec,
+    method: Method,
+    path: &str,
+) -> Option<&'a RouteSpec> {
+    let (path_only, _) = split_request_path(path).ok()?;
+    let segments = request_segments(path_only).ok()?;
+    service.routes.iter().find(|route| {
+        route.method == method
+            && route.path.segments.len() == segments.len()
+            && route
+                .path
+                .segments
+                .iter()
+                .zip(&segments)
+                .all(|(expected, actual)| match expected {
+                    PathSegment::Literal(value) => value == actual,
+                    PathSegment::Argument { kind, .. } => {
+                        validate_path_argument(actual, *kind).is_ok()
+                    }
+                })
+    })
+}
+
+fn split_request_path(path: &str) -> AgentResult<(&str, Option<&str>)> {
+    if path.is_empty()
+        || path.len() > MAX_REQUEST_TARGET_BYTES
+        || !path.starts_with('/')
+        || path.starts_with("//")
+        || path
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || matches!(byte, b'\\' | b'#' | b'@'))
+    {
+        return Err(AgentError::InvalidArguments);
+    }
+    let (path_only, query) = path
+        .split_once('?')
+        .map_or((path, None), |(path, query)| (path, Some(query)));
+    if query.is_some_and(|query| query.is_empty() || query.contains('?')) {
+        return Err(AgentError::InvalidArguments);
+    }
+    Ok((path_only, query))
+}
+
+fn request_segments(path: &str) -> AgentResult<Vec<&str>> {
+    let segments = path[1..].split('/').collect::<Vec<_>>();
+    if segments.is_empty()
+        || segments.len() > MAX_PATH_SEGMENTS
+        || segments.iter().any(|segment| segment.contains('%'))
+    {
+        return Err(AgentError::InvalidArguments);
+    }
+    Ok(segments)
+}
+
 fn build_request(
     service: &ServiceSpec,
     route: &RouteSpec,
-    typed_args: &TypedArguments,
+    method: Method,
+    path: &str,
+    headers: &TypedHeaders,
     body: Option<&[u8]>,
-) -> AgentResult<AgentRequest> {
-    if typed_args.len() > MAX_ARGUMENTS {
+) -> AgentResult<PreparedRequest> {
+    if route.method != method || headers.len() > MAX_HEADERS || headers.is_empty() {
         return Err(AgentError::InvalidArguments);
     }
     match route.body_policy {
@@ -905,68 +975,210 @@ fn build_request(
     if body.len() > MAX_REQUEST_BODY_BYTES {
         return Err(AgentError::InvalidArguments);
     }
-    let mut allowed = route
-        .path
-        .segments
-        .iter()
-        .filter_map(|segment| match segment {
-            PathSegment::Argument { name, .. } => Some(name.as_str()),
-            PathSegment::Literal(_) => None,
-        })
-        .collect::<BTreeSet<_>>();
-    allowed.extend(route.query_keys.iter().map(String::as_str));
-    if typed_args.keys().any(|key| !allowed.contains(key.as_str())) {
+    let target = render_request_target(route, path)?;
+    let expected_headers = route.fixed_headers.len() + service.bindings.len();
+    if headers.len() != expected_headers {
+        return Err(AgentError::InvalidArguments);
+    }
+    let mut prepared_headers = Vec::with_capacity(expected_headers);
+    let mut injections = Vec::new();
+    for fixed in &route.fixed_headers {
+        let value = headers
+            .get(&fixed.name)
+            .ok_or(AgentError::InvalidArguments)?;
+        if value != &fixed.value {
+            return Err(AgentError::InvalidArguments);
+        }
+        prepared_headers.push(RequestHeader {
+            name: fixed.name.clone(),
+            value: Zeroizing::new(value.clone()),
+        });
+    }
+    for (binding_index, binding) in service.bindings.iter().enumerate() {
+        let value = headers
+            .get(&binding.header)
+            .ok_or(AgentError::InvalidArguments)?;
+        validate_header_name(&binding.header).map_err(|_| AgentError::InvalidArguments)?;
+        validate_header_value(value, MAX_HEADER_VALUE_BYTES)
+            .map_err(|_| AgentError::InvalidArguments)?;
+        if value != &binding.expression() {
+            return Err(AgentError::InvalidArguments);
+        }
+        let header_index = prepared_headers.len();
+        prepared_headers.push(RequestHeader {
+            name: binding.header.clone(),
+            value: Zeroizing::new(value.clone()),
+        });
+        injections.push((header_index, binding_index));
+    }
+    let url = format!("{}{}", service.origin, target);
+    Ok(PreparedRequest {
+        request: AgentRequest {
+            origin: service.origin.clone(),
+            url: Zeroizing::new(url),
+            method: route.method,
+            headers: prepared_headers,
+            body: Zeroizing::new(body.to_vec()),
+        },
+        injections,
+    })
+}
+
+fn render_request_target(route: &RouteSpec, path: &str) -> AgentResult<String> {
+    let (path_only, query) = split_request_path(path)?;
+    let segments = request_segments(path_only)?;
+    if segments.len() != route.path.segments.len() {
         return Err(AgentError::InvalidArguments);
     }
     let mut target = String::new();
-    for segment in &route.path.segments {
+    for (expected, actual) in route.path.segments.iter().zip(segments) {
         target.push('/');
-        match segment {
-            PathSegment::Literal(value) => target.push_str(value),
-            PathSegment::Argument { name, kind } => {
-                let value = typed_args.get(name).ok_or(AgentError::InvalidArguments)?;
-                validate_path_argument(value, *kind)?;
-                target.push_str(value);
+        match expected {
+            PathSegment::Literal(value) if value == actual => target.push_str(value),
+            PathSegment::Literal(_) => return Err(AgentError::Denied),
+            PathSegment::Argument { kind, .. } => {
+                validate_path_argument(actual, *kind)?;
+                target.push_str(actual);
             }
         }
     }
+    let arguments = parse_query(query)?;
     match route.query_policy {
-        QueryPolicy::Standard => {
-            let query_keys = route
-                .query_keys
-                .iter()
-                .filter(|key| typed_args.contains_key(*key))
-                .collect::<Vec<_>>();
-            let mut has_query = false;
-            for key in query_keys {
-                let value = &typed_args[key];
-                append_query_value(&mut target, &mut has_query, key, value)?;
-            }
-        }
-        QueryPolicy::SupabaseList | QueryPolicy::SupabaseEq => {
-            append_supabase_query(&mut target, route.query_policy, typed_args)?;
-        }
+        QueryPolicy::Standard => append_standard_query(&mut target, route, &arguments)?,
+        QueryPolicy::RestRead => append_rest_query(&mut target, &arguments)?,
     }
     if target.len() > MAX_REQUEST_TARGET_BYTES {
         return Err(AgentError::InvalidArguments);
     }
-    let mut headers = route
-        .fixed_headers
+    Ok(target)
+}
+
+fn parse_query(query: Option<&str>) -> AgentResult<TypedArguments> {
+    let mut arguments = TypedArguments::new();
+    let Some(query) = query else {
+        return Ok(arguments);
+    };
+    for pair in query.split('&') {
+        if arguments.len() >= MAX_QUERY_KEYS {
+            return Err(AgentError::InvalidArguments);
+        }
+        let (key, value) = pair.split_once('=').ok_or(AgentError::InvalidArguments)?;
+        if key.is_empty() || key.contains('%') {
+            return Err(AgentError::InvalidArguments);
+        }
+        let value = percent_decode(value)?;
+        validate_query_value(&value)?;
+        if arguments.insert(key.to_owned(), value).is_some() {
+            return Err(AgentError::InvalidArguments);
+        }
+    }
+    Ok(arguments)
+}
+
+fn percent_decode(value: &str) -> AgentResult<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(AgentError::InvalidArguments);
+            }
+            let byte = decoded_hex(bytes[index + 1], bytes[index + 2])
+                .ok_or(AgentError::InvalidArguments)?;
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| AgentError::InvalidArguments)
+}
+
+fn append_standard_query(
+    target: &mut String,
+    route: &RouteSpec,
+    arguments: &TypedArguments,
+) -> AgentResult<()> {
+    if arguments.keys().any(|key| !route.query_keys.contains(key)) {
+        return Err(AgentError::InvalidArguments);
+    }
+    let mut has_query = false;
+    for key in &route.query_keys {
+        if let Some(value) = arguments.get(key) {
+            append_query_value(target, &mut has_query, key, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn append_rest_query(target: &mut String, arguments: &TypedArguments) -> AgentResult<()> {
+    const MAX_OFFSET: u64 = 1_000_000;
+
+    let mut equality = arguments
         .iter()
-        .map(|header| RequestHeader {
-            name: header.name.clone(),
-            value: Zeroizing::new(header.value.clone()),
-        })
-        .collect::<Vec<_>>();
-    headers.reserve(service.bindings.len());
-    let url = format!("{}{}", service.origin, target);
-    Ok(AgentRequest {
-        origin: service.origin.clone(),
-        url: Zeroizing::new(url),
-        method: route.method,
-        headers,
-        body: Zeroizing::new(body.to_vec()),
-    })
+        .filter(|(key, _)| !matches!(key.as_str(), "select" | "limit" | "offset" | "order"));
+    let equality = match (equality.next(), equality.next()) {
+        (Some((column, value)), None) => {
+            validate_sql_identifier(column).map_err(|_| AgentError::InvalidArguments)?;
+            let value = value
+                .strip_prefix("eq.")
+                .ok_or(AgentError::InvalidArguments)?;
+            Some((column, value))
+        }
+        (None, None) => None,
+        _ => return Err(AgentError::InvalidArguments),
+    };
+    if let Some(select) = arguments.get("select") {
+        validate_rest_select(select)?;
+    }
+    let limit = arguments.get("limit").map_or("100", String::as_str);
+    if !valid_decimal(limit)
+        || limit
+            .parse::<u16>()
+            .ok()
+            .is_none_or(|limit| !(1..=100).contains(&limit))
+    {
+        return Err(AgentError::InvalidArguments);
+    }
+    if let Some(offset) = arguments.get("offset") {
+        if !valid_decimal(offset)
+            || offset
+                .parse::<u64>()
+                .ok()
+                .is_none_or(|offset| offset > MAX_OFFSET)
+        {
+            return Err(AgentError::InvalidArguments);
+        }
+    }
+    if let Some(order) = arguments.get("order") {
+        let valid = order.rsplit_once('.').is_some_and(|(column, direction)| {
+            validate_sql_identifier(column).is_ok() && matches!(direction, "asc" | "desc")
+        });
+        if !valid {
+            return Err(AgentError::InvalidArguments);
+        }
+    }
+    let mut has_query = false;
+    if let Some((column, value)) = equality {
+        target.push('?');
+        has_query = true;
+        target.push_str(column);
+        target.push_str("=eq.");
+        percent_encode(value, target)?;
+    }
+    for key in ["select", "limit", "offset", "order"] {
+        let value = if key == "limit" {
+            limit
+        } else if let Some(value) = arguments.get(key) {
+            value
+        } else {
+            continue;
+        };
+        append_query_value(target, &mut has_query, key, value)?;
+    }
+    Ok(())
 }
 
 fn append_query_value(
@@ -983,71 +1195,11 @@ fn append_query_value(
     percent_encode(value, target)
 }
 
-fn append_supabase_query(
-    target: &mut String,
-    policy: QueryPolicy,
-    typed_args: &TypedArguments,
-) -> AgentResult<()> {
-    const MAX_OFFSET: u64 = 1_000_000;
-
-    let mut has_query = false;
-    if policy == QueryPolicy::SupabaseEq {
-        let column = typed_args
-            .get("column")
-            .ok_or(AgentError::InvalidArguments)?;
-        let value = typed_args
-            .get("value")
-            .ok_or(AgentError::InvalidArguments)?;
-        validate_sql_identifier(column).map_err(|_| AgentError::InvalidArguments)?;
-        validate_query_value(value)?;
-        target.push('?');
-        has_query = true;
-        target.push_str(column);
-        target.push_str("=eq.");
-        percent_encode(value, target)?;
-    }
-    if let Some(select) = typed_args.get("select") {
-        validate_supabase_select(select)?;
-        append_query_value(target, &mut has_query, "select", select)?;
-    }
-    let limit = typed_args.get("limit").map_or("100", String::as_str);
-    if !valid_decimal(limit)
-        || limit
-            .parse::<u16>()
-            .ok()
-            .is_none_or(|limit| !(1..=100).contains(&limit))
-    {
-        return Err(AgentError::InvalidArguments);
-    }
-    append_query_value(target, &mut has_query, "limit", limit)?;
-    if let Some(offset) = typed_args.get("offset") {
-        if !valid_decimal(offset)
-            || offset
-                .parse::<u64>()
-                .ok()
-                .is_none_or(|offset| offset > MAX_OFFSET)
-        {
-            return Err(AgentError::InvalidArguments);
-        }
-        append_query_value(target, &mut has_query, "offset", offset)?;
-    }
-    if let Some(order) = typed_args.get("order") {
-        let valid = order.rsplit_once('.').is_some_and(|(column, direction)| {
-            validate_sql_identifier(column).is_ok() && matches!(direction, "asc" | "desc")
-        });
-        if !valid {
-            return Err(AgentError::InvalidArguments);
-        }
-        append_query_value(target, &mut has_query, "order", order)?;
-    }
-    Ok(())
-}
-
 fn valid_decimal(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn validate_supabase_select(value: &str) -> AgentResult<()> {
+fn validate_rest_select(value: &str) -> AgentResult<()> {
     validate_query_value(value)?;
     if value == "*" {
         return Ok(());
@@ -1158,6 +1310,10 @@ fn validate_record_binding(project: &str, record: &str) -> AgentResult<()> {
     } else {
         Ok(())
     }
+}
+
+fn validate_placeholder_name(value: &str) -> AgentResult<()> {
+    validate_sql_identifier(value)
 }
 
 fn validate_literal_segment(value: &str) -> AgentResult<()> {
@@ -1536,22 +1692,11 @@ pub fn github_service(project: &str, record: &str) -> AgentResult<ServiceSpec> {
     )
 }
 
-pub fn supabase_service(alias: &str, project_ref: &str, project: &str) -> AgentResult<ServiceSpec> {
-    if project_ref.len() != 20
-        || !project_ref
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-    {
-        return Err(AgentError::InvalidService);
-    }
-    let origin = format!("https://{project_ref}.supabase.co");
+pub fn rest_service(alias: &str, origin: &str, project: &str) -> AgentResult<ServiceSpec> {
     ServiceSpec::with_bindings(
         alias,
         origin,
-        vec![
-            RouteSpec::supabase_rows("rows.list", false)?,
-            RouteSpec::supabase_rows("rows.eq", true)?,
-        ],
+        vec![RouteSpec::rest_read()?],
         Some(RecordBinding::new(project, "SUPABASE_URL")?),
         vec![
             SecretBinding::new(project, "SUPABASE_KEY", "apikey", "")?,

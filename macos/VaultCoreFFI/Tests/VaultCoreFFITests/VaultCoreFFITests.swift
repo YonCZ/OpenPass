@@ -862,37 +862,37 @@ func loginMetadataRoundTripsWithoutChangingLegacyCallShapes() throws {
 }
 
 @Test
-func supabaseRegistrationRejectsInvalidReferencesAliasesAndDuplicates() throws {
+func restRegistrationRejectsInvalidOriginsAliasesAndDuplicates() throws {
     let host = try FixtureHost()
     try host.createVault()
-    let validRef = "abcdefghijklmnopqrst"
-    for projectRef in [
-        "", "abcdefghijklmnopqrs", "abcdefghijklmnopqrstu", "Abcdefghijklmnopqrst",
-        "abcdefghijklmnopqrst-", "abcdefghijklmnopqrs_", "https://projectref.test"
+    let origin = "https://abcdefghijklmnopqrst.supabase.co"
+    for invalidOrigin in [
+        "", "http://projectref.test", "https://projectref.test/",
+        "https://user@projectref.test", "https://127.0.0.1", "https://PROJECTREF.test"
     ] {
         host.expectStatus(OP_STATUS_INVALID_ARGUMENT) {
-            try host.core.configureSupabase(
+            try host.core.configureRest(
                 alias: "supabase.acme",
-                projectRef: projectRef,
+                origin: invalidOrigin,
                 project: "acme"
             )
         }
     }
-    for alias in ["acme", "supabase.", "supabase.acme.evil", "supabase.bad alias"] {
+    for alias in ["", "supabase.bad alias"] {
         host.expectStatus(OP_STATUS_INVALID_ARGUMENT) {
-            try host.core.configureSupabase(alias: alias, projectRef: validRef, project: "acme")
+            try host.core.configureRest(alias: alias, origin: origin, project: "acme")
         }
     }
     host.expectStatus(OP_STATUS_INVALID_ARGUMENT) {
-        try host.core.configureSupabase(alias: "supabase.acme", projectRef: validRef, project: "")
+        try host.core.configureRest(alias: "supabase.acme", origin: origin, project: "")
     }
-    try host.core.configureSupabase(alias: "supabase.acme", projectRef: validRef, project: "acme")
+    try host.core.configureRest(alias: "supabase.acme", origin: origin, project: "acme")
     host.expectStatus(OP_STATUS_INVALID_STATE) {
-        try host.core.configureSupabase(alias: "supabase.acme", projectRef: validRef, project: "other")
+        try host.core.configureRest(alias: "supabase.acme", origin: origin, project: "other")
     }
-    try host.core.configureSupabase(
+    try host.core.configureRest(
         alias: "supabase.other",
-        projectRef: "tsrqponmlkjihgfedcba",
+        origin: "https://tsrqponmlkjihgfedcba.supabase.co",
         project: "other"
     )
 }
@@ -963,7 +963,7 @@ func agentUsesFixtureTransportWithoutExposingSecretEcho() throws {
 }
 
 @Test(.enabled(if: ffiFixtureIsolationEnabled))
-func supabaseFixtureTransportRequiresBothRecordsAndRedactsBothHeaders() throws {
+func restFixtureTransportRequiresBothRecordsAndRedactsBothHeaders() throws {
     let host = try FixtureHost()
     try host.createVault()
     let projectRef = "abcdefghijklmnopqrst"
@@ -976,7 +976,7 @@ func supabaseFixtureTransportRequiresBothRecordsAndRedactsBothHeaders() throws {
         value: origin
     )
     _ = try host.core.createRecord(project: "acme", name: "SUPABASE_KEY", kind: .apiKey, value: canary)
-    try host.core.configureSupabase(alias: "supabase.acme", projectRef: projectRef, project: "acme")
+    try host.core.configureRest(alias: "supabase.acme", origin: origin, project: "acme")
     host.authorization.clearCalls()
     let response = try host.core.agentRequest(
         service: "supabase.acme",
@@ -1075,4 +1075,82 @@ func agentRejectsOversizedAndMalformedInputsWithoutResponseBuffers() throws {
 func p256X963PublicKeyMatchesFFIWidth() throws {
     let key = P256.KeyAgreement.PrivateKey()
     #expect(key.publicKey.x963Representation.count == 65)
+}
+
+private extension VaultCore {
+    func agentRequest(
+        service: String,
+        operation: String,
+        arguments: [String: String],
+        body: String?
+    ) throws -> VaultAgentResponse {
+        let encoded: (String) -> String = { value in
+            let hex = Array("0123456789ABCDEF".utf8)
+            return value.utf8.map { byte in
+                if (48...57).contains(byte) || (65...90).contains(byte) ||
+                    (97...122).contains(byte) || [45, 46, 95, 126].contains(byte) {
+                    String(UnicodeScalar(byte))
+                } else {
+                    "%" + String(decoding: [hex[Int(byte >> 4)], hex[Int(byte & 15)]], as: UTF8.self)
+                }
+            }.joined()
+        }
+        if operation == "rows.list" || operation == "rows.eq" {
+            let table = arguments["table"] ?? "missing"
+            var query: [String] = []
+            if operation == "rows.eq" {
+                let column = arguments["column"] ?? "missing"
+                query.append("\(column)=eq.\(encoded(arguments["value"] ?? ""))")
+            }
+            for key in ["select", "limit", "offset", "order"] {
+                if let value = arguments[key] { query.append("\(key)=\(encoded(value))") }
+            }
+            for (key, value) in arguments where ![
+                "table", "column", "value", "select", "limit", "offset", "order"
+            ].contains(key) {
+                query.append("\(key)=\(encoded(value))")
+            }
+            let path = "/rest/v1/\(table)" + (query.isEmpty ? "" : "?" + query.joined(separator: "&"))
+            return try agentRequest(
+                service: service,
+                method: "GET",
+                path: path,
+                headers: [
+                    "apikey": "${SUPABASE_KEY}",
+                    "authorization": "Bearer ${SUPABASE_KEY}",
+                ],
+                body: body
+            )
+        }
+        let owner = arguments["owner"] ?? "missing"
+        let repo = arguments["repo"] ?? "missing"
+        let resource = operation.hasPrefix("pulls.") ? "pulls" : "issues"
+        var path = "/repos/\(owner)/\(repo)/\(resource)"
+        if ["issues.detail", "issues.comments", "pulls.detail", "pulls.comments"].contains(operation) {
+            path += "/" + (arguments["number"] ?? "missing")
+        }
+        if operation.hasSuffix(".comments") { path += "/comments" }
+        if ![
+            "issues.list", "issues.detail", "issues.comments",
+            "pulls.list", "pulls.detail", "pulls.comments"
+        ].contains(operation) {
+            path = "/unknown"
+        }
+        let query = arguments.filter { !["owner", "repo", "number"].contains($0.key) }
+            .sorted(by: { $0.key < $1.key })
+            .map { "\($0.key)=\(encoded($0.value))" }
+        if !query.isEmpty { path += "?" + query.joined(separator: "&") }
+        return try agentRequest(
+            service: service,
+            method: "GET",
+            path: path,
+            headers: [
+                "accept": "application/vnd.github+json",
+                "authorization": "Bearer ${TOKEN}",
+                "user-agent": "openpass-agent",
+                "x-github-api-version": "2022-11-28",
+            ],
+            body: body
+        )
+    }
 }

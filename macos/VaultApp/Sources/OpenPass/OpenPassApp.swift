@@ -164,9 +164,6 @@ private struct GrantApprovalView: View {
                 .font(.title2.bold())
             VStack(alignment: .leading, spacing: 8) {
                 LabeledContent("Project", value: request.project)
-                if let projectRef = request.capability.projectRef {
-                    LabeledContent("Project reference", value: projectRef)
-                }
                 if request.capability.records.count == 1 {
                     LabeledContent("Record", value: request.capability.records[0])
                 } else if !request.capability.records.isEmpty {
@@ -203,7 +200,7 @@ private struct GrantApprovalView: View {
     private var title: String {
         switch request.capability {
         case .metadataSearch: "Allow metadata search"
-        case .supabaseUse: "Allow Supabase row reads"
+        case .restUse: "Allow REST reads"
         case .credentialUse(_, _, .some): "Allow typed service access"
         case .credentialUse(_, _, .none): "Allow command-line access"
         }
@@ -215,8 +212,8 @@ private struct GrantApprovalView: View {
             "Metadata search returns only project, record name, and kind. It does not return secrets."
         case .credentialUse(_, _, .some):
             "Approval applies only to this service credential and the current MCP connection."
-        case .supabaseUse:
-            "Approval grants read use of both SUPABASE_URL and SUPABASE_KEY for this Supabase service and project on the current MCP connection. No record values are shown."
+        case .restUse:
+            "Approval grants read use of the named records for this service and project on the current MCP connection. No record values or origin are shown."
         case .credentialUse(_, _, .none):
             "Approval applies only to this record and the current command-line connection."
         }

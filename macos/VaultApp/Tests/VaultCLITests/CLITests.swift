@@ -36,8 +36,9 @@ private final class MockRemote: VaultRemote {
 
     func agent(
         service: String,
-        operation: String,
-        arguments: [String: String],
+        method: String,
+        path: String,
+        headers: [String: String],
         body: String?
     ) -> VaultAgentReply {
         VaultAgentReply(status: .unavailable)

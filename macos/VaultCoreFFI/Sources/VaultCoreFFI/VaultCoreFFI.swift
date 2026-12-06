@@ -560,21 +560,18 @@ public final class VaultCore {
         }
     }
 
-    public func configureSupabase(alias: String, projectRef: String, project: String) throws {
-        guard Self.validSupabaseAlias(alias), Self.validSupabaseProjectRef(projectRef) else {
-            throw VaultCoreError.operation(code: OP_STATUS_INVALID_ARGUMENT, message: "invalid argument")
-        }
+    public func configureRest(alias: String, origin: String, project: String) throws {
         let handle = try currentHandle()
         try withStringBytes(alias) { aliasPointer, aliasLength in
-            try withStringBytes(projectRef) { refPointer, refLength in
+            try withStringBytes(origin) { originPointer, originLength in
                 try withStringBytes(project) { projectPointer, projectLength in
                     try Self.check(
-                        op_core_register_supabase(
+                        op_core_register_rest(
                             handle,
                             aliasPointer,
                             aliasLength,
-                            refPointer,
-                            refLength,
+                            originPointer,
+                            originLength,
                             projectPointer,
                             projectLength
                         )
@@ -584,64 +581,54 @@ public final class VaultCore {
         }
     }
 
-    private static func validSupabaseAlias(_ alias: String) -> Bool {
-        guard alias.hasPrefix("supabase."), alias.utf8.count <= 64 else { return false }
-        let name = alias.dropFirst("supabase.".count)
-        return !name.isEmpty && name.utf8.allSatisfy {
-            $0 == 0x2d || $0 == 0x5f || (0x30...0x39).contains($0) ||
-                (0x41...0x5a).contains($0) || (0x61...0x7a).contains($0)
-        }
-    }
-
-    private static func validSupabaseProjectRef(_ projectRef: String) -> Bool {
-        projectRef.utf8.count == 20 && projectRef.utf8.allSatisfy {
-            (0x30...0x39).contains($0) || (0x61...0x7a).contains($0)
-        }
-    }
-
     public func agentRequest(
         service: String,
-        operation: String,
-        arguments: [String: String],
+        method: String,
+        path: String,
+        headers: [String: String],
         body: String?
     ) throws -> VaultAgentResponse {
         let handle = try currentHandle()
-        let encoded = arguments.map {
+        let encoded = headers.map {
             (name: Array($0.key.utf8), value: Array($0.value.utf8))
         }
-        var pairs = [OpAgentArgument](
-            repeating: OpAgentArgument(name: nil, name_length: 0, value: nil, value_length: 0),
+        var pairs = [OpAgentHeader](
+            repeating: OpAgentHeader(name: nil, name_length: 0, value: nil, value_length: 0),
             count: encoded.count
         )
         return try withStringBytes(service) { servicePointer, serviceLength in
-            try withStringBytes(operation) { operationPointer, operationLength in
-                func invoke(index: Int) throws -> VaultAgentResponse {
-                    if index == encoded.count {
-                        return try pairs.withUnsafeBufferPointer { pairBuffer in
-                            try invokeAgent(
-                                handle: handle,
-                                service: servicePointer,
-                                serviceLength: serviceLength,
-                                operation: operationPointer,
-                                operationLength: operationLength,
-                                pairs: pairBuffer,
-                                body: body
-                            )
+            try withStringBytes(method) { methodPointer, methodLength in
+                try withStringBytes(path) { pathPointer, pathLength in
+                    func invoke(index: Int) throws -> VaultAgentResponse {
+                        if index == encoded.count {
+                            return try pairs.withUnsafeBufferPointer { pairBuffer in
+                                try invokeAgent(
+                                    handle: handle,
+                                    service: servicePointer,
+                                    serviceLength: serviceLength,
+                                    method: methodPointer,
+                                    methodLength: methodLength,
+                                    path: pathPointer,
+                                    pathLength: pathLength,
+                                    pairs: pairBuffer,
+                                    body: body
+                                )
+                            }
+                        }
+                        return try encoded[index].name.withUnsafeBytes { nameBytes in
+                            try encoded[index].value.withUnsafeBytes { valueBytes in
+                                pairs[index] = OpAgentHeader(
+                                    name: nameBytes.bindMemory(to: UInt8.self).baseAddress,
+                                    name_length: nameBytes.count,
+                                    value: valueBytes.bindMemory(to: UInt8.self).baseAddress,
+                                    value_length: valueBytes.count
+                                )
+                                return try invoke(index: index + 1)
+                            }
                         }
                     }
-                    return try encoded[index].name.withUnsafeBytes { nameBytes in
-                        try encoded[index].value.withUnsafeBytes { valueBytes in
-                            pairs[index] = OpAgentArgument(
-                                name: nameBytes.bindMemory(to: UInt8.self).baseAddress,
-                                name_length: nameBytes.count,
-                                value: valueBytes.bindMemory(to: UInt8.self).baseAddress,
-                                value_length: valueBytes.count
-                            )
-                            return try invoke(index: index + 1)
-                        }
-                    }
+                    return try invoke(index: 0)
                 }
-                return try invoke(index: 0)
             }
         }
     }
@@ -682,9 +669,11 @@ private func invokeAgent(
     handle: OpaquePointer,
     service: UnsafePointer<UInt8>?,
     serviceLength: Int,
-    operation: UnsafePointer<UInt8>?,
-    operationLength: Int,
-    pairs: UnsafeBufferPointer<OpAgentArgument>,
+    method: UnsafePointer<UInt8>?,
+    methodLength: Int,
+    path: UnsafePointer<UInt8>?,
+    pathLength: Int,
+    pairs: UnsafeBufferPointer<OpAgentHeader>,
     body: String?
 ) throws -> VaultAgentResponse {
     func execute(bodyPointer: UnsafePointer<UInt8>?, bodyLength: Int) throws -> VaultAgentResponse {
@@ -695,8 +684,10 @@ private func invokeAgent(
                 handle,
                 service,
                 serviceLength,
-                operation,
-                operationLength,
+                method,
+                methodLength,
+                path,
+                pathLength,
                 pairs.baseAddress,
                 pairs.count,
                 bodyPointer,

@@ -5,10 +5,11 @@ public enum VaultWireLimits {
     public static let secretBytes = 4 * 1_024 * 1_024
     public static let metadataCount = 16_384
     public static let agentServiceUTF8Bytes = 64
-    public static let agentOperationUTF8Bytes = 128
-    public static let agentArgumentCount = 32
-    public static let agentArgumentNameUTF8Bytes = 64
-    public static let agentArgumentValueUTF8Bytes = 1_024
+    public static let agentMethodUTF8Bytes = 8
+    public static let agentPathUTF8Bytes = 8 * 1_024
+    public static let agentHeaderCount = 16
+    public static let agentHeaderNameUTF8Bytes = 64
+    public static let agentHeaderValueUTF8Bytes = 1_024
     public static let agentBodyBytes = 64 * 1_024
     public static let searchProjectUTF8Bytes = 256
     public static let searchQueryUTF8Bytes = 128
@@ -375,49 +376,58 @@ extension VaultKeyRequest {
 public final class VaultAgentRequest: NSObject, NSSecureCoding, @unchecked Sendable {
     public static var supportsSecureCoding: Bool { true }
     public let service: String
-    public let operation: String
-    public let arguments: [String: String]
+    public let method: String
+    public let path: String
+    public let headers: [String: String]
     public let body: Data?
 
     public init(
         service: String,
-        operation: String,
-        arguments: [String: String] = [:],
+        method: String,
+        path: String,
+        headers: [String: String] = [:],
         body: Data? = nil
     ) {
         self.service = service
-        self.operation = operation
-        self.arguments = arguments
+        self.method = method
+        self.path = path
+        self.headers = headers
         self.body = body
     }
 
     public required init?(coder: NSCoder) {
-        guard let service = VaultKeyRequest.decodeText(coder, key: "service"),
-              let operation = VaultKeyRequest.decodeText(coder, key: "operation"),
+        guard let rawService = coder.decodeObject(of: NSString.self, forKey: "service"),
+              let rawMethod = coder.decodeObject(of: NSString.self, forKey: "method"),
+              let rawPath = coder.decodeObject(of: NSString.self, forKey: "path"),
+              let service = VaultKeyRequest.decodeTextValue(rawService),
+              let method = VaultKeyRequest.decodeTextValue(rawMethod),
+              let path = VaultKeyRequest.decodeTextValue(rawPath),
               service.utf8.count <= VaultWireLimits.agentServiceUTF8Bytes,
-              operation.utf8.count <= VaultWireLimits.agentOperationUTF8Bytes,
-              let rawArguments = coder.decodeObject(
+              method.utf8.count <= VaultWireLimits.agentMethodUTF8Bytes,
+              path.utf8.count <= VaultWireLimits.agentPathUTF8Bytes,
+              let rawHeaders = coder.decodeObject(
                   of: [NSDictionary.self, NSString.self],
-                  forKey: "arguments"
+                  forKey: "headers"
               ) as? NSDictionary,
-              !(rawArguments is NSMutableDictionary),
-              rawArguments.count <= VaultWireLimits.agentArgumentCount
+              !(rawHeaders is NSMutableDictionary),
+              rawHeaders.count <= VaultWireLimits.agentHeaderCount
         else { return nil }
-        var arguments: [String: String] = [:]
-        for (rawName, rawValue) in rawArguments {
+        var headers: [String: String] = [:]
+        for (rawName, rawValue) in rawHeaders {
             guard let rawName = rawName as? NSString,
                   let rawValue = rawValue as? NSString,
-                  rawName.lengthOfBytes(using: String.Encoding.utf8.rawValue) <= VaultWireLimits.agentArgumentNameUTF8Bytes,
-                  rawValue.lengthOfBytes(using: String.Encoding.utf8.rawValue) <= VaultWireLimits.agentArgumentValueUTF8Bytes,
+                  rawName.lengthOfBytes(using: String.Encoding.utf8.rawValue) <= VaultWireLimits.agentHeaderNameUTF8Bytes,
+                  rawValue.lengthOfBytes(using: String.Encoding.utf8.rawValue) <= VaultWireLimits.agentHeaderValueUTF8Bytes,
                   let name = VaultKeyRequest.decodeTextValue(rawName),
                   let value = VaultKeyRequest.decodeTextValue(rawValue),
                   !name.isEmpty
             else { return nil }
-            arguments[name] = value
+            headers[name] = value
         }
         self.service = service
-        self.operation = operation
-        self.arguments = arguments
+        self.method = method
+        self.path = path
+        self.headers = headers
         if let rawBody = coder.decodeObject(of: NSData.self, forKey: "body") {
             guard rawBody.length <= VaultWireLimits.agentBodyBytes else { return nil }
             body = Data(bytes: rawBody.bytes, count: rawBody.length)
@@ -429,22 +439,24 @@ public final class VaultAgentRequest: NSObject, NSSecureCoding, @unchecked Senda
 
     public func encode(with coder: NSCoder) {
         coder.encode(service as NSString, forKey: "service")
-        coder.encode(operation as NSString, forKey: "operation")
-        coder.encode(arguments as NSDictionary, forKey: "arguments")
+        coder.encode(method as NSString, forKey: "method")
+        coder.encode(path as NSString, forKey: "path")
+        coder.encode(headers as NSDictionary, forKey: "headers")
         if let body { coder.encode(body as NSData, forKey: "body") }
     }
 
     public func validationFailure() -> VaultWireStatus? {
         if service.utf8.count > VaultWireLimits.agentServiceUTF8Bytes ||
-            operation.utf8.count > VaultWireLimits.agentOperationUTF8Bytes ||
-            arguments.count > VaultWireLimits.agentArgumentCount ||
+            method.utf8.count > VaultWireLimits.agentMethodUTF8Bytes ||
+            path.utf8.count > VaultWireLimits.agentPathUTF8Bytes ||
+            headers.count > VaultWireLimits.agentHeaderCount ||
             (body?.count ?? 0) > VaultWireLimits.agentBodyBytes {
             return .limitExceeded
         }
-        guard !service.isEmpty, !operation.isEmpty else { return .invalidRequest }
-        for (name, value) in arguments {
-            if name.utf8.count > VaultWireLimits.agentArgumentNameUTF8Bytes ||
-                value.utf8.count > VaultWireLimits.agentArgumentValueUTF8Bytes {
+        guard !service.isEmpty, !method.isEmpty, !path.isEmpty else { return .invalidRequest }
+        for (name, value) in headers {
+            if name.utf8.count > VaultWireLimits.agentHeaderNameUTF8Bytes ||
+                value.utf8.count > VaultWireLimits.agentHeaderValueUTF8Bytes {
                 return .limitExceeded
             }
             guard !name.isEmpty else { return .invalidRequest }

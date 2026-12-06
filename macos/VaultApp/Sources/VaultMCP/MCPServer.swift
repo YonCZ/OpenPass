@@ -132,19 +132,20 @@ final class MCPServer {
     private func httpToolDefinition() -> MCPJSON {
         .object([
             ("name", .string("http_request")),
-            ("description", .string("Execute a grant-authorized typed service operation")),
+            ("description", .string("Execute an approved read request with registered placeholders")),
             ("inputSchema", .object([
                 ("type", .string("object")),
                 ("properties", .object([
                     ("service", .object([("type", .string("string"))])),
-                    ("operation", .object([("type", .string("string"))])),
-                    ("arguments", .object([
+                    ("method", .object([("type", .string("string")), ("enum", .array([.string("GET")]))])),
+                    ("path", .object([("type", .string("string"))])),
+                    ("headers", .object([
                         ("type", .string("object")),
                         ("additionalProperties", .object([("type", .string("string"))])),
                     ])),
                     ("body", .object([("type", .string("string"))])),
                 ])),
-                ("required", .array([.string("service"), .string("operation")])),
+                ("required", .array([.string("service"), .string("method"), .string("path")])),
                 ("additionalProperties", .bool(false)),
             ])),
         ])
@@ -189,40 +190,42 @@ final class MCPServer {
 
     private func callHTTP(id: MCPJSON, arguments: MCPJSON) -> MCPJSON {
         guard arguments.hasExactFields(
-            allowed: ["service", "operation", "arguments", "body"],
-            required: ["service", "operation"]
+            allowed: ["service", "method", "path", "headers", "body"],
+            required: ["service", "method", "path"]
         ), let service = arguments.field("service")?.string,
-            let operation = arguments.field("operation")?.string
+            let method = arguments.field("method")?.string,
+            let path = arguments.field("path")?.string
         else { return .textResponse(id: id, code: -32602, message: "Invalid params") }
-        var typedArguments: [String: String] = [:]
-        if let pairs = arguments.field("arguments") {
-            guard let fields = pairs.object, fields.count <= 32 else {
+        var headers: [String: String] = [:]
+        if let pairs = arguments.field("headers") {
+            guard let fields = pairs.object, fields.count <= 16 else {
                 return .textResponse(id: id, code: -32602, message: "Invalid params")
             }
             for (name, value) in fields {
-                guard let value = value.string else {
+                guard let value = value.string, !name.isEmpty,
+                      name.utf8.count <= 64, value.utf8.count <= 1_024
+                else {
                     return .textResponse(id: id, code: -32602, message: "Invalid params")
                 }
-                typedArguments[name] = value
+                headers[name] = value
             }
         }
         let body = arguments.field("body")?.string
         if arguments.field("body") != nil && body == nil {
             return .textResponse(id: id, code: -32602, message: "Invalid params")
         }
-        guard validServiceOperation(service: service, operation: operation),
+        guard method == "GET",
               validText(service, maximum: 64),
-              validText(operation, maximum: 128),
-              typedArguments.allSatisfy({
-                  validText($0.key, maximum: 64) && $0.value.utf8.count <= 1_024 &&
-                      !["url", "origin", "method", "header", "headers", "project", "projectRef", "project_ref", "ref", "record"].contains($0.key)
-              }),
+              !path.isEmpty,
+              path.hasPrefix("/"),
+              path.utf8.count <= 8 * 1_024,
               (body?.utf8.count ?? 0) <= 65_536
         else { return .textResponse(id: id, code: -32602, message: "Invalid params") }
         let reply = client.agent(
             service: service,
-            operation: operation,
-            arguments: typedArguments,
+            method: method,
+            path: path,
+            headers: headers,
             body: body
         )
         guard reply.status == .ok, reply.validationFailure() == nil else {
@@ -280,22 +283,6 @@ final class MCPServer {
         case .note: "note"
         case nil: "invalid"
         }
-    }
-
-    private func validServiceOperation(service: String, operation: String) -> Bool {
-        if service == "github" {
-            return [
-                "issues.list", "issues.detail", "issues.comments",
-                "pulls.list", "pulls.detail", "pulls.comments"
-            ].contains(operation)
-        }
-        guard service.hasPrefix("supabase."), service.utf8.count <= 64 else { return false }
-        let alias = service.dropFirst("supabase.".count)
-        guard !alias.isEmpty, alias.utf8.allSatisfy({
-            $0 == 0x2d || $0 == 0x5f || (0x30...0x39).contains($0) ||
-                (0x41...0x5a).contains($0) || (0x61...0x7a).contains($0)
-        }) else { return false }
-        return ["rows.list", "rows.eq"].contains(operation)
     }
 
     private func validText(_ value: String, maximum: Int) -> Bool {

@@ -921,18 +921,132 @@ fn test_register_github(fixture: &Fixture, project: &str, record: &str) -> i32 {
     }
 }
 
-fn test_register_supabase(fixture: &Fixture, alias: &str, project_ref: &str, project: &str) -> i32 {
+fn test_register_rest(fixture: &Fixture, alias: &str, origin: &str, project: &str) -> i32 {
     unsafe {
-        op_core_register_supabase(
+        op_core_register_rest(
             fixture.core,
             alias.as_ptr(),
             alias.len(),
-            project_ref.as_ptr(),
-            project_ref.len(),
+            origin.as_ptr(),
+            origin.len(),
             project.as_ptr(),
             project.len(),
         )
     }
+}
+
+fn encoded_query(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut output = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            output.push(char::from(byte));
+        } else {
+            output.push('%');
+            output.push(char::from(HEX[usize::from(byte >> 4)]));
+            output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    output
+}
+
+fn test_request_parts(
+    operation: &str,
+    arguments: &[(&str, &str)],
+) -> (String, Vec<(String, String)>) {
+    let arguments = arguments
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect::<BTreeMap<_, _>>();
+    if matches!(operation, "rows.list" | "rows.eq") {
+        let table = arguments.get("table").map_or("missing", String::as_str);
+        let mut query = Vec::new();
+        if operation == "rows.eq" {
+            let column = arguments.get("column").map_or("missing", String::as_str);
+            let value = arguments.get("value").map_or("", String::as_str);
+            query.push(format!("{column}=eq.{}", encoded_query(value)));
+        }
+        for key in ["select", "limit", "offset", "order"] {
+            if let Some(value) = arguments.get(key) {
+                query.push(format!("{key}={}", encoded_query(value)));
+            }
+        }
+        for (key, value) in &arguments {
+            if !matches!(
+                key.as_str(),
+                "table" | "column" | "value" | "select" | "limit" | "offset" | "order"
+            ) {
+                query.push(format!("{key}={}", encoded_query(value)));
+            }
+        }
+        let path = format!("/rest/v1/{table}");
+        let path = if query.is_empty() {
+            path
+        } else {
+            format!("{path}?{}", query.join("&"))
+        };
+        return (
+            path,
+            vec![
+                ("apikey".to_owned(), "${SUPABASE_KEY}".to_owned()),
+                (
+                    "authorization".to_owned(),
+                    "Bearer ${SUPABASE_KEY}".to_owned(),
+                ),
+            ],
+        );
+    }
+    let owner = arguments.get("owner").map_or("missing", String::as_str);
+    let repo = arguments.get("repo").map_or("missing", String::as_str);
+    let resource = if operation.starts_with("pulls.") {
+        "pulls"
+    } else {
+        "issues"
+    };
+    let mut path = format!("/repos/{owner}/{repo}/{resource}");
+    if matches!(
+        operation,
+        "issues.detail" | "issues.comments" | "pulls.detail" | "pulls.comments"
+    ) {
+        path.push('/');
+        path.push_str(arguments.get("number").map_or("missing", String::as_str));
+    }
+    if operation.ends_with(".comments") {
+        path.push_str("/comments");
+    }
+    if !matches!(
+        operation,
+        "issues.list"
+            | "issues.detail"
+            | "issues.comments"
+            | "pulls.list"
+            | "pulls.detail"
+            | "pulls.comments"
+    ) {
+        path = "/unknown".to_owned();
+    }
+    let mut query = Vec::new();
+    for (key, value) in &arguments {
+        if !matches!(key.as_str(), "owner" | "repo" | "number") {
+            query.push(format!("{key}={}", encoded_query(value)));
+        }
+    }
+    if !query.is_empty() {
+        path.push('?');
+        path.push_str(&query.join("&"));
+    }
+    (
+        path,
+        vec![
+            (
+                "accept".to_owned(),
+                "application/vnd.github+json".to_owned(),
+            ),
+            ("authorization".to_owned(), "Bearer ${TOKEN}".to_owned()),
+            ("user-agent".to_owned(), "openpass-agent".to_owned()),
+            ("x-github-api-version".to_owned(), "2022-11-28".to_owned()),
+        ],
+    )
 }
 
 fn test_agent_execute(
@@ -942,15 +1056,28 @@ fn test_agent_execute(
     arguments: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> (i32, u16, String) {
-    let arguments = arguments
+    let duplicate_arguments = arguments
         .iter()
-        .map(|(name, value)| OpAgentArgument {
+        .map(|(name, _)| *name)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        != arguments.len();
+    let (path, request_headers) = test_request_parts(operation, arguments);
+    let mut headers = request_headers
+        .iter()
+        .map(|(name, value)| OpAgentHeader {
             name: name.as_ptr(),
             name_length: name.len(),
             value: value.as_ptr(),
             value_length: value.len(),
         })
         .collect::<Vec<_>>();
+    if duplicate_arguments {
+        headers.push(headers[0]);
+    }
+    if service == "github" && operation == "issues.list" && arguments.is_empty() {
+        headers.clear();
+    }
     let mut output = OpAgentResponse {
         status: 0,
         body: OpBuffer {
@@ -963,10 +1090,12 @@ fn test_agent_execute(
             fixture.core,
             service.as_ptr(),
             service.len(),
-            operation.as_ptr(),
-            operation.len(),
-            arguments.as_ptr(),
-            arguments.len(),
+            b"GET".as_ptr(),
+            3,
+            path.as_ptr(),
+            path.len(),
+            headers.as_ptr(),
+            headers.len(),
             body.map_or(ptr::null(), |body| body.as_ptr()),
             body.map_or(0, |body| body.len()),
             &mut output,
@@ -1141,47 +1270,67 @@ fn agent_registration_and_invalid_requests_return_no_response() {
 }
 
 #[test]
-fn supabase_registration_rejects_custom_targets_and_duplicate_aliases() {
+fn rest_registration_validates_origin_and_duplicate_aliases() {
     let fixture = Fixture::new();
-    for project_ref in [
-        "abcdefghijklmnopqrs",
-        "abcdefghijklmnopqrstu",
-        "Abcdefghijklmnopqrst",
+    for origin in [
+        "https://projectref.test/",
         "http://projectref.test",
-        "abcdefghijklmnopqrs/",
+        "https://user@projectref.test",
+        "https://127.0.0.1",
+        "https://PROJECTREF.test",
     ] {
         assert_eq!(
-            test_register_supabase(&fixture, "analytics", project_ref, "acme"),
-            if project_ref.len() > 20 {
-                OpStatus::LimitExceeded as i32
-            } else {
-                OpStatus::InvalidArgument as i32
-            }
+            test_register_rest(&fixture, "analytics", origin, "acme"),
+            OpStatus::InvalidArgument as i32
         );
     }
     assert_eq!(
-        test_register_supabase(&fixture, "analytics", "abcdefghijklmnopqrst", ""),
+        test_register_rest(&fixture, "analytics", &"https://a".repeat(100), "acme"),
+        OpStatus::LimitExceeded as i32
+    );
+    assert_eq!(
+        test_register_rest(
+            &fixture,
+            "analytics",
+            "https://abcdefghijklmnopqrst.supabase.co",
+            ""
+        ),
         OpStatus::InvalidArgument as i32
     );
     assert_eq!(
-        test_register_supabase(&fixture, "analytics", "abcdefghijklmnopqrst", "acme"),
+        test_register_rest(
+            &fixture,
+            "analytics",
+            "https://abcdefghijklmnopqrst.supabase.co",
+            "acme"
+        ),
         OpStatus::Ok as i32
     );
     assert_eq!(
-        test_register_supabase(&fixture, "analytics", "abcdefghijklmnopqrst", "acme"),
+        test_register_rest(
+            &fixture,
+            "analytics",
+            "https://otherprojectref000.supabase.co",
+            "acme"
+        ),
         OpStatus::InvalidState as i32
     );
 }
 
 #[cfg(feature = "ffi-test-fixtures")]
 #[test]
-fn supabase_c_abi_injects_both_headers_and_stops_before_transport() {
+fn rest_c_abi_substitutes_placeholders_and_stops_before_transport() {
     let mut fixture = Fixture::new();
     let key = "OPENPASS-SUPABASE-FFI-CANARY-9f42ad11";
     fixture.create_record("SUPABASE_URL", "https://abcdefghijklmnopqrst.supabase.co");
     fixture.create_record("SUPABASE_KEY", key);
     assert_eq!(
-        test_register_supabase(&fixture, "analytics", "abcdefghijklmnopqrst", "acme"),
+        test_register_rest(
+            &fixture,
+            "analytics",
+            "https://abcdefghijklmnopqrst.supabase.co",
+            "acme"
+        ),
         OpStatus::Ok as i32
     );
     fixture.state.authorization_calls.clear();
@@ -1232,7 +1381,7 @@ fn supabase_c_abi_injects_both_headers_and_stops_before_transport() {
             "rows.list",
             vec![("table", "public.people")],
             None,
-            OpStatus::InvalidArgument,
+            OpStatus::AgentDenied,
         ),
         (
             "rows.list",

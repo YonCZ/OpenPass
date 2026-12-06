@@ -82,8 +82,9 @@ func clientOwnsOnePersistentConnectionAndCloseIsFinal() {
     #expect(client.status().status == .ok)
     let agent = client.agent(
         service: "github",
-        operation: "issues.list",
-        arguments: ["owner": "acme", "repo": "vault"],
+        method: "GET",
+        path: "/repos/acme/vault/issues",
+        headers: ["authorization": "Bearer ${GITHUB_TOKEN}"],
         body: nil
     )
     #expect(agent.status == .ok)
@@ -206,8 +207,9 @@ func mcpOperationsRequestTheirOwnGrantsAndRetryOnce() throws {
 
     let agent = client.agent(
         service: "github",
-        operation: "issues.list",
-        arguments: ["owner": "acme", "repo": "vault"],
+        method: "GET",
+        path: "/repos/acme/vault/issues",
+        headers: ["authorization": "Bearer ${GITHUB_TOKEN}"],
         body: nil
     )
     #expect(agent.status == .ok)

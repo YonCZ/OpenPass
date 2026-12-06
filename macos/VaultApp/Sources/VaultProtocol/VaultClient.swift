@@ -8,8 +8,9 @@ public protocol VaultRemote: AnyObject {
     func search(project: String, query: String) -> VaultSearchReply
     func agent(
         service: String,
-        operation: String,
-        arguments: [String: String],
+        method: String,
+        path: String,
+        headers: [String: String],
         body: String?
     ) -> VaultAgentReply
 }
@@ -120,14 +121,16 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
 
     public func agent(
         service: String,
-        operation: String,
-        arguments: [String: String],
+        method: String,
+        path: String,
+        headers: [String: String],
         body: String?
     ) -> VaultAgentReply {
         let request = VaultAgentRequest(
             service: service,
-            operation: operation,
-            arguments: arguments,
+            method: method,
+            path: path,
+            headers: headers,
             body: body.map { Data($0.utf8) }
         )
         let execute = {

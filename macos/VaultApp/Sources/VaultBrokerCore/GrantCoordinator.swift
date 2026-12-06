@@ -9,12 +9,12 @@ public enum VaultGrantDuration: UInt64, CaseIterable, Sendable {
 
 public enum VaultGrantCapability: Equatable, Sendable {
     case credentialUse(project: String, key: String, service: String?)
-    case supabaseUse(service: String, projectRef: String, project: String)
+    case restUse(service: String, project: String, records: [String])
     case metadataSearch(project: String)
 
     public var project: String {
         switch self {
-        case .credentialUse(let project, _, _), .supabaseUse(_, _, let project),
+        case .credentialUse(let project, _, _), .restUse(_, let project, _),
              .metadataSearch(let project): project
         }
     }
@@ -22,14 +22,14 @@ public enum VaultGrantCapability: Equatable, Sendable {
     public var key: String? {
         switch self {
         case .credentialUse(_, let key, _): key
-        case .supabaseUse, .metadataSearch: nil
+        case .restUse, .metadataSearch: nil
         }
     }
 
     public var records: [String] {
         switch self {
         case .credentialUse(_, let key, _): [key]
-        case .supabaseUse: ["SUPABASE_URL", "SUPABASE_KEY"]
+        case .restUse(_, _, let records): records
         case .metadataSearch: []
         }
     }
@@ -37,28 +37,21 @@ public enum VaultGrantCapability: Equatable, Sendable {
     public var service: String? {
         switch self {
         case .credentialUse(_, _, let service): service
-        case .supabaseUse(let service, _, _): service
+        case .restUse(let service, _, _): service
         case .metadataSearch: nil
-        }
-    }
-
-    public var projectRef: String? {
-        switch self {
-        case .supabaseUse(_, let projectRef, _): projectRef
-        case .credentialUse, .metadataSearch: nil
         }
     }
 
     var requiredRole: VaultConnectionRole {
         switch self {
-        case .metadataSearch, .supabaseUse: .mcp
+        case .metadataSearch, .restUse: .mcp
         case .credentialUse(_, _, let service): service == nil ? .cli : .mcp
         }
     }
 
     public var maximumDuration: VaultGrantDuration {
         switch self {
-        case .credentialUse, .supabaseUse: .fifteenMinutes
+        case .credentialUse, .restUse: .fifteenMinutes
         case .metadataSearch: .fiveMinutes
         }
     }

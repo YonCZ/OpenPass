@@ -147,16 +147,24 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
     let canary = "OPENPASS-XPC-CANARY-8f242ac4"
     let request = VaultAgentRequest(
         service: "github",
-        operation: "issues.list",
-        arguments: ["owner": "acme", "repo": "vault", "url": canary],
+        method: "GET",
+        path: "/repos/acme/vault/issues",
+        headers: [
+            "accept": "application/vnd.github+json",
+            "authorization": "Bearer ${GITHUB_TOKEN}",
+            "x-test": canary,
+        ],
         body: Data(canary.utf8)
     )
+    let encoded = try archive(request)
     let decoded = try #require(try NSKeyedUnarchiver.unarchivedObject(
         ofClass: VaultAgentRequest.self,
-        from: archive(request)
+        from: encoded
     ))
     #expect(decoded.validationFailure() == nil)
-    #expect(decoded.arguments["owner"] == "acme")
+    #expect(decoded.method == "GET")
+    #expect(decoded.path == "/repos/acme/vault/issues")
+    #expect(decoded.headers["authorization"] == "Bearer ${GITHUB_TOKEN}")
     #expect(!decoded.description.contains(canary))
 
     let reply = VaultAgentReply(status: .ok, httpStatus: 200, body: "sanitized")
@@ -187,15 +195,17 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
     )) == nil)
     #expect(VaultAgentReply(status: .denied, httpStatus: 200, body: canary).validationFailure() == .invalidRequest)
     #expect(VaultAgentReply(status: .ok).validationFailure() == .invalidRequest)
-    #expect(VaultAgentRequest(service: "", operation: "issues.list").validationFailure() == .invalidRequest)
+    #expect(VaultAgentRequest(service: "", method: "GET", path: "/").validationFailure() == .invalidRequest)
     #expect(VaultAgentRequest(
         service: "github",
-        operation: "issues.list",
+        method: "GET",
+        path: "/repos/acme/vault/issues",
         body: Data(repeating: 1, count: VaultWireLimits.agentBodyBytes + 1)
     ).validationFailure() == .limitExceeded)
     #expect(VaultAgentRequest(
         service: "github",
-        operation: "issues.list",
+        method: "GET",
+        path: "/repos/acme/vault/issues",
         body: Data([0xff])
     ).validationFailure() == .invalidRequest)
 
@@ -218,23 +228,25 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
 }
 
 @Test
-func agentDecoderRejectsOversizedContainersAndBodiesBeforeCopying() throws {
-    let arguments = Dictionary(uniqueKeysWithValues: (0...VaultWireLimits.agentArgumentCount).map {
+func agentDecoderRejectsOversizedContainersPathsAndBodiesBeforeCopying() throws {
+    let headers = Dictionary(uniqueKeysWithValues: (0...VaultWireLimits.agentHeaderCount).map {
         ("key\($0)", "value")
     })
-    let excessiveArguments = VaultAgentRequest(
+    let excessiveHeaders = VaultAgentRequest(
         service: "github",
-        operation: "issues.list",
-        arguments: arguments
+        method: "GET",
+        path: "/repos/acme/vault/issues",
+        headers: headers
     )
     #expect((try? NSKeyedUnarchiver.unarchivedObject(
         ofClass: VaultAgentRequest.self,
-        from: archive(excessiveArguments)
+        from: archive(excessiveHeaders)
     )) == nil)
 
     let excessiveBody = VaultAgentRequest(
         service: "github",
-        operation: "issues.list",
+        method: "GET",
+        path: "/repos/acme/vault/issues",
         body: Data(repeating: 1, count: VaultWireLimits.agentBodyBytes + 1)
     )
     #expect((try? NSKeyedUnarchiver.unarchivedObject(
@@ -244,18 +256,30 @@ func agentDecoderRejectsOversizedContainersAndBodiesBeforeCopying() throws {
 
     let longName = VaultAgentRequest(
         service: "github",
-        operation: "issues.list",
-        arguments: [String(repeating: "n", count: VaultWireLimits.agentArgumentNameUTF8Bytes + 1): "value"]
+        method: "GET",
+        path: "/repos/acme/vault/issues",
+        headers: [String(repeating: "n", count: VaultWireLimits.agentHeaderNameUTF8Bytes + 1): "value"]
     )
     #expect((try? NSKeyedUnarchiver.unarchivedObject(
         ofClass: VaultAgentRequest.self,
         from: archive(longName)
     )) == nil)
 
+    let longPath = VaultAgentRequest(
+        service: "github",
+        method: "GET",
+        path: "/" + String(repeating: "p", count: VaultWireLimits.agentPathUTF8Bytes)
+    )
+    #expect((try? NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultAgentRequest.self,
+        from: archive(longPath)
+    )) == nil)
+
     let boundary = VaultAgentRequest(
         service: "github",
-        operation: "issues.list",
-        arguments: Dictionary(uniqueKeysWithValues: (0..<VaultWireLimits.agentArgumentCount).map {
+        method: "GET",
+        path: "/repos/acme/vault/issues",
+        headers: Dictionary(uniqueKeysWithValues: (0..<VaultWireLimits.agentHeaderCount).map {
             ("key\($0)", "value")
         }),
         body: Data(repeating: 1, count: VaultWireLimits.agentBodyBytes)
@@ -264,7 +288,7 @@ func agentDecoderRejectsOversizedContainersAndBodiesBeforeCopying() throws {
         ofClass: VaultAgentRequest.self,
         from: archive(boundary)
     ))
-    #expect(decoded.arguments.count == VaultWireLimits.agentArgumentCount)
+    #expect(decoded.headers.count == VaultWireLimits.agentHeaderCount)
     #expect(decoded.body?.count == VaultWireLimits.agentBodyBytes)
 }
 

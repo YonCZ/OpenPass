@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 #[cfg(not(feature = "ffi-test-fixtures"))]
 use crate::agent::UreqTransport;
-use crate::agent::{self, AgentError, AgentGateway, ServiceSpec, TypedArguments};
+use crate::agent::{self, AgentError, AgentGateway, Method, ServiceSpec, TypedHeaders};
 #[cfg(feature = "ffi-test-fixtures")]
 use crate::agent::{AgentRequest, Transport, TransportError, TransportResponse};
 use crate::audit::{PersistentAuditLog, SharedAudit};
@@ -250,7 +250,7 @@ impl OpRecordList {
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
-pub struct OpAgentArgument {
+pub struct OpAgentHeader {
     pub name: *const u8,
     pub name_length: usize,
     pub value: *const u8,
@@ -1798,20 +1798,20 @@ pub unsafe extern "C" fn op_core_register_github(
 
 #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn op_core_register_supabase(
+pub unsafe extern "C" fn op_core_register_rest(
     core: *mut OpCore,
     alias: *const u8,
     alias_length: usize,
-    project_ref: *const u8,
-    project_ref_length: usize,
+    origin: *const u8,
+    origin_length: usize,
     project: *const u8,
     project_length: usize,
 ) -> i32 {
     core_value(core, |core| {
         let alias = agent_text(alias, alias_length, agent::MAX_SERVICE_NAME_BYTES)?;
-        let project_ref = agent_text(project_ref, project_ref_length, 20)?;
+        let origin = agent_text(origin, origin_length, agent::MAX_ORIGIN_BYTES)?;
         let project = agent_text(project, project_length, 256)?;
-        let service = agent::supabase_service(alias, project_ref, project).map_err(agent_status)?;
+        let service = agent::rest_service(alias, origin, project).map_err(agent_status)?;
         register_agent(core, service)?;
         Ok(OpStatus::Ok as i32)
     })
@@ -1824,10 +1824,12 @@ pub unsafe extern "C" fn op_core_agent_execute(
     core: *mut OpCore,
     service: *const u8,
     service_length: usize,
-    operation: *const u8,
-    operation_length: usize,
-    arguments: *const OpAgentArgument,
-    argument_count: usize,
+    method: *const u8,
+    method_length: usize,
+    path: *const u8,
+    path_length: usize,
+    headers: *const OpAgentHeader,
+    header_count: usize,
     body: *const u8,
     body_length: usize,
     output: *mut OpAgentResponse,
@@ -1838,50 +1840,53 @@ pub unsafe extern "C" fn op_core_agent_execute(
     unsafe { output.write(OpAgentResponse::empty()) };
     core_value(core, |core| {
         if service_length > agent::MAX_SERVICE_NAME_BYTES
-            || operation_length > agent::MAX_OPERATION_BYTES
-            || argument_count > agent::MAX_ARGUMENTS
+            || method_length > 8
+            || path_length > agent::MAX_REQUEST_TARGET_BYTES
+            || header_count > agent::MAX_HEADERS
             || body_length > agent::MAX_REQUEST_BODY_BYTES
         {
             return Err(OpStatus::LimitExceeded);
         }
-        if argument_count != 0 && arguments.is_null() {
+        if header_count != 0 && headers.is_null() {
             return Err(OpStatus::InvalidArgument);
         }
-        let raw_arguments = if argument_count == 0 {
+        let raw_headers = if header_count == 0 {
             &[][..]
         } else {
-            unsafe { slice::from_raw_parts(arguments, argument_count) }
+            unsafe { slice::from_raw_parts(headers, header_count) }
         };
-        for argument in raw_arguments {
-            if argument.name_length > agent::MAX_ARGUMENT_BYTES
-                || argument.value_length > agent::MAX_ARGUMENT_BYTES
+        for header in raw_headers {
+            if header.name_length > agent::MAX_HEADER_NAME_BYTES
+                || header.value_length > agent::MAX_HEADER_VALUE_BYTES
             {
                 return Err(OpStatus::LimitExceeded);
             }
-            if (argument.name.is_null() && argument.name_length != 0)
-                || (argument.value.is_null() && argument.value_length != 0)
+            if (header.name.is_null() && header.name_length != 0)
+                || (header.value.is_null() && header.value_length != 0)
             {
                 return Err(OpStatus::InvalidArgument);
             }
         }
-        if body.is_null() && body_length != 0 {
+        if (body.is_null() && body_length != 0) || (path.is_null() && path_length != 0) {
             return Err(OpStatus::InvalidArgument);
         }
         let service = agent_text(service, service_length, agent::MAX_SERVICE_NAME_BYTES)?;
-        let operation = agent_text(operation, operation_length, agent::MAX_OPERATION_BYTES)?;
-        let mut typed_arguments = TypedArguments::new();
-        for argument in raw_arguments {
+        let method = agent_text(method, method_length, 8)?;
+        let method = Method::parse(method).map_err(agent_status)?;
+        let path = agent_text(path, path_length, agent::MAX_REQUEST_TARGET_BYTES)?;
+        let mut typed_headers = TypedHeaders::new();
+        for header in raw_headers {
             let name = agent_text(
-                argument.name,
-                argument.name_length,
-                agent::MAX_ARGUMENT_BYTES,
+                header.name,
+                header.name_length,
+                agent::MAX_HEADER_NAME_BYTES,
             )?;
             let value = agent_text(
-                argument.value,
-                argument.value_length,
-                agent::MAX_ARGUMENT_BYTES,
+                header.value,
+                header.value_length,
+                agent::MAX_HEADER_VALUE_BYTES,
             )?;
-            if typed_arguments
+            if typed_headers
                 .insert(name.to_owned(), value.to_owned())
                 .is_some()
             {
@@ -1911,8 +1916,9 @@ pub unsafe extern "C" fn op_core_agent_execute(
             .execute(
                 records,
                 &registered.service,
-                operation,
-                &typed_arguments,
+                method,
+                path,
+                &typed_headers,
                 body,
                 &authorization,
                 now,

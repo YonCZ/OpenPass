@@ -102,12 +102,12 @@ typedef struct OpRecordList {
     size_t length;
 } OpRecordList;
 
-typedef struct OpAgentArgument {
+typedef struct OpAgentHeader {
     const uint8_t *name;
     size_t name_length;
     const uint8_t *value;
     size_t value_length;
-} OpAgentArgument;
+} OpAgentHeader;
 
 typedef struct OpAgentResponse {
     uint16_t status;
@@ -318,12 +318,12 @@ OpStatus op_core_register_github(
     const uint8_t *record,
     size_t record_length);
 
-OpStatus op_core_register_supabase(
+OpStatus op_core_register_rest(
     OpCore *core,
     const uint8_t *alias,
     size_t alias_length,
-    const uint8_t *project_ref,
-    size_t project_ref_length,
+    const uint8_t *origin,
+    size_t origin_length,
     const uint8_t *project,
     size_t project_length);
 
@@ -331,10 +331,12 @@ OpStatus op_core_agent_execute(
     OpCore *core,
     const uint8_t *service,
     size_t service_length,
-    const uint8_t *operation,
-    size_t operation_length,
-    const OpAgentArgument *arguments,
-    size_t argument_count,
+    const uint8_t *method,
+    size_t method_length,
+    const uint8_t *path,
+    size_t path_length,
+    const OpAgentHeader *headers,
+    size_t header_count,
     const uint8_t *body,
     size_t body_length,
     OpAgentResponse *output);
