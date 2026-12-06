@@ -2,12 +2,12 @@ mod cbor;
 
 pub mod agent;
 pub mod audit;
-pub mod browser;
 pub mod crypto;
 pub mod device;
 pub mod error;
 pub mod ffi;
 pub mod format;
+pub mod login_url;
 pub mod merge;
 pub mod model;
 pub mod pairing;

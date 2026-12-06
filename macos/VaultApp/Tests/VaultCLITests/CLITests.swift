@@ -6,8 +6,6 @@ import VaultProtocol
 
 private final class MockRemote: VaultRemote {
     var setReply = VaultReply(status: .ok)
-    var getReply = VaultReply(status: .notFound)
-    var listReply = VaultReply(status: .ok)
     var calls: [String] = []
     var receivedSecret: Data?
 
@@ -27,16 +25,6 @@ private final class MockRemote: VaultRemote {
         return setReply
     }
 
-    func get(project: String, key: String) -> VaultReply {
-        calls.append("get")
-        return getReply
-    }
-
-    func list(project: String) -> VaultReply {
-        calls.append("list")
-        return listReply
-    }
-
     func remove(project: String, key: String) -> VaultReply {
         calls.append("remove")
         return VaultReply(status: .ok)
@@ -53,14 +41,8 @@ private final class MockRemote: VaultRemote {
 }
 
 private final class MockSecrets: SecretReading {
-    var pipedCalls = 0
     var terminalCalls = 0
     var data = Data()
-
-    func readPiped(fileDescriptor: Int32) throws -> Data {
-        pipedCalls += 1
-        return data
-    }
 
     func readTerminal() throws -> Data {
         terminalCalls += 1
@@ -86,7 +68,12 @@ func valueArgumentsExtraValuesAndSecretEnvironmentAreRejectedBeforeReading() {
     let remote = MockRemote()
     let secrets = MockSecrets()
     let output = CapturedOutput()
-    let app = VaultCLIApplication(client: remote, secrets: secrets, output: output)
+    let app = VaultCLIApplication(
+        client: remote,
+        secrets: secrets,
+        output: output,
+        stdinIsTerminal: { true }
+    )
     #expect(app.run(
         arguments: ["vault", "set", "acme", "TOKEN", "--value", "forbidden"],
         environment: [:]
@@ -97,41 +84,48 @@ func valueArgumentsExtraValuesAndSecretEnvironmentAreRejectedBeforeReading() {
         arguments: ["vault", "set", "acme", "TOKEN"],
         environment: ["VAULT_VALUE": "forbidden"]
     ) == 2)
-    #expect(secrets.pipedCalls == 0)
     #expect(secrets.terminalCalls == 0)
     #expect(remote.calls.isEmpty)
     #expect(!output.errors.contains("forbidden"))
 }
 
 @Test
-func pipedSetKeepsCanaryOutOfArgumentsEnvironmentAndDiagnostics() throws {
+func nonTerminalSetRejectsPipedInputBeforeReadingOrGranting() {
     let canary = "OPENPASS-CLI-CANARY-08f891b3"
     let remote = MockRemote()
+    let secrets = MockSecrets()
+    secrets.data = Data(canary.utf8)
     let output = CapturedOutput()
-    var descriptors: [Int32] = [0, 0]
-    #expect(pipe(&descriptors) == 0)
-    let readFD = descriptors[0]
-    let writeFD = descriptors[1]
-    let input = Data(canary.utf8)
-    input.withUnsafeBytes { bytes in
-        #expect(Darwin.write(writeFD, bytes.baseAddress, bytes.count) == bytes.count)
-    }
-    close(writeFD)
     let app = VaultCLIApplication(
         client: remote,
-        secrets: FDSecretReader(),
+        secrets: secrets,
         output: output,
-        stdinIsTerminal: { false },
-        standardInputFileDescriptor: readFD
+        stdinIsTerminal: { false }
     )
-    let arguments = ["vault", "set", "acme", "TOKEN"]
-    let environment = ["PATH": "/usr/bin"]
-    let result = app.run(arguments: arguments, environment: environment)
-    close(readFD)
-    #expect(result == 0)
-    #expect(remote.receivedSecret == input)
-    #expect(!arguments.joined(separator: " ").contains(canary))
-    #expect(!String(describing: environment).contains(canary))
+    #expect(app.run(arguments: ["vault", "set", "acme", "TOKEN"], environment: [:]) == 2)
+    #expect(output.errors == "secret input requires an interactive terminal\n")
+    #expect(secrets.terminalCalls == 0)
+    #expect(remote.calls.isEmpty)
+    #expect(!output.errors.contains(canary))
+    #expect(!String(decoding: output.output, as: UTF8.self).contains(canary))
+}
+
+@Test
+func terminalSetProvisionsWithoutEchoingValue() {
+    let canary = "OPENPASS-CLI-CANARY-08f891b3"
+    let remote = MockRemote()
+    let secrets = MockSecrets()
+    secrets.data = Data(canary.utf8)
+    let output = CapturedOutput()
+    let app = VaultCLIApplication(
+        client: remote,
+        secrets: secrets,
+        output: output,
+        stdinIsTerminal: { true }
+    )
+    #expect(app.run(arguments: ["vault", "set", "acme", "TOKEN"], environment: [:]) == 0)
+    #expect(secrets.terminalCalls == 1)
+    #expect(remote.receivedSecret == Data(canary.utf8))
     #expect(!String(decoding: output.output, as: UTF8.self).contains(canary))
     #expect(!output.errors.contains(canary))
 }
@@ -196,23 +190,6 @@ func noEchoTTYInputIsBoundedAndRestoresTerminalFlags() throws {
 }
 
 @Test
-func boundedPipeReaderRejectsOversizedSecrets() throws {
-    var descriptors: [Int32] = [0, 0]
-    #expect(pipe(&descriptors) == 0)
-    let readFD = descriptors[0]
-    let writeFD = descriptors[1]
-    defer { close(readFD) }
-    let writer = PipeWriter()
-    DispatchQueue.global().async {
-        writer.write(fileDescriptor: writeFD)
-    }
-    #expect(throws: SecretInputError.limit) {
-        _ = try FDSecretReader().readPiped(fileDescriptor: readFD)
-    }
-    writer.done.wait()
-}
-
-@Test
 func initAndDeniedRepliesExposeOnlyFixedMessages() {
     let canary = "OPENPASS-DENIED-CANARY-25b7d63a"
     let remote = MockRemote()
@@ -224,7 +201,7 @@ func initAndDeniedRepliesExposeOnlyFixedMessages() {
         client: remote,
         secrets: secrets,
         output: output,
-        stdinIsTerminal: { false }
+        stdinIsTerminal: { true }
     )
     #expect(app.run(arguments: ["vault", "init"], environment: [:]) == 1)
     #expect(output.errors.contains("no production key provider"))
@@ -236,45 +213,16 @@ func initAndDeniedRepliesExposeOnlyFixedMessages() {
 }
 
 @Test
-func getReturnsOnlyScopedSecretBytesAndListReturnsMetadata() {
-    let canary = "requested-secret-output"
+func plaintextReadAndLegacyListCommandsAreUnavailable() {
     let remote = MockRemote()
-    remote.getReply = VaultReply(status: .ok, secret: Data(canary.utf8))
-    remote.listReply = VaultReply(status: .ok, metadata: [VaultMetadata(
-        id: UUID(),
-        project: "acme",
-        key: "TOKEN",
-        kind: .apiKey,
-        url: nil,
-        username: nil,
-        modified: 100,
-        revision: 1
-    )])
+    let secrets = MockSecrets()
     let output = CapturedOutput()
-    let app = VaultCLIApplication(client: remote, secrets: MockSecrets(), output: output)
-    #expect(app.run(arguments: ["vault", "get", "acme", "TOKEN"], environment: [:]) == 0)
-    #expect(output.output == Data(canary.utf8))
-    output.output = Data()
-    #expect(app.run(arguments: ["vault", "list", "acme"], environment: [:]) == 0)
-    let listed = String(decoding: output.output, as: UTF8.self)
-    #expect(listed.contains("TOKEN"))
-    #expect(!listed.contains(canary))
-}
-
-private final class PipeWriter: @unchecked Sendable {
-    let done = DispatchSemaphore(value: 0)
-
-    func write(fileDescriptor: Int32) {
-        let block = Data(repeating: 65, count: 16 * 1_024)
-        for _ in 0...256 {
-            let result = block.withUnsafeBytes { bytes in
-                Darwin.write(fileDescriptor, bytes.baseAddress, bytes.count)
-            }
-            if result < 0 { break }
-        }
-        close(fileDescriptor)
-        done.signal()
-    }
+    let app = VaultCLIApplication(client: remote, secrets: secrets, output: output)
+    #expect(app.run(arguments: ["vault", "get", "acme", "TOKEN"], environment: [:]) == 2)
+    #expect(app.run(arguments: ["vault", "list", "acme"], environment: [:]) == 2)
+    #expect(output.output.isEmpty)
+    #expect(remote.calls.isEmpty)
+    #expect(secrets.terminalCalls == 0)
 }
 
 private final class TTYResult: @unchecked Sendable {

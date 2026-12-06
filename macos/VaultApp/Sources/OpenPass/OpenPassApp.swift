@@ -99,7 +99,7 @@ struct OpenPassMenuView: View {
                 ScrollView {
                     LazyVStack(spacing: 8) {
                         ForEach(model.visibleRecords, id: \.id) { record in
-                            RecordRow(record: record) { model.copy(record) }
+                            RecordRow(record: record)
                         }
                     }
                 }
@@ -110,7 +110,6 @@ struct OpenPassMenuView: View {
 
 private struct RecordRow: View {
     let record: VaultMetadata
-    let copy: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
@@ -130,11 +129,6 @@ private struct RecordRow: View {
                         .truncationMode(.middle)
                 }
             }
-            Spacer(minLength: 8)
-            Button("Copy", systemImage: "doc.on.doc", action: copy)
-                .labelStyle(.titleAndIcon)
-                .accessibilityLabel("Copy \(record.key) from \(record.project)")
-                .accessibilityHint("Copies the secret and requests concealed pasteboard treatment.")
         }
         .padding(10)
         .background(bone.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))

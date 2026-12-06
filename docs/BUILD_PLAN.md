@@ -1,8 +1,10 @@
 # Local Secret Vault — Implementation Plan (v1.0)
 
-**Target:** Portfolio-grade, hardware-backed, post-quantum local secret broker, coding-agent gateway, and browser autofill manager.  
+**Target:** Portfolio-grade, hardware-backed, post-quantum local secret broker and coding-agent gateway. Browser autofill is post-V1.
 **Platforms:** macOS 26+ first (Apple Silicon Secure Enclave); portable Rust core designed for Windows 11 (TPM 2.0 + Windows Hello) in Phase 4.  
 **Constraints:** No cloud at rest. No localhost TCP listeners. No mandatory recovery key (multi-device sync + offline passphrase export).
+
+**V1 boundary:** Agents receive no plaintext record output. Metadata-only search is the next separate task. Palette copying, browser password flow, and environment execution are post-V1. Local provisioning uses only no-echo `/dev/tty`; a trusted T3 secret-request adapter remains separate external host work and is not implemented.
 
 ---
 
@@ -14,9 +16,9 @@ Split the repository into a **portable Rust core** and **thin OS-specific shells
 ┌──────────────────────────────────────────────────────────────────────┐
 │                         macOS App Bundle (Swift)                     │
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────┐  │
-│  │ Menu Bar UI  │  │  CLI Client  │  │  stdio MCP   │  │ Browser  │  │
-│  │ & Palette    │  │  (vault)     │  │ Agent Server │  │ Native   │  │
-│  │ (Cmd+Sh+Spc) │  │              │  │ (Secretless) │  │ Host     │  │
+│  │ Menu Bar UI  │  │  CLI Client  │  │  stdio MCP   │  │ Post-V1  │  │
+│  │ & Palette    │  │  (vault)     │  │ Agent Server │  │ Browser  │  │
+│  │ Metadata     │  │ Provisioning │  │ (Secretless) │  │ Login    │  │
 │  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘  └────┬─────┘  │
 │         │                 └────────┬────────┴───────────────┘        │
 │         │                    Mach XPC (XPCPeerRequirement)           │
@@ -58,9 +60,7 @@ local-vault/
 ├── macos/                     # Swift / Xcode project (Developer ID signed)
 │   ├── VaultBroker/           # Menu bar app, XPC listener, CryptoKit SEP, Keychain
 │   ├── VaultCLI/              # Thin CLI binary talking over XPC
-│   ├── VaultMCP/              # Thin stdio MCP server talking over XPC
-│   └── VaultNativeHost/       # Browser Native Messaging Host (stdio -> XPC)
-├── extension/                 # Manifest V3 WebExtension (Chromium + Firefox)
+│   └── VaultMCP/              # Thin stdio MCP server talking over XPC
 └── docs/
     ├── FORMAT.md              # Binary & CBOR wire spec
     └── THREAT_MODEL.md        # Honest security boundaries
@@ -74,11 +74,11 @@ The coding agent **must** enforce these rules across every milestone. Violating 
 
 1. **No external crypto subprocesses:** Never shell out to `age` or `age-plugin-se` for daily unlock/save. All encryption/decryption runs in-process via `CryptoKit` + `vault-core`. (`age` v1.4 passphrase format is allowed *only* for `vault export` offline backups.)
 2. **No localhost TCP ports:** Zero HTTP/TCP listeners.
-   * CLI / MCP / Native Host -> Broker: **Mach XPC** with `XPCPeerRequirement` (macOS 26) or `NSXPCListener.setConnectionCodeSigningRequirement` (Team ID + hardened runtime). Never use Unix domain sockets.
+   * CLI / MCP -> Broker: **Mach XPC** with `XPCPeerRequirement` (macOS 26) or `NSXPCListener.setConnectionCodeSigningRequirement` (Team ID + hardened runtime). Never use Unix domain sockets.
    * Coding Agent -> `VaultMCP`: **stdio** JSON-RPC.
-   * Browser Extension -> `VaultNativeHost`: **stdio** Native Messaging.
-3. **No secrets in `argv`:** `vault set <project> <key>` must read values exclusively from `stdin` (piped) or a no-echo TTY prompt (`termios` / `readpassphrase`). Never accept `<value>` as a CLI argument.
-4. **Strict project scoping:** Unlocking the GUI menu bar palette does **not** silently authorize `vault get`, `vault list`, or `vault run` across all projects. Non-GUI project access requires an explicit, project-scoped grant minted via a macOS GUI/Touch ID confirmation sheet naming the exact project and TTL.
+   * Browser stdio transport is post-V1.
+3. **No secrets in `argv`, pipes, or environment injection:** `vault set <project> <key>` reads exclusively through no-echo `/dev/tty` when stdin is a terminal. It refuses nonterminal input and secret-looking environment variables. A future trusted host adapter can use T3 secret requests, but that adapter is not implemented.
+4. **Strict project scoping:** Unlocking the owner metadata palette does not authorize agent search, provisioning, removal, or typed HTTP across projects. Those operations require exact project/record grants, and V1 exposes no general plaintext command or environment executor.
 5. **Fresh-auth gate for pairing & export:** `vault device add` and `vault export` must ignore any active unlocked session, require a fresh hardware prompt (`touchIDAuthenticationAllowableReuseDuration = 0`), and display a 6-digit verification code in the broker GUI.
 6. **Hardware key isolation:** Store Secure Enclave `dataRepresentation` handles exclusively in the **macOS Data Protection Keychain** (`kSecUseDataProtectionKeychain: true`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, scoped `keychain-access-groups`). Requires a paid Apple Developer Program certificate + embedded provisioning profile.
 7. **Memory hygiene:** Keep the 32-byte Vault DEK and plaintext record values inside Rust `vault-core` using `zeroize::Zeroizing`. Disable core dumps (`setrlimit(RLIMIT_CORE, 0)`). Never log secret values (`os_log` with `%{private}`).
@@ -160,7 +160,7 @@ Keep platform-specific code behind three small interfaces so Windows can be adde
 | :--- | :--- | :--- |
 | **`KeyProvider`** | `CryptoKit` `SecureEnclave.MLKEM768` + `P256` stored in Data Protection Keychain. Touch ID / login password via `LAContext`. | CNG `NCrypt` (`MS_PLATFORM_CRYPTO_PROVIDER` TPM 2.0) + sealed `ML-KEM-768`. Unlock via **Windows Hello** (`UserConsentVerifier`: biometrics if present, local TPM PIN on desktops without sensors, or optional "Sign-in unlocks vault" mode when BitLocker is active). |
 | **`IpcTransport`** | Mach XPC (`XPCPeerRequirement` / `NSXPCListener.setConnectionCodeSigningRequirement`). | Named Pipes with strict per-user DACL + caller token/signature verification. |
-| **`UiAndAutofill`** | SwiftUI Menu Bar app (`Cmd+Shift+Space`) + WebExtension Native Messaging Host. | System tray app (`Ctrl+Shift+Space`) + same WebExtension Native Messaging Host. |
+| **`UiAndAutofill`** | V1: SwiftUI metadata-only menu app. Browser integration is post-V1. | V1: metadata-only tray design. Browser integration is post-V1. |
 
 ---
 
@@ -180,12 +180,12 @@ Keep platform-specific code behind three small interfaces so Windows can be adde
   * Auto-start via `SMAppService.mainApp.register()`.
   * Lock on sleep, screen lock, 15-minute idle, or manual `vault lock`.
   * Local high-water-mark check in Keychain to detect file rollback.
-  * Global palette (`Cmd+Shift+Space`): search by project/name/URL, copy with `org.nspasteboard.ConcealedType`, auto-clear after 30s (checking `NSPasteboard.changeCount`).
-- [ ] Implement `VaultCLI`: `init`, `unlock`, `lock`, `set` (stdin/TTY only), `get`, `list`, `remove` (tombstone), `export` (`age` v1.4 passphrase or Argon2id archive), `import`.
-- [ ] Enforce **project-scoped grants**: `vault get`/`list` requires a GUI/Touch ID approval sheet bound to one project + TTL.
+  * Owner palette: show and filter project/name/URL metadata with no value access or copy action. Palette copying is post-V1.
+- [ ] Implement `VaultCLI`: `init`, `unlock`, `lock`, protected `set` through no-echo `/dev/tty`, and `remove` (tombstone). Recovery `export` and `import` require separate fresh interactive authentication. Agent metadata search follows separately without values.
+- [ ] Enforce **project-scoped grants** for provisioning, removal, metadata search, and typed HTTP through exact approval records bound to project, key, session, and TTL.
 
 ### Milestone 2 — Secretless Agent Execution (2–3 Weeks)
-- [ ] Implement `vault run <project> -- <command>` for human local dev (explicit GUI/Touch ID approval naming project, key names, and TTL; honest disclosure that child processes can read `process.env`).
+- [ ] **Post-V1:** Evaluate environment execution for human local development with explicit approval and full disclosure that child processes can read their environment. It is not an included V1 goal.
 - [x] Implement a development **`VaultMCP` stdio server with zero TCP ports** and role-scoped agent XPC.
   * `initialize`, `tools/list` and `tools/call` expose only the typed `http_request` tool. The signed broker, production grant UI and release helper identities remain unimplemented.
 - [x] Implement the portable typed HTTP core and expose it through C, Swift, XPC and MCP:
@@ -195,15 +195,15 @@ Keep platform-specific code behind three small interfaces so Windows can be adde
   * One core-owned `SharedAudit` connects every service gateway and unknown-service rejection to the same chain. Trusted C and Swift hosts can configure a persistent sink before agent activity; XPC clients cannot select its path or read events.
   * The built-in **read-only GitHub API** template covers only issue and pull list, detail and comments GET routes beneath `/repos/{owner}/{repo}`. A ureq/rustls adapter handles production execution, but live-network interoperability and production TLS policy are not established. Fixture transport builds under `target/ffi-fixtures` and requires an explicit absolute archive path for Swift tests. See `AGENT_HTTP.md` and `FFI.md`.
 
-### Milestone 3 — Browser Autofill (2–3 Weeks)
-- [x] Build a development **Manifest V3 WebExtension** for Chromium and Firefox-based browsers.
-- [x] Build a development **`VaultNativeHost`** with stdio Native Messaging, role-scoped Mach XPC, exact-origin queries and single-use selection tickets.
+### Post-V1 — Browser Autofill
+- [ ] Reassess browser login only after the agent-only V1 boundary is complete.
+- [ ] Design any future browser transport and selected-login flow without restoring an agent-accessible plaintext path.
 - [ ] Sign the native helper inside the app bundle, register browser manifests and verify production extension identity and code-signing requirements.
 - [ ] Complete the production security rules for autofill:
   * Require an explicit user gesture (click extension icon or hotkey) — **never** autofill silently on page load.
   * Enforce **exact HTTPS origin matching** (scheme + host + port) against the record's `url` field.
   * Block autofill into cross-origin `<iframe>` elements.
-  * Never expose the full vault list to the extension; `VaultNativeHost` queries the broker for `origin` and returns only matching `(id, name, username)` candidates, fetching the password only after the user selects one.
+  * Never expose the full vault list to browser clients; any future candidate design must minimize metadata and keep password output outside agent interfaces.
 
 ### Milestone 4 — Multi-Device Sync (Tailscale + Syncthing) & Windows Prep (2 Weeks)
 - [ ] **No `vault.lock` file.** Sync `vault.bin` directly via **Syncthing over Tailscale** (global discovery OFF, relays OFF, static Tailscale IPs).
@@ -222,10 +222,10 @@ Keep platform-specific code behind three small interfaces so Windows can be adde
 ## 6. Verification Checklist (Must Pass Before Real Secrets)
 
 1. **Test vectors:** `vault-core` passes deterministic unit tests for PQ combiner, AEAD, outer signature verification, and CBOR canonicalization.
-2. **Canary leak test:** Store a unique canary string, unlock, search, copy, run `vault set` via TTY, and run `vault mcp-agent`. Grep `~`, `~/.zsh_history`, `log show`, Spotlight, and clipboard (after 35s). Zero hits allowed.
+2. **Canary leak test:** Store a unique canary string, unlock, provision through TTY, invoke typed HTTP, and exercise every remaining public operation. Grep output, logs, history, metadata, and process surfaces for unintended record-value exposure. Copy and browser flows are post-V1 and absent from the V1 test surface.
 3. **Negative security tests:**
    * Unsigned binary fails to read Data Protection Keychain and fails XPC connection.
-   * Unlocking the palette does **not** allow `vault get prod SECRET` without a project grant prompt.
+   * Unlocking the palette exposes only metadata and creates no client grant. Piped provisioning is rejected before reading input, and no public interface returns a record value.
    * Forging `vault.bin` with a valid public recipient but an untrusted/missing signature is rejected before decryption.
    * `VaultMCP` strips the secret value if an upstream server echoes request headers back in the response body.
 4. **Conflict & rollback tests:** Simulate offline edit-vs-delete (tombstone wins or flags conflict, never resurrects), same-name collision, and replayed older `vault.bin` (caught by Keychain high-water mark).

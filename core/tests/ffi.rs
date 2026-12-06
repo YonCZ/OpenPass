@@ -268,57 +268,24 @@ impl Fixture {
         output
     }
 
-    fn secret(&self, id: [u8; 16]) -> String {
-        let mut value = String::new();
-        assert_eq!(
-            test_with_secret(self.core, id, &mut value),
-            OpStatus::Ok as i32
-        );
-        value
+    fn has_record(&self, id: [u8; 16]) -> bool {
+        let mut metadata = empty_record_metadata();
+        let status = test_record_get(self.core, id, &mut metadata);
+        if status == OpStatus::Ok as i32 {
+            unsafe { op_record_metadata_free(&mut metadata) };
+            true
+        } else {
+            false
+        }
     }
-}
 
-struct SecretContext<'a> {
-    value: &'a mut String,
-    status: i32,
-    reentrant: bool,
-    reentrant_status: i32,
-    core: *mut OpCore,
-    record_id: [u8; 16],
-}
-
-unsafe extern "C" fn read_secret(
-    context: *mut c_void,
-    value: *const u8,
-    value_length: usize,
-) -> i32 {
-    let context = unsafe { &mut *context.cast::<SecretContext>() };
-    if context.reentrant {
-        let status = test_with_secret(context.core, context.record_id, context.value);
-        context.reentrant_status = status;
-        return OpStatus::Ok as i32;
-    }
-    let bytes = unsafe { slice::from_raw_parts(value, value_length) };
-    *context.value = std::str::from_utf8(bytes).unwrap().to_owned();
-    context.status
-}
-
-fn test_with_secret(core: *mut OpCore, id: [u8; 16], value: &mut String) -> i32 {
-    let mut context = SecretContext {
-        value,
-        status: OpStatus::Ok as i32,
-        reentrant: false,
-        reentrant_status: -1,
-        core,
-        record_id: id,
-    };
-    unsafe {
-        op_core_with_secret(
-            core,
-            id.as_ptr(),
-            (&mut context as *mut SecretContext).cast(),
-            Some(read_secret),
-        )
+    fn record_status(&self, id: [u8; 16]) -> i32 {
+        let mut metadata = empty_record_metadata();
+        let status = test_record_get(self.core, id, &mut metadata);
+        if status == OpStatus::Ok as i32 {
+            unsafe { op_record_metadata_free(&mut metadata) };
+        }
+        status
     }
 }
 
@@ -333,69 +300,6 @@ fn recipient_bytes(recipients: &[Uuid]) -> Vec<u8> {
         .iter()
         .flat_map(|recipient| *recipient.as_bytes())
         .collect()
-}
-
-fn owned_test_buffer(value: &[u8]) -> OpBuffer {
-    let mut bytes = value.to_vec().into_boxed_slice();
-    let buffer = OpBuffer {
-        data: bytes.as_mut_ptr(),
-        length: bytes.len(),
-    };
-    let _ = Box::into_raw(bytes);
-    buffer
-}
-
-#[test]
-fn browser_candidate_list_free_uses_exact_slice_layout_after_growth() {
-    let mut items = Vec::with_capacity(1);
-    for index in 0..65u8 {
-        items.push(OpBrowserCandidate {
-            id: [index; 16],
-            name: owned_test_buffer(format!("Login {index}").as_bytes()),
-            username: owned_test_buffer(format!("user-{index}@example.test").as_bytes()),
-        });
-    }
-    assert!(items.capacity() > items.len());
-    for (index, item) in items.iter().enumerate() {
-        assert_eq!(item.id, [index as u8; 16]);
-        assert_eq!(buffer_text(&item.name), format!("Login {index}"));
-        assert_eq!(
-            buffer_text(&item.username),
-            format!("user-{index}@example.test")
-        );
-    }
-    let length = items.len();
-    let mut items = items.into_boxed_slice();
-    let mut list = OpBrowserCandidateList {
-        origin: owned_test_buffer(b"https://example.com"),
-        items: items.as_mut_ptr(),
-        length,
-    };
-    let _ = Box::into_raw(items);
-
-    unsafe { op_browser_candidate_list_free(&mut list) };
-
-    assert!(list.origin.data.is_null());
-    assert_eq!(list.origin.length, 0);
-    assert!(list.items.is_null());
-    assert_eq!(list.length, 0);
-    unsafe { op_browser_candidate_list_free(ptr::null_mut()) };
-}
-
-#[test]
-fn browser_candidate_list_free_preserves_empty_output() {
-    let mut list = OpBrowserCandidateList {
-        origin: OpBuffer {
-            data: ptr::null_mut(),
-            length: 0,
-        },
-        items: ptr::null_mut(),
-        length: 0,
-    };
-    unsafe { op_browser_candidate_list_free(&mut list) };
-    assert!(list.origin.data.is_null());
-    assert!(list.items.is_null());
-    assert_eq!(list.length, 0);
 }
 
 fn take_buffer(output: &mut OpBuffer) -> Vec<u8> {
@@ -1284,10 +1188,7 @@ fn agent_c_abi_uses_gateway_scrubbing_and_rejects_before_transport() {
         assert_eq!(op_core_test_agent_transport_count(), before, "case {index}");
     }
     fixture.state.authorization_status = OpStatus::Ok as i32;
-    assert_eq!(
-        fixture.secret(fixture.create_record("OTHER", "other").id),
-        "other"
-    );
+    assert!(fixture.has_record(fixture.create_record("OTHER", "other").id));
 }
 
 #[test]
@@ -1308,7 +1209,7 @@ fn record_crud_authorization_and_metadata_redaction() {
     let canary = "OPENPASS-CANARY-9f42ad11";
     let created = fixture.create_record("TOKEN", canary);
     assert_eq!(created.revision, 1);
-    assert_eq!(fixture.secret(created.id), canary);
+    assert!(fixture.has_record(created.id));
 
     let mut metadata = OpRecordMetadata {
         id: [0; 16],
@@ -1409,13 +1310,6 @@ fn record_crud_authorization_and_metadata_redaction() {
     );
     assert!(list.items.is_null());
     assert_eq!(list.length, 0);
-    let mut secret = String::new();
-    assert_eq!(
-        test_with_secret(fixture.core, created.id, &mut secret),
-        OpStatus::RecordDenied as i32
-    );
-    assert!(secret.is_empty());
-
     assert_eq!(
         unsafe { op_core_palette_metadata(fixture.core, &mut list) },
         OpStatus::Ok as i32
@@ -1423,26 +1317,6 @@ fn record_crud_authorization_and_metadata_redaction() {
     assert_eq!(list.length, 1);
     assert_eq!(unsafe { &*list.items }.id, created.id);
     unsafe { op_record_list_free(&mut list) };
-    let mut context = SecretContext {
-        value: &mut secret,
-        status: OpStatus::Ok as i32,
-        reentrant: false,
-        reentrant_status: -1,
-        core: fixture.core,
-        record_id: created.id,
-    };
-    assert_eq!(
-        unsafe {
-            op_core_with_palette_secret(
-                fixture.core,
-                created.id.as_ptr(),
-                (&mut context as *mut SecretContext).cast(),
-                Some(read_secret),
-            )
-        },
-        OpStatus::Ok as i32
-    );
-    assert_eq!(secret, canary);
     fixture.state.denied_name = None;
 
     for status in [
@@ -1451,10 +1325,7 @@ fn record_crud_authorization_and_metadata_redaction() {
         OpStatus::RecordDenied,
     ] {
         fixture.state.authorization_status = status as i32;
-        assert_eq!(
-            test_with_secret(fixture.core, created.id, &mut secret),
-            status as i32
-        );
+        assert_eq!(fixture.record_status(created.id), status as i32);
     }
     fixture.state.authorization_status = OpStatus::InternalError as i32;
     assert_eq!(
@@ -1475,7 +1346,7 @@ fn record_crud_authorization_and_metadata_redaction() {
     );
     assert_eq!(updated.id, created.id);
     assert_eq!(updated.revision, 2);
-    assert_eq!(fixture.secret(created.id), "replacement");
+    assert!(fixture.has_record(created.id));
 
     let mut deleted = OpRecordMutation {
         id: [0; 16],
@@ -1487,7 +1358,7 @@ fn record_crud_authorization_and_metadata_redaction() {
     );
     assert_eq!(deleted.revision, 3);
     assert_eq!(
-        test_with_secret(fixture.core, created.id, &mut secret),
+        fixture.record_status(created.id),
         OpStatus::RecordNotFound as i32
     );
 }
@@ -1524,25 +1395,6 @@ fn login_metadata_create_update_preserve_clear_and_validate() {
     assert_eq!(buffer_text(&metadata.username), "first@example.com");
     unsafe { op_record_metadata_free(&mut metadata) };
 
-    let origin = b"https://example.com";
-    let mut candidates = OpBrowserCandidateList {
-        origin: OpBuffer {
-            data: ptr::null_mut(),
-            length: 0,
-        },
-        items: ptr::null_mut(),
-        length: 0,
-    };
-    assert_eq!(
-        unsafe {
-            op_core_browser_candidates(fixture.core, origin.as_ptr(), origin.len(), &mut candidates)
-        },
-        OpStatus::Ok as i32
-    );
-    assert_eq!(candidates.length, 1);
-    assert_eq!(buffer_text(&candidates.origin), "https://example.com");
-    unsafe { op_browser_candidate_list_free(&mut candidates) };
-
     let invalid = record_input(Some("http://other.example/login"), None, None);
     assert_eq!(
         test_record_update_with_input(
@@ -1558,7 +1410,7 @@ fn login_metadata_create_update_preserve_clear_and_validate() {
     assert_eq!(created.id, [0; 16]);
     assert_eq!(created.revision, 0);
     created.id = record_id;
-    assert_eq!(fixture.secret(created.id), "first secret");
+    assert!(fixture.has_record(created.id));
 
     assert_eq!(
         test_record_get(fixture.core, created.id, &mut metadata),
@@ -1585,7 +1437,7 @@ fn login_metadata_create_update_preserve_clear_and_validate() {
         OpStatus::Ok as i32
     );
     assert_eq!(created.revision, 2);
-    assert_eq!(fixture.secret(created.id), "second secret");
+    assert!(fixture.has_record(created.id));
 
     assert_eq!(
         test_record_update(fixture.core, created.id, 2, "third secret", &mut created),
@@ -1667,7 +1519,7 @@ fn login_metadata_create_update_preserve_clear_and_validate() {
         OpStatus::InvalidArgument as i32
     );
     assert_eq!(rejected.id, [0; 16]);
-    assert_eq!(fixture.secret(created.id), "fifth secret");
+    assert!(fixture.has_record(created.id));
 }
 
 #[test]
@@ -1684,7 +1536,7 @@ fn denied_stale_and_failed_callback_mutations_preserve_state_and_empty_outputs()
     );
     assert_eq!(output.id, [0; 16]);
     assert_eq!(output.revision, 0);
-    assert_eq!(fixture.secret(created.id), "original");
+    assert!(fixture.has_record(created.id));
 
     fixture.state.authorization_status = OpStatus::RecordDenied as i32;
     assert_eq!(
@@ -1701,7 +1553,7 @@ fn denied_stale_and_failed_callback_mutations_preserve_state_and_empty_outputs()
     );
     assert_eq!(output.revision, 0);
     fixture.state.fail_clock = false;
-    assert_eq!(fixture.secret(created.id), "original");
+    assert!(fixture.has_record(created.id));
 
     let mut duplicate = OpRecordMutation {
         id: [0; 16],
@@ -1720,7 +1572,7 @@ fn denied_stale_and_failed_callback_mutations_preserve_state_and_empty_outputs()
     );
     assert_eq!(duplicate.id, [0; 16]);
     assert_eq!(duplicate.revision, 0);
-    assert_eq!(fixture.secret(created.id), "original");
+    assert!(fixture.has_record(created.id));
 
     assert_eq!(
         unsafe {
@@ -1745,56 +1597,6 @@ fn denied_stale_and_failed_callback_mutations_preserve_state_and_empty_outputs()
 }
 
 #[test]
-fn secret_callback_failures_and_reentry_do_not_mutate_records() {
-    let fixture = Fixture::new();
-    let created = fixture.create_record("TOKEN", "original");
-    let mut secret = String::new();
-    let mut context = SecretContext {
-        value: &mut secret,
-        status: OpStatus::CallbackFailed as i32,
-        reentrant: false,
-        reentrant_status: -1,
-        core: fixture.core,
-        record_id: created.id,
-    };
-    assert_eq!(
-        unsafe {
-            op_core_with_secret(
-                fixture.core,
-                created.id.as_ptr(),
-                (&mut context as *mut SecretContext).cast(),
-                Some(read_secret),
-            )
-        },
-        OpStatus::CallbackFailed as i32
-    );
-    assert_eq!(context.value, "original");
-    assert_eq!(fixture.secret(created.id), "original");
-
-    let mut nested_value = String::new();
-    let mut nested = SecretContext {
-        value: &mut nested_value,
-        status: OpStatus::Ok as i32,
-        reentrant: true,
-        reentrant_status: -1,
-        core: fixture.core,
-        record_id: created.id,
-    };
-    assert_eq!(
-        unsafe {
-            op_core_with_secret(
-                fixture.core,
-                created.id.as_ptr(),
-                (&mut nested as *mut SecretContext).cast(),
-                Some(read_secret),
-            )
-        },
-        OpStatus::Ok as i32
-    );
-    assert_eq!(nested.reentrant_status, OpStatus::Reentrant as i32);
-}
-
-#[test]
 fn create_vault_rejects_replacement_and_seal_uses_fixed_identity() {
     let fixture = Fixture::new();
     let created = fixture.create_record("TOKEN", "original");
@@ -1802,7 +1604,7 @@ fn create_vault_rejects_replacement_and_seal_uses_fixed_identity() {
         test_core_create_vault(fixture.core, VAULT_ID.as_bytes().as_ptr()),
         OpStatus::InvalidState as i32
     );
-    assert_eq!(fixture.secret(created.id), "original");
+    assert!(fixture.has_record(created.id));
     let sealed = fixture.seal();
     assert_eq!(
         Envelope::from_bytes(&sealed).unwrap().writer_device_id,
@@ -1828,7 +1630,7 @@ fn seal_revision_and_signing_failures_return_empty_output() {
     assert_eq!(output.length, 0);
     assert_eq!(fixture.state.revision_calls, 1);
     assert_eq!(fixture.state.revision_advances, 0);
-    assert_eq!(fixture.secret(created.id), "original");
+    assert!(fixture.has_record(created.id));
     fixture.state.fail_revision = false;
 
     fixture.state.fail_sign = true;
@@ -1851,7 +1653,7 @@ fn seal_revision_and_signing_failures_return_empty_output() {
     assert_eq!(output.length, 0);
     assert_eq!(fixture.state.revision_calls, 2);
     assert_eq!(fixture.state.revision_advances, 0);
-    assert_eq!(fixture.secret(created.id), "original");
+    assert!(fixture.has_record(created.id));
 
     fixture.state.revision = None;
     let _ = fixture.seal();
@@ -1868,7 +1670,7 @@ fn rollback_and_failed_open_adoption_preserve_existing_records() {
     assert_eq!(fixture.state.revision_calls, 2);
     assert_eq!(fixture.open(&empty), OpStatus::RevisionRollback as i32);
     assert_eq!(fixture.state.revision_calls, 3);
-    assert_eq!(fixture.secret(created.id), "current");
+    assert!(fixture.has_record(created.id));
     assert_eq!(fixture.open(&current), OpStatus::Ok as i32);
     assert_eq!(fixture.state.revision_calls, 4);
 
@@ -1876,7 +1678,7 @@ fn rollback_and_failed_open_adoption_preserve_existing_records() {
     fixture.state.revision = None;
     assert_eq!(fixture.open(&empty), OpStatus::CallbackFailed as i32);
     assert_eq!(fixture.state.revision_calls, 5);
-    assert_eq!(fixture.secret(created.id), "current");
+    assert!(fixture.has_record(created.id));
 }
 
 #[test]
@@ -2073,15 +1875,15 @@ fn ffi_merge_seals_all_retained_recipients_and_advances_once() {
     assert_eq!(fixture.state.merge_revision_calls, 1);
     assert_eq!(fixture.state.merge_revision_advances, 1);
     assert_eq!(fixture.state.revision, Some((VAULT_ID, 2)));
-    assert_eq!(fixture.secret(local.id), "local");
-    assert_eq!(fixture.secret(remote.id), "remote");
+    assert!(fixture.has_record(local.id));
+    assert!(fixture.has_record(remote.id));
     let envelope = Envelope::from_bytes(&merged).unwrap();
     assert_eq!(envelope.stanzas.len(), 2);
     for recipient in [RECIPIENT_ID, OTHER_RECIPIENT_ID] {
         let opener = Fixture::new();
         assert_eq!(opener.open_as(&merged, recipient), OpStatus::Ok as i32);
-        assert_eq!(opener.secret(local.id), "local");
-        assert_eq!(opener.secret(remote.id), "remote");
+        assert!(opener.has_record(local.id));
+        assert!(opener.has_record(remote.id));
     }
 }
 
@@ -2156,7 +1958,7 @@ fn ffi_merge_uses_opening_identity_separate_from_sorted_retained_recipients() {
     assert_eq!(fixture.state.encapsulations, 2);
     assert_eq!(fixture.state.merge_revision_calls, 1);
     assert_eq!(fixture.state.merge_revision_advances, 1);
-    assert_eq!(fixture.secret(remote.id), "remote");
+    assert!(fixture.has_record(remote.id));
 
     let envelope = Envelope::from_bytes(&merged).unwrap();
     assert_eq!(
@@ -2184,7 +1986,7 @@ fn ffi_merge_failures_return_no_output_and_preserve_records() {
         assert!(output.is_empty());
         assert_eq!(fixture.state.merge_revision_calls, usize::from(!fail_sign));
         assert_eq!(fixture.state.merge_revision_advances, 0);
-        assert_eq!(fixture.secret(local.id), "local");
+        assert!(fixture.has_record(local.id));
     }
     fixture.state.fail_sign = false;
     fixture.state.fail_revision = false;
@@ -2196,7 +1998,7 @@ fn ffi_merge_failures_return_no_output_and_preserve_records() {
     assert_eq!(status, OpStatus::RevisionRollback as i32);
     assert!(output.is_empty());
     assert_eq!(fixture.state.merge_revision_advances, 0);
-    assert_eq!(fixture.secret(local.id), "local");
+    assert!(fixture.has_record(local.id));
 
     let mut tampered = remote_envelope;
     let last = tampered.len() - 1;
@@ -2206,7 +2008,7 @@ fn ffi_merge_failures_return_no_output_and_preserve_records() {
     assert_eq!(status, OpStatus::InvalidSignature as i32);
     assert!(output.is_empty());
     assert_eq!(fixture.state.decapsulations, decapsulations);
-    assert_eq!(fixture.secret(local.id), "local");
+    assert!(fixture.has_record(local.id));
 }
 
 #[test]
@@ -2257,7 +2059,7 @@ fn keychain_commit_failure_after_disk_write_converges_on_next_open() {
     assert_ne!(prepared, old_disk);
     assert_eq!(fixture.open(&prepared), OpStatus::Ok as i32);
     assert_eq!(fixture.state.revision, Some((VAULT_ID, 1)));
-    assert_eq!(fixture.secret(created.id), "current");
+    assert!(fixture.has_record(created.id));
 }
 
 #[test]
@@ -2291,7 +2093,7 @@ fn discarded_merge_preserves_records_and_both_floors() {
         unsafe { op_core_discard_pending(fixture.core) },
         OpStatus::Ok as i32
     );
-    assert_eq!(fixture.secret(local.id), "local");
+    assert!(fixture.has_record(local.id));
     assert_eq!(fixture.open(&old_disk), OpStatus::Ok as i32);
     assert_eq!(fixture.state.revision, Some((VAULT_ID, 0)));
     assert!(fixture.state.writer_revisions.is_empty());

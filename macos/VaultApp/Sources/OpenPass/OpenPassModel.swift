@@ -23,7 +23,6 @@ final class OpenPassModel: ObservableObject {
     @Published private(set) var actionMessage = ""
 
     let broker: VaultBroker
-    let clipboard: SecureClipboard
     private let idleActivity: any IdleActivityProviding
     private let observeSystemNotifications: Bool
     private lazy var lifecycle = VaultLifecycleController(
@@ -38,12 +37,10 @@ final class OpenPassModel: ObservableObject {
 
     init(
         broker: VaultBroker,
-        clipboard: SecureClipboard,
         idleActivity: any IdleActivityProviding,
         observeSystemNotifications: Bool = true
     ) {
         self.broker = broker
-        self.clipboard = clipboard
         self.idleActivity = idleActivity
         self.observeSystemNotifications = observeSystemNotifications
         broker.approvals.presentationHandler = { [weak self] request in
@@ -54,7 +51,6 @@ final class OpenPassModel: ObservableObject {
     convenience init() {
         self.init(
             broker: VaultBroker(),
-            clipboard: SecureClipboard(store: SystemClipboardStore(), scheduler: MainClipboardScheduler()),
             idleActivity: CGEventIdleActivity()
         )
     }
@@ -80,7 +76,6 @@ final class OpenPassModel: ObservableObject {
 
     func lock() {
         _ = broker.lock()
-        clipboard.clearOnLock()
         allRecords = []
         visibleRecords = []
         phase = .locked
@@ -90,7 +85,6 @@ final class OpenPassModel: ObservableObject {
     func shutdown() {
         lifecycle.stop()
         lock()
-        clipboard.clearOnTermination()
     }
 
     func approveGrant() {
@@ -106,22 +100,6 @@ final class OpenPassModel: ObservableObject {
     func dismissGrant() {
         guard let pendingGrant else { return }
         broker.approvals.dismiss(id: pendingGrant.id)
-    }
-
-    func copy(_ record: VaultMetadata) {
-        actionMessage = ""
-        let vault = broker.vault
-        DispatchQueue.global().async { [weak self] in
-            var secret: String?
-            let reply = vault.withPaletteSecret(id: record.id) { bytes in
-                secret = String(decoding: bytes, as: UTF8.self)
-            }
-            self?.finishCopyOnMain(
-                status: reply.status,
-                secret: secret,
-                key: record.key
-            )
-        }
     }
 
     nonisolated private func lockFromLifecycle() {
@@ -141,23 +119,6 @@ final class OpenPassModel: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self, self.refreshNonce == nonce else { return }
             self.apply(reply)
-        }
-    }
-
-    nonisolated private func finishCopyOnMain(
-        status: VaultWireStatus?,
-        secret: String?,
-        key: String
-    ) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard status == .ok, let secret else {
-                self.actionMessage = "Secret unavailable"
-                return
-            }
-            self.actionMessage = self.clipboard.write(secret)
-                ? "Copied \(key). Clipboard clears in 30 seconds if unchanged."
-                : "Clipboard write failed"
         }
     }
 

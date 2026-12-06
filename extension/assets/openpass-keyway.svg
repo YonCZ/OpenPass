@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <defs><clipPath id="op-keyway-c"><circle cx="256" cy="256" r="180"/></clipPath></defs>
-  <rect width="512" height="512" rx="112" fill="#0B0E13"/>
-  <circle cx="256" cy="256" r="180" fill="#F1EBDF"/>
-  <g clip-path="url(#op-keyway-c)" fill="#0B0E13">
-    <circle cx="256" cy="216" r="58"/>
-    <path d="M233 260 L279 260 L284 436 L228 436 Z"/>
-  </g>
-</svg>

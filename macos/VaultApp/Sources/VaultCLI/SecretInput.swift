@@ -3,7 +3,6 @@
 import VaultProtocol
 
 protocol SecretReading {
-    func readPiped(fileDescriptor: Int32) throws -> Data
     func readTerminal() throws -> Data
 }
 
@@ -13,23 +12,6 @@ enum SecretInputError: Error {
 }
 
 final class FDSecretReader: SecretReading {
-    func readPiped(fileDescriptor: Int32) throws -> Data {
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 16 * 1_024)
-        while true {
-            let count = buffer.withUnsafeMutableBytes { bytes in
-                Darwin.read(fileDescriptor, bytes.baseAddress, bytes.count)
-            }
-            if count == 0 { return data }
-            if count < 0 {
-                if errno == EINTR { continue }
-                throw SecretInputError.io
-            }
-            data.append(contentsOf: buffer.prefix(count))
-            if data.count > VaultWireLimits.secretBytes { throw SecretInputError.limit }
-        }
-    }
-
     func readTerminal() throws -> Data {
         let descriptor = open("/dev/tty", O_RDONLY)
         guard descriptor >= 0 else { throw SecretInputError.io }

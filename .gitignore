@@ -8,4 +8,3 @@ DerivedData/
 *.bak.*
 vault.bin
 vault.bin.tmp
-/native-messaging/.unpacked-dev/

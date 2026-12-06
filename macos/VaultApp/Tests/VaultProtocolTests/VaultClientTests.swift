@@ -22,14 +22,6 @@ private final class PersistentProxy: NSObject, VaultCLIServiceProtocol, VaultMCP
         reply(VaultReply(status: .ok))
     }
 
-    func get(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void) {
-        reply(VaultReply(status: .notFound))
-    }
-
-    func list(_ request: VaultProjectRequest, reply: @escaping (VaultReply) -> Void) {
-        reply(VaultReply(status: .ok))
-    }
-
     func remove(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void) {
         reply(VaultReply(status: .ok))
     }
@@ -97,7 +89,6 @@ func clientOwnsOnePersistentConnectionAndCloseIsFinal() {
 }
 
 private final class GrantingProxy: NSObject, VaultCLIServiceProtocol {
-    var getCalls = 0
     var setCalls = 0
     var removeCalls = 0
     var grantCalls = 0
@@ -122,15 +113,6 @@ private final class GrantingProxy: NSObject, VaultCLIServiceProtocol {
         }
     }
 
-    func get(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void) {
-        getCalls += 1
-        reply(VaultReply(status: getCalls == 1 ? .denied : .ok, secret: getCalls == 1 ? nil : Data("fixture".utf8)))
-    }
-
-    func list(_ request: VaultProjectRequest, reply: @escaping (VaultReply) -> Void) {
-        reply(VaultReply(status: .ok))
-    }
-
     func remove(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void) {
         removeCalls += 1
         reply(VaultReply(status: removeCalls == 1 ? .denied : .ok))
@@ -143,13 +125,11 @@ func keyOperationsRequestOneGrantAndRetryWithoutLosingSetValue() {
     let connection = PersistentConnection(proxy: proxy)
     let client = XPCVaultClient(machServiceName: "test.service") { _ in connection }
     let canary = Data("OPENPASS-CLIENT-SET-CANARY-f76af0b0".utf8)
-    #expect(client.get(project: "acme", key: "TOKEN").secret == Data("fixture".utf8))
     #expect(client.set(project: "acme", key: "TOKEN", value: canary).status == .ok)
     #expect(client.remove(project: "acme", key: "TOKEN").status == .ok)
-    #expect(proxy.getCalls == 2)
     #expect(proxy.setCalls == 2)
     #expect(proxy.removeCalls == 2)
-    #expect(proxy.grantCalls == 3)
+    #expect(proxy.grantCalls == 2)
     #expect(proxy.lastSetValue == canary)
 }
 
@@ -159,7 +139,7 @@ func deniedGrantDoesNotRetryOrLoop() {
     proxy.grantStatus = .denied
     let connection = PersistentConnection(proxy: proxy)
     let client = XPCVaultClient(machServiceName: "test.service") { _ in connection }
-    #expect(client.get(project: "acme", key: "TOKEN").status == .denied)
-    #expect(proxy.getCalls == 1)
+    #expect(client.set(project: "acme", key: "TOKEN", value: Data()).status == .denied)
+    #expect(proxy.setCalls == 1)
     #expect(proxy.grantCalls == 1)
 }

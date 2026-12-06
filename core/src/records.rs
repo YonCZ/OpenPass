@@ -458,13 +458,13 @@ fn validate_metadata(kind: SecretKind, metadata: &RecordMetadata) -> Result<()> 
         return Ok(());
     }
     if let Some(url) = &metadata.url {
-        if url.len() > crate::browser::MAX_BROWSER_ORIGIN_BYTES {
+        if url.len() > crate::login_url::MAX_LOGIN_URL_BYTES {
             return Err(Error::LimitExceeded);
         }
-        crate::browser::normalize_https_origin(url)?;
+        crate::login_url::normalize_https_url(url)?;
     }
     if metadata.username.as_deref().unwrap_or_default().len()
-        > crate::browser::MAX_BROWSER_METADATA_BYTES
+        > crate::login_url::MAX_LOGIN_USERNAME_BYTES
     {
         return Err(Error::LimitExceeded);
     }
