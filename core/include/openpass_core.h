@@ -318,6 +318,15 @@ OpStatus op_core_register_github(
     const uint8_t *record,
     size_t record_length);
 
+OpStatus op_core_register_supabase(
+    OpCore *core,
+    const uint8_t *alias,
+    size_t alias_length,
+    const uint8_t *project_ref,
+    size_t project_ref_length,
+    const uint8_t *project,
+    size_t project_length);
+
 OpStatus op_core_agent_execute(
     OpCore *core,
     const uint8_t *service,

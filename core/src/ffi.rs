@@ -1759,6 +1759,24 @@ pub unsafe extern "C" fn op_core_configure_agent_audit(
     .unwrap_or_else(|status| status as i32)
 }
 
+fn register_agent(core: &mut CoreState, service: ServiceSpec) -> std::result::Result<(), OpStatus> {
+    if core.agents.contains_key(service.name()) {
+        return Err(OpStatus::InvalidState);
+    }
+    let registered = RegisteredAgent {
+        gateway: AgentGateway::with_audit_sink(
+            CoreTransport::default(),
+            core.device_id,
+            core.audit.clone(),
+        ),
+        service,
+    };
+    core.agents
+        .insert(registered.service.name().to_owned(), registered);
+    core.agent_activity = true;
+    Ok(())
+}
+
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_core_register_github(
@@ -1772,20 +1790,29 @@ pub unsafe extern "C" fn op_core_register_github(
         let project = agent_text(project, project_length, 256)?;
         let record = agent_text(record, record_length, 256)?;
         let service = agent::github_service(project, record).map_err(agent_status)?;
-        if core.agents.contains_key(service.name()) {
-            return Err(OpStatus::InvalidState);
-        }
-        let registered = RegisteredAgent {
-            gateway: AgentGateway::with_audit_sink(
-                CoreTransport::default(),
-                core.device_id,
-                core.audit.clone(),
-            ),
-            service,
-        };
-        core.agents
-            .insert(registered.service.name().to_owned(), registered);
-        core.agent_activity = true;
+        register_agent(core, service)?;
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_register_supabase(
+    core: *mut OpCore,
+    alias: *const u8,
+    alias_length: usize,
+    project_ref: *const u8,
+    project_ref_length: usize,
+    project: *const u8,
+    project_length: usize,
+) -> i32 {
+    core_value(core, |core| {
+        let alias = agent_text(alias, alias_length, agent::MAX_SERVICE_NAME_BYTES)?;
+        let project_ref = agent_text(project_ref, project_ref_length, 20)?;
+        let project = agent_text(project, project_length, 256)?;
+        let service = agent::supabase_service(alias, project_ref, project).map_err(agent_status)?;
+        register_agent(core, service)?;
         Ok(OpStatus::Ok as i32)
     })
     .unwrap_or_else(|status| status as i32)
