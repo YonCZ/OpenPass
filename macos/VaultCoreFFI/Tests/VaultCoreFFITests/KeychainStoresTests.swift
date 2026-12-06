@@ -311,104 +311,35 @@ func writerTrustStoreRejectsMalformedKeys() throws {
 }
 
 @Test
-func revisionStoreTreatsMissingAsZeroAndAdvancesMonotonically() throws {
+func revisionPreflightIsReadOnlyAndCommitAdvancesMonotonically() throws {
     let backend = FakeSecurityBackend()
     let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)
     let account = testVaultID.uuidString
+    let value = Data([0, 0, 0, 1, 2, 3, 4, 5])
 
-    try store.validateAndAdvance(vaultID: testVaultID, to: 0)
+    try store.preflight(vaultID: testVaultID, writerDeviceID: testWriterID, to: 0x0102030405)
+    #expect(backend.calls.map(\.operation) == [.copy])
     #expect(backend.value(service: revisionService, account: account, accessGroup: testAccessGroup) == nil)
-    try store.validateAndAdvance(vaultID: testVaultID, to: 0x0102030405)
-    #expect(
-        backend.value(service: revisionService, account: account, accessGroup: testAccessGroup)
-            == Data([0, 0, 0, 1, 2, 3, 4, 5])
-    )
-    try store.validateAndAdvance(vaultID: testVaultID, to: UInt64.max)
-    #expect(
-        backend.value(service: revisionService, account: account, accessGroup: testAccessGroup)
-            == Data(repeating: 0xFF, count: 8)
-    )
 
-    let calls = backend.calls
-    expectCalls(
-        calls,
-        operations: [.copy, .copy, .add, .copy, .update],
-        service: revisionService,
-        account: account
-    )
-    #expect(calls[2].query[kSecValueData as String] as? Data == Data([0, 0, 0, 1, 2, 3, 4, 5]))
-    #expect(calls[4].updateAttributes?.count == 1)
-    #expect(
-        calls[4].updateAttributes?[kSecValueData as String] as? Data
-            == Data(repeating: 0xFF, count: 8)
-    )
-}
-
-@Test
-func revisionStoreEqualRevisionDoesNotRewrite() throws {
-    let backend = FakeSecurityBackend()
-    let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)
-    let value = withUnsafeBytes(of: UInt64(42).bigEndian) { Data($0) }
-    backend.seed(
-        value,
-        service: revisionService,
-        account: testVaultID.uuidString,
-        accessGroup: testAccessGroup
-    )
-
-    try store.validateAndAdvance(vaultID: testVaultID, to: 42)
-
-    expectCalls(
-        backend.calls,
-        operations: [.copy],
-        service: revisionService,
-        account: testVaultID.uuidString
-    )
-    #expect(
-        backend.value(
-            service: revisionService,
-            account: testVaultID.uuidString,
-            accessGroup: testAccessGroup
-        ) == value
-    )
-}
-
-@Test
-func revisionStoreRejectsRegressionWithoutWriting() throws {
-    let backend = FakeSecurityBackend()
-    let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)
-    let value = withUnsafeBytes(of: UInt64(42).bigEndian) { Data($0) }
-    backend.seed(
-        value,
-        service: revisionService,
-        account: testVaultID.uuidString,
-        accessGroup: testAccessGroup
-    )
-
-    #expect(throws: KeychainStoreError.revisionRegression(stored: 42, requested: 41)) {
-        try store.validateAndAdvance(vaultID: testVaultID, to: 41)
+    try store.commit(vaultID: testVaultID, writerDeviceID: testWriterID, to: 0x0102030405)
+    #expect(backend.value(service: revisionService, account: account, accessGroup: testAccessGroup) == value)
+    try store.commit(vaultID: testVaultID, writerDeviceID: testWriterID, to: 0x0102030405)
+    #expect(backend.calls.filter { $0.operation == .add }.count == 1)
+    #expect(backend.calls.filter { $0.operation == .update }.isEmpty)
+    #expect(throws: KeychainStoreError.revisionRegression(stored: 0x0102030405, requested: 4)) {
+        try store.preflight(vaultID: testVaultID, writerDeviceID: testWriterID, to: 4)
     }
-    expectCalls(
-        backend.calls,
-        operations: [.copy],
-        service: revisionService,
-        account: testVaultID.uuidString
-    )
-    #expect(
-        backend.value(
-            service: revisionService,
-            account: testVaultID.uuidString,
-            accessGroup: testAccessGroup
-        ) == value
-    )
+    #expect(backend.value(service: revisionService, account: account, accessGroup: testAccessGroup) == value)
+    for call in backend.calls {
+        expectQuery(call.query, service: revisionService, account: account, copying: call.operation == .copy)
+    }
 }
 
 @Test
-func revisionStoreRejectsMalformedValuesAndUnexpectedStatuses() throws {
+func revisionStoreRejectsMalformedValuesFailuresAndPartialWrites() throws {
     let backend = FakeSecurityBackend()
     let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)
     let account = testVaultID.uuidString
-
     backend.seed(
         Data(repeating: 0, count: 7),
         service: revisionService,
@@ -416,151 +347,189 @@ func revisionStoreRejectsMalformedValuesAndUnexpectedStatuses() throws {
         accessGroup: testAccessGroup
     )
     #expect(throws: KeychainStoreError.malformedRevision) {
-        try store.validateAndAdvance(vaultID: testVaultID, to: 1)
+        try store.preflight(vaultID: testVaultID, writerDeviceID: testWriterID, to: 1)
     }
-    #expect(
-        backend.value(service: revisionService, account: account, accessGroup: testAccessGroup)
-            == Data(repeating: 0, count: 7)
-    )
+    #expect(backend.calls.map(\.operation) == [.copy])
 
-    backend.failNext(.copy, with: errSecAuthFailed)
+    let failedBackend = FakeSecurityBackend()
+    let failedStore = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: failedBackend)
+    failedBackend.failNext(.copy, with: errSecAuthFailed)
     #expect(throws: KeychainStoreError.security(errSecAuthFailed)) {
-        try store.validateAndAdvance(vaultID: testVaultID, to: 1)
+        try failedStore.preflight(vaultID: testVaultID, writerDeviceID: testWriterID, to: 1)
     }
-    expectCalls(
-        backend.calls,
-        operations: [.copy, .copy],
-        service: revisionService,
-        account: account
-    )
-}
-
-@Test
-func revisionStorePropagatesWriteFailures() throws {
-    let addBackend = FakeSecurityBackend()
-    let addStore = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: addBackend)
-    addBackend.failNext(.add, with: errSecDuplicateItem)
+    failedBackend.failNext(.add, with: errSecDuplicateItem)
     #expect(throws: KeychainStoreError.security(errSecDuplicateItem)) {
-        try addStore.validateAndAdvance(vaultID: testVaultID, to: 1)
+        try failedStore.commit(vaultID: testVaultID, writerDeviceID: testWriterID, to: 1)
     }
-    expectCalls(
-        addBackend.calls,
-        operations: [.copy, .add],
-        service: revisionService,
-        account: testVaultID.uuidString
-    )
-
-    let updateBackend = FakeSecurityBackend()
-    let updateStore = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: updateBackend)
-    updateBackend.seed(
-        withUnsafeBytes(of: UInt64(1).bigEndian) { Data($0) },
-        service: revisionService,
-        account: otherVaultID.uuidString,
-        accessGroup: testAccessGroup
-    )
-    updateBackend.failNext(.update, with: errSecInteractionNotAllowed)
-    #expect(throws: KeychainStoreError.security(errSecInteractionNotAllowed)) {
-        try updateStore.validateAndAdvance(vaultID: otherVaultID, to: 2)
-    }
-    expectCalls(
-        updateBackend.calls,
-        operations: [.copy, .update],
-        service: revisionService,
-        account: otherVaultID.uuidString
-    )
+    #expect(failedBackend.value(service: revisionService, account: account, accessGroup: testAccessGroup) == nil)
 }
 
 @Test
-func revisionStoreMergeChecksRemoteAndWritesMergedRevision() throws {
+func mergeFloorsAreIndependentPerAuthenticatedWriter() throws {
     let backend = FakeSecurityBackend()
     let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)
-    let account = testVaultID.uuidString
-    try store.validateAndAdvance(vaultID: testVaultID, remoteRevision: 4, mergedRevision: 5)
-    #expect(
-        backend.value(service: revisionService, account: account, accessGroup: testAccessGroup)
-            == withUnsafeBytes(of: UInt64(5).bigEndian) { Data($0) }
+    let localWriter = UUID()
+    let peerB = UUID()
+    let peerC = UUID()
+    try store.commit(vaultID: testVaultID, writerDeviceID: localWriter, to: 12)
+
+    try store.preflight(
+        vaultID: testVaultID,
+        remoteWriterDeviceID: peerB,
+        remoteRevision: 11,
+        mergedRevision: 13
     )
-    try store.validateAndAdvance(vaultID: testVaultID, remoteRevision: 5, mergedRevision: 8)
-    #expect(
-        backend.value(service: revisionService, account: account, accessGroup: testAccessGroup)
-            == withUnsafeBytes(of: UInt64(8).bigEndian) { Data($0) }
+    #expect(backend.value(service: revisionService, account: testVaultID.uuidString, accessGroup: testAccessGroup) == revisionData(12))
+    try store.commit(
+        vaultID: testVaultID,
+        remoteWriterDeviceID: peerB,
+        remoteRevision: 11,
+        mergedRevision: 13
     )
-    #expect(throws: KeychainStoreError.revisionRegression(stored: 8, requested: 7)) {
-        try store.validateAndAdvance(vaultID: testVaultID, remoteRevision: 7, mergedRevision: 9)
+    #expect(backend.value(service: revisionService, account: testVaultID.uuidString, accessGroup: testAccessGroup) == revisionData(13))
+    #expect(backend.value(service: writerRevisionService, account: writerAccount(testVaultID, peerB), accessGroup: testAccessGroup) == revisionData(11))
+
+    for replay in [10, 9] {
+        #expect(throws: KeychainStoreError.revisionRegression(stored: 11, requested: UInt64(replay))) {
+            try store.preflight(
+                vaultID: testVaultID,
+                remoteWriterDeviceID: peerB,
+                remoteRevision: UInt64(replay),
+                mergedRevision: 14
+            )
+        }
     }
-    #expect(throws: KeychainStoreError.invalidMergeRevision(remote: 8, merged: 8)) {
-        try store.validateAndAdvance(vaultID: testVaultID, remoteRevision: 8, mergedRevision: 8)
+    #expect(throws: KeychainStoreError.invalidMergeRevision(remote: 11, merged: 12)) {
+        try store.preflight(
+            vaultID: testVaultID,
+            remoteWriterDeviceID: peerB,
+            remoteRevision: 11,
+            mergedRevision: 12
+        )
     }
-    #expect(
-        backend.value(service: revisionService, account: account, accessGroup: testAccessGroup)
-            == withUnsafeBytes(of: UInt64(8).bigEndian) { Data($0) }
+
+    try store.commit(
+        vaultID: testVaultID,
+        remoteWriterDeviceID: peerC,
+        remoteRevision: 1,
+        mergedRevision: 14
     )
-    expectCalls(
-        backend.calls,
-        operations: [.copy, .add, .copy, .update, .copy],
-        service: revisionService,
-        account: account
+    #expect(backend.value(service: revisionService, account: testVaultID.uuidString, accessGroup: testAccessGroup) == revisionData(14))
+    #expect(backend.value(service: writerRevisionService, account: writerAccount(testVaultID, peerC), accessGroup: testAccessGroup) == revisionData(1))
+}
+
+@Test
+func writerCapacityAndRevocationAffectOnlyOneWriterFloor() throws {
+    let backend = FakeSecurityBackend()
+    let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)
+    let writers = (0..<16).map { _ in UUID() }
+    for writer in writers {
+        backend.seed(
+            revisionData(1),
+            service: writerRevisionService,
+            account: writerAccount(testVaultID, writer),
+            accessGroup: testAccessGroup
+        )
+    }
+    backend.seed(
+        writerIDsData(writers),
+        service: writerIndexService,
+        account: testVaultID.uuidString,
+        accessGroup: testAccessGroup
+    )
+
+    let extra = UUID()
+    #expect(throws: KeychainStoreError.writerLimitExceeded) {
+        try store.preflight(
+            vaultID: testVaultID,
+            remoteWriterDeviceID: extra,
+            remoteRevision: 1,
+            mergedRevision: 2
+        )
+    }
+    try store.removeRevision(vaultID: testVaultID, writerDeviceID: writers[3])
+    #expect(backend.value(
+        service: writerRevisionService,
+        account: writerAccount(testVaultID, writers[3]),
+        accessGroup: testAccessGroup
+    ) == nil)
+    for writer in [writers[2], writers[4]] {
+        #expect(backend.value(
+            service: writerRevisionService,
+            account: writerAccount(testVaultID, writer),
+            accessGroup: testAccessGroup
+        ) == revisionData(1))
+    }
+    try store.preflight(
+        vaultID: testVaultID,
+        remoteWriterDeviceID: extra,
+        remoteRevision: 1,
+        mergedRevision: 2
     )
 }
 
 @Test
-func revisionStoreMergeLockAllowsOnlyOneAdvance() throws {
+func mergeCommitCanRecoverAfterAPartialStoreFailure() throws {
+    let backend = FakeSecurityBackend()
+    let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)
+    try store.commit(vaultID: testVaultID, writerDeviceID: testWriterID, to: 1)
+    try store.commit(
+        vaultID: testVaultID,
+        remoteWriterDeviceID: testWriterID,
+        remoteRevision: 1,
+        mergedRevision: 2
+    )
+    backend.failNext(.update, with: errSecSuccess)
+    backend.failNext(.update, with: errSecInteractionNotAllowed)
+    #expect(throws: KeychainStoreError.security(errSecInteractionNotAllowed)) {
+        try store.commit(
+            vaultID: testVaultID,
+            remoteWriterDeviceID: testWriterID,
+            remoteRevision: 2,
+            mergedRevision: 3
+        )
+    }
+    #expect(backend.value(service: revisionService, account: testVaultID.uuidString, accessGroup: testAccessGroup) == revisionData(2))
+    try store.commit(vaultID: testVaultID, writerDeviceID: testWriterID, to: 3)
+    #expect(backend.value(service: revisionService, account: testVaultID.uuidString, accessGroup: testAccessGroup) == revisionData(3))
+}
+
+@Test
+func revisionCommitSerializesConcurrentCallers() throws {
     let backend = FakeSecurityBackend()
     let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)
     let errors = ConcurrentErrors()
     DispatchQueue.concurrentPerform(iterations: 64) { _ in
         do {
-            try store.validateAndAdvance(vaultID: testVaultID, remoteRevision: 50, mergedRevision: 51)
+            try store.commit(vaultID: testVaultID, writerDeviceID: testWriterID, to: 50)
         } catch {
             errors.append(error)
         }
     }
-    #expect(errors.count == 63)
-    #expect(
-        backend.value(
-            service: revisionService,
-            account: testVaultID.uuidString,
-            accessGroup: testAccessGroup
-        ) == withUnsafeBytes(of: UInt64(51).bigEndian) { Data($0) }
-    )
+    #expect(errors.count == 0)
+    #expect(backend.value(
+        service: revisionService,
+        account: testVaultID.uuidString,
+        accessGroup: testAccessGroup
+    ) == revisionData(50))
     #expect(backend.calls.filter { $0.operation == .copy }.count == 64)
     #expect(backend.calls.filter { $0.operation == .add }.count == 1)
     #expect(backend.calls.filter { $0.operation == .update }.isEmpty)
 }
 
-@Test
-func revisionStoreSerializesConcurrentCallers() throws {
-    let backend = FakeSecurityBackend()
-    let store = KeychainVaultRevisionStore(accessGroup: testAccessGroup, backend: backend)
-    let errors = ConcurrentErrors()
+private let writerRevisionService = "com.openpass.writer-revision"
+private let writerIndexService = "com.openpass.writer-revision-index"
 
-    DispatchQueue.concurrentPerform(iterations: 64) { _ in
-        do {
-            try store.validateAndAdvance(vaultID: testVaultID, to: 50)
-        } catch {
-            errors.append(error)
-        }
-    }
+private func revisionData(_ revision: UInt64) -> Data {
+    withUnsafeBytes(of: revision.bigEndian) { Data($0) }
+}
 
-    #expect(errors.count == 0)
-    #expect(
-        backend.value(
-            service: revisionService,
-            account: testVaultID.uuidString,
-            accessGroup: testAccessGroup
-        ) == withUnsafeBytes(of: UInt64(50).bigEndian) { Data($0) }
-    )
-    let calls = backend.calls
-    #expect(calls.count == 65)
-    #expect(calls.filter { $0.operation == .copy }.count == 64)
-    #expect(calls.filter { $0.operation == .add }.count == 1)
-    #expect(calls.filter { $0.operation == .update }.isEmpty)
-    for call in calls {
-        expectQuery(
-            call.query,
-            service: revisionService,
-            account: testVaultID.uuidString,
-            copying: call.operation == .copy
-        )
+private func writerAccount(_ vaultID: UUID, _ writerID: UUID) -> String {
+    "\(vaultID.uuidString)/\(writerID.uuidString)"
+}
+
+private func writerIDsData(_ writerIDs: [UUID]) -> Data {
+    writerIDs.reduce(into: Data()) { data, id in
+        withUnsafeBytes(of: id.uuid) { data.append(contentsOf: $0) }
     }
 }

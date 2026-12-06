@@ -2,7 +2,7 @@ import Foundation
 import VaultCoreFFI
 import VaultProtocol
 
-private struct EnvelopeWriteFailure: Error {
+private struct DurableVaultFailure: Error {
     let underlying: any Error
 }
 
@@ -132,7 +132,24 @@ public protocol VaultServing {
         kind: VaultSecretKind,
         value: String
     ) throws -> VaultRecordMutation
+    func createRecord(
+        project: String,
+        name: String,
+        kind: VaultSecretKind,
+        value: String,
+        url: String?,
+        username: String?,
+        notes: String?
+    ) throws -> VaultRecordMutation
     func updateRecord(id: UUID, baseRevision: UInt64, value: String) throws -> VaultRecordMutation
+    func updateRecord(
+        id: UUID,
+        baseRevision: UInt64,
+        value: String,
+        url: String?,
+        username: String?,
+        notes: String?
+    ) throws -> VaultRecordMutation
     func deleteRecord(id: UUID, baseRevision: UInt64) throws -> VaultRecordMutation
     func listRecords(project: String) throws -> [VaultRecordMetadata]
     func browserCandidates(origin: String) throws -> VaultBrowserCandidateSet
@@ -158,7 +175,8 @@ public protocol VaultServing {
 
 public final class CoreVaultServing: VaultServing {
     private let core: VaultCore
-    private let recipientIDs: [UUID]
+    private let openingRecipientID: UUID
+    private let retainedRecipientIDs: [UUID]
     private let writeEnvelope: (Data) throws -> Void
 
     public convenience init(
@@ -166,16 +184,23 @@ public final class CoreVaultServing: VaultServing {
         recipientID: UUID,
         writeEnvelope: @escaping (Data) throws -> Void
     ) {
-        self.init(core: core, recipientIDs: [recipientID], writeEnvelope: writeEnvelope)
+        self.init(
+            core: core,
+            openingRecipientID: recipientID,
+            retainedRecipientIDs: [recipientID],
+            writeEnvelope: writeEnvelope
+        )
     }
 
     public init(
         core: VaultCore,
-        recipientIDs: [UUID],
+        openingRecipientID: UUID,
+        retainedRecipientIDs: [UUID],
         writeEnvelope: @escaping (Data) throws -> Void
     ) {
         self.core = core
-        self.recipientIDs = recipientIDs
+        self.openingRecipientID = openingRecipientID
+        self.retainedRecipientIDs = retainedRecipientIDs
         self.writeEnvelope = writeEnvelope
     }
 
@@ -188,8 +213,46 @@ public final class CoreVaultServing: VaultServing {
         try core.createRecord(project: project, name: name, kind: kind, value: value)
     }
 
+    public func createRecord(
+        project: String,
+        name: String,
+        kind: VaultSecretKind,
+        value: String,
+        url: String?,
+        username: String?,
+        notes: String?
+    ) throws -> VaultRecordMutation {
+        try core.createRecord(
+            project: project,
+            name: name,
+            kind: kind,
+            value: value,
+            url: url,
+            username: username,
+            notes: notes
+        )
+    }
+
     public func updateRecord(id: UUID, baseRevision: UInt64, value: String) throws -> VaultRecordMutation {
         try core.updateRecord(id: id, baseRevision: baseRevision, value: value)
+    }
+
+    public func updateRecord(
+        id: UUID,
+        baseRevision: UInt64,
+        value: String,
+        url: String?,
+        username: String?,
+        notes: String?
+    ) throws -> VaultRecordMutation {
+        try core.updateRecord(
+            id: id,
+            baseRevision: baseRevision,
+            value: value,
+            url: url,
+            username: username,
+            notes: notes
+        )
     }
 
     public func deleteRecord(id: UUID, baseRevision: UInt64) throws -> VaultRecordMutation {
@@ -221,19 +284,37 @@ public final class CoreVaultServing: VaultServing {
     }
 
     public func commit() throws {
-        if recipientIDs.count == 1, let recipientID = recipientIDs.first {
-            try writeEnvelope(core.seal(recipientID: recipientID))
+        let envelope = if retainedRecipientIDs.count == 1 {
+            try core.seal(recipientID: retainedRecipientIDs[0])
         } else {
-            try writeEnvelope(core.seal(recipientIDs: recipientIDs))
+            try core.seal(recipientIDs: retainedRecipientIDs)
         }
+        do {
+            try writeEnvelope(envelope)
+        } catch {
+            try? core.discardPending()
+            throw error
+        }
+        try core.commitPending()
     }
 
     public func merge(_ envelope: Data, vaultID: UUID) throws -> Data {
-        let merged = try core.merge(envelope, expectedVaultID: vaultID, recipientIDs: recipientIDs)
+        let merged = try core.merge(
+            envelope,
+            expectedVaultID: vaultID,
+            openingRecipientID: openingRecipientID,
+            retainedRecipientIDs: retainedRecipientIDs
+        )
         do {
             try writeEnvelope(merged)
         } catch {
-            throw EnvelopeWriteFailure(underlying: error)
+            try? core.discardPending()
+            throw DurableVaultFailure(underlying: error)
+        }
+        do {
+            try core.commitPending()
+        } catch {
+            throw DurableVaultFailure(underlying: error)
         }
         return merged
     }
@@ -290,7 +371,6 @@ public final class SerializedVault: @unchecked Sendable {
 
     public func load(_ makeCore: @escaping (any VaultAuthorization) throws -> any VaultServing) throws {
         try executor.sync { [self] in
-            if state == .reloadRequired { throw VaultCoreError.invalidBuffer }
             try? core?.close()
             core = nil
             state = .locked
@@ -305,7 +385,7 @@ public final class SerializedVault: @unchecked Sendable {
             guard state == .ready, let core else { throw VaultCoreError.invalidBuffer }
             do {
                 return try core.merge(envelope, vaultID: vaultID)
-            } catch let failure as EnvelopeWriteFailure {
+            } catch let failure as DurableVaultFailure {
                 requireReload(core)
                 throw failure.underlying
             } catch {

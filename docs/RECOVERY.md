@@ -41,7 +41,7 @@ The canonical `LVRC` v1 archive and its 89-byte passphrase stanza are specified 
 
 1. Read the expected vault UUID from a trusted source. Open rejects a different envelope or payload UUID.
 2. Provide the archive, passphrase and explicit limits to `RecoveryBackup::import` or `RecoveryBackup::open`.
-3. For an existing vault, run the normal persistent high-water-mark check before adopting the recovered payload. Compare `payload.revision` through the same atomic validation and advancement used for ordinary envelope opens. A valid older backup does not prove that rollback is safe.
+3. For an existing vault, run the ordinary open preflight before adopting the recovered payload, then commit and adopt through that same open path. Compare `payload.revision` with the persistent local high-water mark. A valid older backup does not prove that rollback is safe.
 4. Provision a replacement device with new private signing and unwrap material. Add that device through the normal trust process.
 5. Reseal the recovered records to the replacement device before normal use. The returned public writer manifest does not provide daily unlock private material.
 6. Apply normal merge, conflict and revision rules. Recovery does not resurrect tombstones or override live record authorization.

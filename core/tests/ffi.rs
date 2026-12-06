@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_void};
 use std::ptr;
 use std::slice;
@@ -13,9 +14,14 @@ const VAULT_ID: Uuid = Uuid::from_bytes([0x11; 16]);
 const WRITER_ID: Uuid = Uuid::from_bytes([0x22; 16]);
 const RECIPIENT_ID: Uuid = Uuid::from_bytes([0x33; 16]);
 const OTHER_RECIPIENT_ID: Uuid = Uuid::from_bytes([0x44; 16]);
+const PEER_WRITER_ID: Uuid = Uuid::from_bytes([0x55; 16]);
+const THIRD_WRITER_ID: Uuid = Uuid::from_bytes([0x66; 16]);
 
 struct State {
+    device_id: Uuid,
     signing_key: SigningKey,
+    peer_signing_key: SigningKey,
+    third_signing_key: SigningKey,
     mlkem_ciphertext: Vec<u8>,
     mlkem_public_key: Vec<u8>,
     p256_ciphertext: Vec<u8>,
@@ -37,8 +43,10 @@ struct State {
     fail_clock: bool,
     fail_sign: bool,
     fail_revision: bool,
+    fail_commit: bool,
     signature_checks: usize,
     revision: Option<(Uuid, u64)>,
+    writer_revisions: BTreeMap<(Uuid, Uuid), u64>,
     revision_calls: usize,
     revision_advances: usize,
     merge_revision_calls: usize,
@@ -49,9 +57,12 @@ struct State {
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(device_id: Uuid) -> Self {
         Self {
+            device_id,
             signing_key: SigningKey::from_bytes(&[7; 32]),
+            peer_signing_key: SigningKey::from_bytes(&[8; 32]),
+            third_signing_key: SigningKey::from_bytes(&[9; 32]),
             mlkem_ciphertext: patterned(MLKEM768_CIPHERTEXT_BYTES, 3),
             mlkem_public_key: patterned(MLKEM768_PUBLIC_KEY_BYTES, 5),
             p256_ciphertext: patterned(P256_PUBLIC_KEY_BYTES, 9),
@@ -73,8 +84,10 @@ impl State {
             fail_clock: false,
             fail_sign: false,
             fail_revision: false,
+            fail_commit: false,
             signature_checks: 0,
             revision: None,
+            writer_revisions: BTreeMap::new(),
             revision_calls: 0,
             revision_advances: 0,
             merge_revision_calls: 0,
@@ -93,7 +106,16 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let mut state = Box::new(State::new());
+        Self::with_identity(WRITER_ID)
+    }
+
+    fn with_identity(device_id: Uuid) -> Self {
+        let mut state = Box::new(State::new(device_id));
+        state.signing_key = match device_id {
+            PEER_WRITER_ID => SigningKey::from_bytes(&[8; 32]),
+            THIRD_WRITER_ID => SigningKey::from_bytes(&[9; 32]),
+            _ => SigningKey::from_bytes(&[7; 32]),
+        };
         let callbacks = OpCallbacks {
             context: (&mut *state as *mut State).cast(),
             encapsulate: Some(encapsulate),
@@ -102,12 +124,14 @@ impl Fixture {
             authorize: Some(authorize),
             clock: Some(clock),
             sign: Some(sign),
-            validate_and_advance: Some(validate_and_advance),
-            validate_and_advance_merge: Some(validate_and_advance_merge),
+            preflight_revision: Some(preflight_revision),
+            commit_revision: Some(commit_revision),
+            preflight_merge: Some(preflight_merge),
+            commit_merge: Some(commit_merge),
         };
         let mut core = ptr::null_mut();
         assert_eq!(
-            test_core_create(WRITER_ID.as_bytes().as_ptr(), callbacks, &mut core),
+            test_core_create(device_id.as_bytes().as_ptr(), callbacks, &mut core),
             OpStatus::Ok as i32
         );
         state.core = core;
@@ -124,6 +148,15 @@ impl Fixture {
     }
 
     fn seal(&self) -> Vec<u8> {
+        let bytes = self.prepare_seal();
+        assert_eq!(
+            unsafe { op_core_commit_pending(self.core) },
+            OpStatus::Ok as i32
+        );
+        bytes
+    }
+
+    fn prepare_seal(&self) -> Vec<u8> {
         let mut output = OpBuffer {
             data: ptr::null_mut(),
             length: 0,
@@ -158,7 +191,7 @@ impl Fixture {
         (status, take_buffer(&mut output))
     }
 
-    fn merge(
+    fn prepare_merge(
         &self,
         remote: &[u8],
         opening_recipient_id: Uuid,
@@ -182,6 +215,22 @@ impl Fixture {
             )
         };
         (status, take_buffer(&mut output))
+    }
+
+    fn merge(
+        &self,
+        remote: &[u8],
+        opening_recipient_id: Uuid,
+        recipients: &[Uuid],
+    ) -> (i32, Vec<u8>) {
+        let (status, merged) = self.prepare_merge(remote, opening_recipient_id, recipients);
+        if status == OpStatus::Ok as i32 {
+            assert_eq!(
+                unsafe { op_core_commit_pending(self.core) },
+                OpStatus::Ok as i32
+            );
+        }
+        (status, merged)
     }
 
     fn open(&self, encoded: &[u8]) -> i32 {
@@ -540,16 +589,23 @@ unsafe extern "C" fn trusted_writer(
 ) -> i32 {
     let state = unsafe { state(context) };
     state.trust_checks += 1;
-    if state.reject_writer
-        || unsafe { slice::from_raw_parts(writer_device_id, 16) } != WRITER_ID.as_bytes()
-    {
+    let writer_device_id = Uuid::from_bytes(unsafe { read_bytes(writer_device_id) });
+    let signing_key = match writer_device_id {
+        WRITER_ID => &state.signing_key,
+        PEER_WRITER_ID => &state.peer_signing_key,
+        THIRD_WRITER_ID => &state.third_signing_key,
+        _ => {
+            return OpStatus::UntrustedWriter as i32;
+        }
+    };
+    if state.reject_writer {
         return OpStatus::UntrustedWriter as i32;
     }
     if unsafe {
         copy_output(
             public_key,
             public_key_length,
-            state.signing_key.verifying_key().as_bytes(),
+            signing_key.verifying_key().as_bytes(),
         )
     } {
         OpStatus::Ok as i32
@@ -603,7 +659,7 @@ unsafe extern "C" fn sign(
     let state = unsafe { state(context) };
     state.signature_checks += 1;
     if state.fail_sign
-        || unsafe { slice::from_raw_parts(writer_device_id, 16) } != WRITER_ID.as_bytes()
+        || unsafe { slice::from_raw_parts(writer_device_id, 16) } != state.device_id.as_bytes()
         || message_length != 32
         || signature_length != 64
     {
@@ -628,14 +684,33 @@ fn check_revision(state: &State, vault_id: Uuid, revision: u64) -> bool {
         })
 }
 
-unsafe extern "C" fn validate_and_advance(
+unsafe extern "C" fn preflight_revision(
     context: *mut c_void,
     vault_id: *const u8,
+    _writer_device_id: *const u8,
     revision: u64,
 ) -> i32 {
     let state = unsafe { state(context) };
     state.revision_calls += 1;
     if state.fail_revision {
+        return OpStatus::CallbackFailed as i32;
+    }
+    let vault_id = Uuid::from_bytes(unsafe { read_bytes(vault_id) });
+    if check_revision(state, vault_id, revision) {
+        OpStatus::Ok as i32
+    } else {
+        OpStatus::RevisionRollback as i32
+    }
+}
+
+unsafe extern "C" fn commit_revision(
+    context: *mut c_void,
+    vault_id: *const u8,
+    _writer_device_id: *const u8,
+    revision: u64,
+) -> i32 {
+    let state = unsafe { state(context) };
+    if state.fail_revision || state.fail_commit {
         return OpStatus::CallbackFailed as i32;
     }
     let vault_id = Uuid::from_bytes(unsafe { read_bytes(vault_id) });
@@ -647,22 +722,80 @@ unsafe extern "C" fn validate_and_advance(
     OpStatus::Ok as i32
 }
 
-unsafe extern "C" fn validate_and_advance_merge(
+fn check_merge_revision(
+    state: &State,
+    vault_id: Uuid,
+    writer_device_id: Uuid,
+    remote_revision: u64,
+    merged_revision: u64,
+) -> i32 {
+    let writer_floor = state
+        .writer_revisions
+        .get(&(vault_id, writer_device_id))
+        .copied()
+        .unwrap_or(0);
+    if remote_revision < writer_floor {
+        return OpStatus::RevisionRollback as i32;
+    }
+    let local_floor = state
+        .revision
+        .filter(|(current_vault, _)| *current_vault == vault_id)
+        .map(|(_, revision)| revision)
+        .unwrap_or(0);
+    if merged_revision <= remote_revision || merged_revision <= local_floor {
+        return OpStatus::CallbackFailed as i32;
+    }
+    OpStatus::Ok as i32
+}
+
+unsafe extern "C" fn preflight_merge(
     context: *mut c_void,
     vault_id: *const u8,
+    writer_device_id: *const u8,
     remote_revision: u64,
     merged_revision: u64,
 ) -> i32 {
     let state = unsafe { state(context) };
     state.merge_revision_calls += 1;
-    if state.fail_revision || merged_revision <= remote_revision {
+    if state.fail_revision {
+        return OpStatus::CallbackFailed as i32;
+    }
+    check_merge_revision(
+        state,
+        Uuid::from_bytes(unsafe { read_bytes(vault_id) }),
+        Uuid::from_bytes(unsafe { read_bytes(writer_device_id) }),
+        remote_revision,
+        merged_revision,
+    )
+}
+
+unsafe extern "C" fn commit_merge(
+    context: *mut c_void,
+    vault_id: *const u8,
+    writer_device_id: *const u8,
+    remote_revision: u64,
+    merged_revision: u64,
+) -> i32 {
+    let state = unsafe { state(context) };
+    if state.fail_revision || state.fail_commit {
         return OpStatus::CallbackFailed as i32;
     }
     let vault_id = Uuid::from_bytes(unsafe { read_bytes(vault_id) });
-    if !check_revision(state, vault_id, remote_revision) {
-        return OpStatus::RevisionRollback as i32;
+    let writer_device_id = Uuid::from_bytes(unsafe { read_bytes(writer_device_id) });
+    let status = check_merge_revision(
+        state,
+        vault_id,
+        writer_device_id,
+        remote_revision,
+        merged_revision,
+    );
+    if status != OpStatus::Ok as i32 {
+        return status;
     }
     state.revision = Some((vault_id, merged_revision));
+    state
+        .writer_revisions
+        .insert((vault_id, writer_device_id), remote_revision);
     state.merge_revision_advances += 1;
     OpStatus::Ok as i32
 }
@@ -1457,6 +1590,23 @@ fn login_metadata_create_update_preserve_clear_and_validate() {
     assert!(metadata.username.data.is_null());
     unsafe { op_record_metadata_free(&mut metadata) };
 
+    let empty_username = record_input(None, Some(""), None);
+    assert_eq!(
+        test_record_update_with_input(
+            fixture.core,
+            created.id,
+            4,
+            "fifth secret",
+            &empty_username,
+            &mut created,
+        ),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(test_record_get(fixture.core, created.id, &mut metadata), 0);
+    assert!(!metadata.username.data.is_null());
+    assert_eq!(metadata.username.length, 0);
+    unsafe { op_record_metadata_free(&mut metadata) };
+
     let oversized_username = "u".repeat(1_025);
     let oversized = record_input(Some("https://example.com"), Some(&oversized_username), None);
     let mut rejected = OpRecordMutation {
@@ -1489,7 +1639,7 @@ fn login_metadata_create_update_preserve_clear_and_validate() {
         OpStatus::InvalidArgument as i32
     );
     assert_eq!(rejected.id, [0; 16]);
-    assert_eq!(fixture.secret(created.id), "fourth secret");
+    assert_eq!(fixture.secret(created.id), "fifth secret");
 }
 
 #[test]
@@ -2010,7 +2160,10 @@ fn ffi_merge_failures_return_no_output_and_preserve_records() {
     }
     fixture.state.fail_sign = false;
     fixture.state.fail_revision = false;
-    fixture.state.revision = Some((VAULT_ID, 99));
+    fixture
+        .state
+        .writer_revisions
+        .insert((VAULT_ID, WRITER_ID), 99);
     let (status, output) = fixture.merge(&remote_envelope, RECIPIENT_ID, &[RECIPIENT_ID]);
     assert_eq!(status, OpStatus::RevisionRollback as i32);
     assert!(output.is_empty());
@@ -2026,6 +2179,139 @@ fn ffi_merge_failures_return_no_output_and_preserve_records() {
     assert!(output.is_empty());
     assert_eq!(fixture.state.decapsulations, decapsulations);
     assert_eq!(fixture.secret(local.id), "local");
+}
+
+#[test]
+fn discarded_seal_preserves_floor_and_allows_old_disk_reload() {
+    let fixture = Fixture::new();
+    let old_disk = fixture.seal();
+    let created = fixture.create_record("CURRENT", "current");
+    let advances = fixture.state.revision_advances;
+    let _prepared = fixture.prepare_seal();
+    assert_eq!(fixture.state.revision_advances, advances);
+    let mut rejected = OpRecordMutation {
+        id: [0; 16],
+        revision: 0,
+    };
+    assert_eq!(
+        test_record_create(fixture.core, "acme", "BLOCKED", 1, "blocked", &mut rejected,),
+        OpStatus::InvalidState as i32
+    );
+    assert_eq!(
+        unsafe { op_core_discard_pending(fixture.core) },
+        OpStatus::Ok as i32
+    );
+    assert_eq!(fixture.state.revision, Some((VAULT_ID, 0)));
+    assert_eq!(fixture.open(&old_disk), OpStatus::Ok as i32);
+    assert_eq!(
+        test_record_get(fixture.core, created.id, &mut empty_record_metadata()),
+        OpStatus::RecordNotFound as i32
+    );
+}
+
+#[test]
+fn keychain_commit_failure_after_disk_write_converges_on_next_open() {
+    let mut fixture = Fixture::new();
+    let old_disk = fixture.seal();
+    let created = fixture.create_record("CURRENT", "current");
+    let prepared = fixture.prepare_seal();
+    fixture.state.fail_commit = true;
+    assert_eq!(
+        unsafe { op_core_commit_pending(fixture.core) },
+        OpStatus::CallbackFailed as i32
+    );
+    assert_eq!(fixture.state.revision, Some((VAULT_ID, 0)));
+    assert_eq!(
+        unsafe { op_core_discard_pending(fixture.core) },
+        OpStatus::Ok as i32
+    );
+    fixture.state.fail_commit = false;
+    assert_ne!(prepared, old_disk);
+    assert_eq!(fixture.open(&prepared), OpStatus::Ok as i32);
+    assert_eq!(fixture.state.revision, Some((VAULT_ID, 1)));
+    assert_eq!(fixture.secret(created.id), "current");
+}
+
+#[test]
+fn discarded_merge_preserves_records_and_both_floors() {
+    let fixture = Fixture::new();
+    let old_disk = fixture.seal();
+    let local = fixture.create_record("LOCAL", "local");
+    let remote_fixture = Fixture::with_identity(PEER_WRITER_ID);
+    remote_fixture.create_record("REMOTE", "remote");
+    let remote = remote_fixture.seal();
+    let (status, _) = fixture.prepare_merge(&remote, RECIPIENT_ID, &[RECIPIENT_ID]);
+    assert_eq!(status, OpStatus::Ok as i32);
+    assert_eq!(fixture.state.revision, Some((VAULT_ID, 0)));
+    assert!(fixture.state.writer_revisions.is_empty());
+    assert_eq!(fixture.state.merge_revision_advances, 0);
+    assert_eq!(
+        test_record_create(
+            fixture.core,
+            "acme",
+            "BLOCKED",
+            1,
+            "blocked",
+            &mut OpRecordMutation {
+                id: [0; 16],
+                revision: 0,
+            },
+        ),
+        OpStatus::InvalidState as i32
+    );
+    assert_eq!(
+        unsafe { op_core_discard_pending(fixture.core) },
+        OpStatus::Ok as i32
+    );
+    assert_eq!(fixture.secret(local.id), "local");
+    assert_eq!(fixture.open(&old_disk), OpStatus::Ok as i32);
+    assert_eq!(fixture.state.revision, Some((VAULT_ID, 0)));
+    assert!(fixture.state.writer_revisions.is_empty());
+}
+
+#[test]
+fn writer_floor_accepts_new_peers_below_local_and_rejects_only_that_writers_replays() {
+    let fixture = Fixture::new();
+    for index in 0..12 {
+        fixture.create_record(&format!("LOCAL-{index}"), "local");
+    }
+    let peer = Fixture::with_identity(PEER_WRITER_ID);
+    let mut peer_envelopes = BTreeMap::new();
+    for revision in 1..=11 {
+        peer.create_record(&format!("REMOTE-{revision}"), "remote");
+        peer_envelopes.insert(revision, peer.seal());
+    }
+    let (status, _) = fixture.merge(&peer_envelopes[&11], RECIPIENT_ID, &[RECIPIENT_ID]);
+    assert_eq!(status, OpStatus::Ok as i32);
+    assert_eq!(fixture.state.revision, Some((VAULT_ID, 13)));
+    assert_eq!(
+        fixture
+            .state
+            .writer_revisions
+            .get(&(VAULT_ID, PEER_WRITER_ID)),
+        Some(&11)
+    );
+    for stale in [10, 9] {
+        let calls = fixture.state.merge_revision_calls;
+        let (status, output) =
+            fixture.prepare_merge(&peer_envelopes[&stale], RECIPIENT_ID, &[RECIPIENT_ID]);
+        assert_eq!(status, OpStatus::RevisionRollback as i32);
+        assert!(output.is_empty());
+        assert_eq!(fixture.state.merge_revision_calls, calls + 1);
+    }
+    let third = Fixture::with_identity(THIRD_WRITER_ID);
+    third.create_record("THIRD", "third");
+    let third_envelope = third.seal();
+    let (status, _) = fixture.merge(&third_envelope, RECIPIENT_ID, &[RECIPIENT_ID]);
+    assert_eq!(status, OpStatus::Ok as i32);
+    assert_eq!(fixture.state.revision, Some((VAULT_ID, 14)));
+    assert_eq!(
+        fixture
+            .state
+            .writer_revisions
+            .get(&(VAULT_ID, THIRD_WRITER_ID)),
+        Some(&1)
+    );
 }
 
 #[test]

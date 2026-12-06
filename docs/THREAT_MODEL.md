@@ -78,7 +78,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 - Concurrent edits and duplicate live `(project, name)` pairs keep a deterministic winner and preserve the other version as a conflict copy.
 - Existing conflict copies are retained and deduplicated.
 - The output is deterministic, so two peers merging the same pair in either order get identical payload bytes.
-- Authenticated merge opens the remote envelope before using its payload, validates its records, computes the deterministic merge, and seals to every retained recipient before revision validation and adoption. Failed authentication, decryption, validation, recipient resolution, sealing or revision advancement does not adopt the merged records or return encrypted output.
+- Authenticated merge opens the remote envelope before using its payload, validates its records, computes the deterministic merge, and seals to every retained recipient before revision preflight. Failed authentication, decryption, validation, recipient resolution, sealing or preflight does not stage merged records or return encrypted output. Disk failure discards the stage. Record adoption occurs only after the durable write and revision commit succeed.
 - Recipient lists are deduplicated and limited to 16 unique UUIDs before KEM calls. Removing a recipient seals only the retained set, so that recipient gets `MissingRecipient` from the result. The narrow internal device plan refuses removal of its current writer, so its removal path cannot delete the final writer. There is no pairing approval flow.
 
 ### Policy and scrubbing
@@ -112,9 +112,9 @@ The test software key providers and Swift callback doubles use deterministic fix
 
 ### Rollback checks
 
-- Ordinary open and seal delegate revision validation and advancement to one trusted host callback after authenticated payload decoding or complete envelope encoding. Merge uses a separate two-revision callback after recipient sealing and before adoption. Its remote revision is checked against the stored high-water mark, and the host advances once to the merged revision.
-- Rejected rollback and failed advancement preserve existing records and produce empty outputs. `KeychainVaultRevisionStore` holds one instance lock across each read, check and write. Security.framework has no compare-and-swap operation, so the host must still serialize different revision-store instances and processes.
-- A disk write occurs after in-process adoption and revision advancement. A durable write failure can therefore leave divergent memory, Keychain and disk state. `SerializedVault` closes the serving instance and requires reload instead of continuing from that state.
+- Ordinary open and seal use separate read-only preflight and write commit callbacks after authenticated payload decoding or complete envelope encoding. Merge callbacks carry the authenticated remote writer, remote revision, and merged revision. The store compares remote revisions with that writer's floor, not the local floor, and requires the merged revision to exceed both the local floor and remote revision.
+- Rejected rollback and failed preflight preserve existing records and produce empty outputs. `KeychainVaultRevisionStore` holds one instance lock across each preflight and each commit. Security.framework has no compare-and-swap operation, so the host must still serialize different revision-store instances and processes.
+- Local seal and merge write the encrypted envelope durably before committing Keychain. A disk failure advances no floor and discards staged merge records. A Keychain failure after rename can leave disk newer than the local floor. `SerializedVault` closes the serving instance and requires reload, which opens the durable envelope to converge. This is not an atomic filesystem-Keychain transaction.
 
 ### Audit
 

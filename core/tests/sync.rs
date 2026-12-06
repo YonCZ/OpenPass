@@ -131,22 +131,20 @@ fn public_keys() -> DevicePublicKeys {
 }
 
 #[test]
-fn every_retained_recipient_opens_and_revision_advances_after_sealing() {
+fn every_retained_recipient_opens_staged_output_without_local_adoption() {
     let local_record = record(Uuid::from_bytes([1; 16]), LOCAL_WRITER, "LOCAL", "one", 1);
     let remote_record = record(Uuid::from_bytes([2; 16]), REMOTE_WRITER, "REMOTE", "two", 2);
     let local_payload = payload(vec![local_record], 4);
     let remote_payload = payload(vec![remote_record], 7);
-    let mut local = VaultRecords::from_payload(local_payload.clone(), LOCAL_WRITER).unwrap();
+    let local = VaultRecords::from_payload(local_payload.clone(), LOCAL_WRITER).unwrap();
     let first = TestProvider::new(FIRST_RECIPIENT);
     let second = TestProvider::new(SECOND_RECIPIENT);
     let removed = TestProvider::new(Uuid::from_bytes([0x66; 16]));
     let signing_key = SigningKey::from_bytes(&[7; 32]);
     let remote = remote_envelope(&remote_payload, &[&first, &removed], &signing_key);
-    let revision_calls = Rc::new(Cell::new(0));
-    let calls = revision_calls.clone();
     let second_wraps = second.wraps.clone();
     let merged = merge_remote(
-        &mut local,
+        &local,
         &remote,
         MergeCryptography {
             opening_provider: &first,
@@ -155,26 +153,23 @@ fn every_retained_recipient_opens_and_revision_advances_after_sealing() {
         },
         VAULT,
         |_| Some(signing_key.verifying_key()),
-        move |vault_id, remote_revision, merged_revision| {
-            calls.set(calls.get() + 1);
-            assert_eq!(vault_id, VAULT);
-            assert_eq!(remote_revision, 7);
-            assert_eq!(merged_revision, 8);
-            assert_eq!(second_wraps.get(), 1);
-            Ok(())
-        },
     )
     .unwrap();
-    assert_eq!(revision_calls.get(), 1);
-    assert_eq!(local.revision(), 8);
-    assert_eq!(local.payload().records.len(), 2);
+    assert_eq!(second_wraps.get(), 1);
+    assert_eq!(merged.pending.remote_revision, 7);
+    assert_eq!(merged.pending.merged_revision, 8);
+    assert_eq!(merged.pending.remote_writer_id, REMOTE_WRITER);
+    assert_eq!(local.revision(), 4);
+    assert_eq!(local.payload().records.len(), 1);
+    assert_eq!(merged.pending.records.revision(), 8);
+    assert_eq!(merged.pending.records.payload().records.len(), 2);
     assert_ne!(merged.as_bytes(), remote);
     for provider in [&first, &second] {
         let opened = format::open(merged.as_bytes(), provider, VAULT, |_| {
             Some(signing_key.verifying_key())
         })
         .unwrap();
-        assert_eq!(opened, *local.payload());
+        assert_eq!(opened, *merged.pending.records.payload());
     }
     assert!(matches!(
         format::open(merged.as_bytes(), &removed, VAULT, |_| {
@@ -216,12 +211,10 @@ fn authentication_failures_do_not_unwrap_advance_or_adopt() {
         ),
     ];
     for (name, remote, trusted) in cases {
-        let mut local = VaultRecords::from_payload(original.clone(), LOCAL_WRITER).unwrap();
+        let local = VaultRecords::from_payload(original.clone(), LOCAL_WRITER).unwrap();
         let before = local.payload().clone();
-        let revision_calls = Rc::new(Cell::new(0));
-        let calls = revision_calls.clone();
         let result = merge_remote(
-            &mut local,
+            &local,
             &remote,
             MergeCryptography {
                 opening_provider: &first,
@@ -234,14 +227,9 @@ fn authentication_failures_do_not_unwrap_advance_or_adopt() {
                 VAULT
             },
             |_| trusted.then(|| signing_key.verifying_key()),
-            move |_, _, _| {
-                calls.set(calls.get() + 1);
-                Ok(())
-            },
         );
         assert!(result.is_err(), "{name}");
         assert_eq!(local.payload(), &before, "{name}");
-        assert_eq!(revision_calls.get(), 0, "{name}");
     }
     assert_eq!(first.unwraps.get(), 0);
 }
@@ -253,15 +241,14 @@ fn invalid_remote_records_do_not_seal_advance_or_adopt() {
     second.id = Uuid::from_bytes([2; 16]);
     second.value = Zeroizing::new("two".into());
     let remote_payload = payload(vec![duplicate, second], 3);
-    let mut local = VaultRecords::new(VAULT, LOCAL_WRITER);
+    let local = VaultRecords::new(VAULT, LOCAL_WRITER);
     let before = local.payload().clone();
     let first = TestProvider::new(FIRST_RECIPIENT);
     let signing_key = SigningKey::from_bytes(&[7; 32]);
     let remote = remote_envelope(&remote_payload, &[&first], &signing_key);
     let wraps_before = first.wraps.get();
-    let revision_calls = Cell::new(0);
     let result = merge_remote(
-        &mut local,
+        &local,
         &remote,
         MergeCryptography {
             opening_provider: &first,
@@ -270,50 +257,37 @@ fn invalid_remote_records_do_not_seal_advance_or_adopt() {
         },
         VAULT,
         |_| Some(signing_key.verifying_key()),
-        |_, _, _| {
-            revision_calls.set(revision_calls.get() + 1);
-            Ok(())
-        },
     );
     assert!(matches!(result, Err(Error::Malformed)));
     assert_eq!(local.payload(), &before);
-    assert_eq!(revision_calls.get(), 0);
     assert_eq!(first.wraps.get(), wraps_before);
     assert_eq!(first.unwraps.get(), 1);
 }
 
 #[test]
-fn seal_and_revision_failures_preserve_local_state() {
+fn seal_failure_preserves_local_state() {
     let original = payload(Vec::new(), 2);
     let remote_payload = payload(Vec::new(), 3);
     let signing_key = SigningKey::from_bytes(&[7; 32]);
     let first = TestProvider::new(FIRST_RECIPIENT);
     let remote = remote_envelope(&remote_payload, &[&first], &signing_key);
-    for seal_failure in [true, false] {
-        let mut local = VaultRecords::from_payload(original.clone(), LOCAL_WRITER).unwrap();
-        let before = local.payload().clone();
-        let mut failing = TestProvider::new(FIRST_RECIPIENT);
-        failing.fail_wrap = seal_failure;
-        let revision_calls = Cell::new(0);
-        let result = merge_remote(
-            &mut local,
-            &remote,
-            MergeCryptography {
-                opening_provider: &first,
-                retained_providers: &[&failing],
-                signer: &signing_key,
-            },
-            VAULT,
-            |_| Some(signing_key.verifying_key()),
-            |_, _, _| {
-                revision_calls.set(revision_calls.get() + 1);
-                Err(Error::CallbackFailed)
-            },
-        );
-        assert!(result.is_err());
-        assert_eq!(local.payload(), &before);
-        assert_eq!(revision_calls.get(), usize::from(!seal_failure));
-    }
+    let local = VaultRecords::from_payload(original.clone(), LOCAL_WRITER).unwrap();
+    let before = local.payload().clone();
+    let mut failing = TestProvider::new(FIRST_RECIPIENT);
+    failing.fail_wrap = true;
+    let result = merge_remote(
+        &local,
+        &remote,
+        MergeCryptography {
+            opening_provider: &first,
+            retained_providers: &[&failing],
+            signer: &signing_key,
+        },
+        VAULT,
+        |_| Some(signing_key.verifying_key()),
+    );
+    assert!(result.is_err());
+    assert_eq!(local.payload(), &before);
 }
 
 #[test]
@@ -323,11 +297,10 @@ fn merged_revision_exceeds_both_inputs() {
     let remote_payload = payload(Vec::new(), 7);
     let remote = remote_envelope(&remote_payload, &[&first], &signing_key);
     for (local_revision, expected_merged) in [(4, 8), (9, 10)] {
-        let mut local =
+        let local =
             VaultRecords::from_payload(payload(Vec::new(), local_revision), LOCAL_WRITER).unwrap();
-        let revision_calls = Cell::new(0);
-        merge_remote(
-            &mut local,
+        let merged = merge_remote(
+            &local,
             &remote,
             MergeCryptography {
                 opening_provider: &first,
@@ -336,18 +309,13 @@ fn merged_revision_exceeds_both_inputs() {
             },
             VAULT,
             |_| Some(signing_key.verifying_key()),
-            |_, remote_revision, merged_revision| {
-                revision_calls.set(revision_calls.get() + 1);
-                assert_eq!(remote_revision, 7);
-                assert_eq!(merged_revision, expected_merged);
-                assert!(merged_revision > local_revision);
-                assert!(merged_revision > remote_revision);
-                Ok(())
-            },
         )
         .unwrap();
-        assert_eq!(revision_calls.get(), 1);
-        assert_eq!(local.revision(), expected_merged);
+        assert_eq!(merged.pending.remote_revision, 7);
+        assert_eq!(merged.pending.merged_revision, expected_merged);
+        assert!(merged.pending.merged_revision > local_revision);
+        assert!(merged.pending.merged_revision > merged.pending.remote_revision);
+        assert_eq!(local.revision(), local_revision);
     }
 }
 
@@ -369,10 +337,10 @@ fn merge_results_are_commutative_and_deterministic() {
     let signing_key = SigningKey::from_bytes(&[7; 32]);
     let mut merged_payloads = Vec::new();
     for (local_payload, remote_payload) in [(left.clone(), right.clone()), (right, left)] {
-        let mut local = VaultRecords::from_payload(local_payload, LOCAL_WRITER).unwrap();
+        let local = VaultRecords::from_payload(local_payload, LOCAL_WRITER).unwrap();
         let remote = remote_envelope(&remote_payload, &[&first], &signing_key);
-        merge_remote(
-            &mut local,
+        let merged = merge_remote(
+            &local,
             &remote,
             MergeCryptography {
                 opening_provider: &first,
@@ -381,12 +349,18 @@ fn merge_results_are_commutative_and_deterministic() {
             },
             VAULT,
             |_| Some(signing_key.verifying_key()),
-            |_, _, _| Ok(()),
         )
         .unwrap();
-        assert_eq!(local.payload().conflicts.len(), 1);
-        assert_eq!(local.revision(), 3);
-        merged_payloads.push(local.payload().to_deterministic_cbor().unwrap());
+        assert_eq!(merged.pending.records.payload().conflicts.len(), 1);
+        assert_eq!(merged.pending.records.revision(), 3);
+        merged_payloads.push(
+            merged
+                .pending
+                .records
+                .payload()
+                .to_deterministic_cbor()
+                .unwrap(),
+        );
     }
     assert_eq!(merged_payloads[0], merged_payloads[1]);
 }
@@ -458,9 +432,9 @@ fn pure_recipient_removal_and_last_writer_refusal_stay_explicit() {
     let signing_key = SigningKey::from_bytes(&[7; 32]);
     let remote_payload = payload(Vec::new(), 1);
     let remote = remote_envelope(&remote_payload, &[&first, &second], &signing_key);
-    let mut local = VaultRecords::new(VAULT, LOCAL_WRITER);
+    let local = VaultRecords::new(VAULT, LOCAL_WRITER);
     let merged = merge_remote(
-        &mut local,
+        &local,
         &remote,
         MergeCryptography {
             opening_provider: &first,
@@ -469,7 +443,6 @@ fn pure_recipient_removal_and_last_writer_refusal_stay_explicit() {
         },
         VAULT,
         |_| Some(signing_key.verifying_key()),
-        |_, _, _| Ok(()),
     )
     .unwrap();
     assert!(matches!(
