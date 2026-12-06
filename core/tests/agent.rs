@@ -7,7 +7,7 @@ use openpass_core::agent::{
     TypedArguments, UreqTransport, github_service, reject_unknown_service,
 };
 use openpass_core::audit::{
-    AuditEntry, AuditKind, AuditLog, AuditSink, MAX_EVENTS, PersistentAuditLog,
+    AuditEntry, AuditKind, AuditLog, AuditSink, MAX_EVENTS, PersistentAuditLog, SharedAudit,
 };
 use openpass_core::error::{Error, Result};
 use openpass_core::model::SecretKind;
@@ -873,6 +873,60 @@ fn persistent_agent_audit_survives_gateway_recreation() {
     );
     assert!(!sink.events()[0].detail().contains(SECRET));
     sink.log().verify().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn shared_persistent_sink_preserves_one_chain_across_gateways() {
+    let directory = std::env::temp_dir().join(format!("openpass-shared-audit-{}", Uuid::new_v4()));
+    let path = directory.join("nested").join("audit.cbor");
+    let (records, policy) = records_with_secret(SECRET);
+    {
+        let sink = PersistentAuditLog::open_with_directories(&path).unwrap();
+        let shared = SharedAudit::new(sink);
+        let mut first = AgentGateway::with_audit_sink(
+            FakeTransport::responding(200, "ok"),
+            actor(),
+            shared.clone(),
+        );
+        first
+            .execute(
+                &records,
+                &github_service("acme", "GITHUB_TOKEN").unwrap(),
+                "issues.list",
+                &repo_arguments(),
+                None,
+                &policy,
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            reject_unknown_service(&mut shared.clone(), actor(), "../../invalid", 2),
+            AgentError::Denied
+        );
+        let persisted = PersistentAuditLog::open(&path).unwrap();
+        assert_eq!(persisted.events().len(), 2);
+        assert_eq!(persisted.events()[0].seq(), 0);
+        assert_eq!(persisted.events()[1].seq(), 1);
+        assert!(
+            persisted.events()[1]
+                .detail()
+                .starts_with("service=INVALID ")
+        );
+        persisted.log().verify().unwrap();
+    }
+    let reopened = PersistentAuditLog::open_with_directories(&path).unwrap();
+    assert_eq!(reopened.events().len(), 2);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [directory.join("nested"), path.clone()] {
+            assert_eq!(
+                path.metadata().unwrap().permissions().mode() & 0o777,
+                if path.is_dir() { 0o700 } else { 0o600 }
+            );
+        }
+    }
     std::fs::remove_dir_all(directory).unwrap();
 }
 

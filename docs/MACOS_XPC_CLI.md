@@ -7,13 +7,30 @@
 Run these commands from the repository root on Apple Silicon:
 
 ```sh
-cargo build -p openpass-core --features ffi-test-fixtures
-swift test --package-path macos/VaultApp --arch arm64
+cargo build -p openpass-core
 swift test --package-path macos/VaultCoreFFI --arch arm64
+swift test --package-path macos/VaultApp --arch arm64
 swift build --package-path macos/VaultApp --arch arm64 --product vault
 swift build --package-path macos/VaultApp --arch arm64 --product VaultMCP
 swift build --package-path macos/VaultApp --arch arm64 --product VaultNativeHost
-cargo build -p openpass-core
+```
+
+Those commands use `target/debug/libopenpass_core.a`. Run the isolated fixture suite separately:
+
+```sh
+CARGO_TARGET_DIR=target/ffi-fixtures cargo build -p openpass-core --features ffi-test-fixtures
+OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a" swift test --package-path macos/VaultCoreFFI --arch arm64
+OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a" swift test --package-path macos/VaultApp --arch arm64
+```
+
+Unset `OPENPASS_FFI_FIXTURE_ARCHIVE` and repeat the production builds afterward. The fixture echo test skips in the production suite, and all other tests run without network access. The following check prints nothing when the final products are clean:
+
+```sh
+for product in vault VaultMCP VaultNativeHost; do
+  if nm -gU "macos/VaultApp/.build/arm64-apple-macosx/debug/$product" | grep 'op_core_test_'; then
+    exit 1
+  fi
+done
 ```
 
 The executable is produced at:
@@ -24,7 +41,7 @@ macos/VaultApp/.build/arm64-apple-macosx/debug/VaultMCP
 macos/VaultApp/.build/arm64-apple-macosx/debug/VaultNativeHost
 ```
 
-`VaultProtocolTests` exercise secure coding, interface class allowlists, invalid enums, invalid UTF-8, class substitution, size limits and persistent-client ownership. `VaultBrokerCoreTests` use an authorization-aware serving double and real `VaultCore` instances with test providers. They cover grants, reconnects, authorization scoping, native tickets, agent execution, retained-recipient commit and merge, durable failures and repeated dedicated-thread core lifecycles. `VaultCLITests` use pipes and pseudo-terminals; they require no interactive prompt. `VaultMCPTests` use an in-memory client double and offline JSON frames. `VaultNativeHostTests` use in-memory frames and a native-client double. Swift agent tests require the fixtures-enabled Rust archive. The final ordinary Cargo build restores `UreqTransport`.
+`VaultProtocolTests` exercise secure coding, interface class allowlists, invalid enums, invalid UTF-8, class substitution, size limits and persistent-client ownership. `VaultBrokerCoreTests` use an authorization-aware serving double and real `VaultCore` instances with test providers. They cover grants, reconnects, authorization scoping, native tickets, agent execution, retained-recipient commit and merge, durable failures and repeated dedicated-thread core lifecycles. `VaultCLITests` use pipes and pseudo-terminals; they require no interactive prompt. `VaultMCPTests` use an in-memory client double and offline JSON frames. `VaultNativeHostTests` use in-memory frames and a native-client double. Only the echo-transport test requires the explicitly selected fixture archive; the production suites use `UreqTransport` and never call `api.github.com`.
 
 See `NATIVE_BROWSER.md` for the Native Messaging flow, exact origin rules, extension permissions, and signed installation requirements.
 
@@ -44,7 +61,7 @@ Both connection ends use `VaultWireInterface.make()`. It names each request, rep
 
 `VaultAgentRequest` accepts only service, operation, a bounded string-to-string dictionary and optional UTF-8 body bytes. Service and operation limits are 64 and 128 bytes. At most 32 arguments are allowed, with 64-byte names and 1,024-byte values. Agent bodies are limited to 65,536 bytes. `VaultAgentReply` permits a nonempty body and nonzero HTTP status only with wire status `ok`. No agent selector accepts a project, record, origin, URL, method, caller header, grant or grant timestamp.
 
-The trusted host calls `SerializedVault.configureGitHub` after loading its serving instance. XPC clients cannot register services. Execution enters the Rust `AgentGateway` through the existing `BrokerAuthorization` callback under the current connection session. [AGENT_HTTP.md](AGENT_HTTP.md) lists the six current operations and response rules.
+After loading its serving instance, the trusted host can call `SerializedVault.configureAgentAudit(url:)` once, then `SerializedVault.configureGitHub`. These calls never appear in an XPC protocol. Every service gateway and unknown-service rejection shares the configured in-memory or persistent chain. Persistent setup creates owner-only missing directories and files on Unix, verifies existing hashes on reload and preserves sequence continuity. Sink readiness and capacity checks precede authorization and transport. XPC clients cannot register services, select audit paths or read audit events. Execution enters the Rust `AgentGateway` through the existing `BrokerAuthorization` callback under the current connection session. [AGENT_HTTP.md](AGENT_HTTP.md) lists the six current operations and response rules.
 
 `XPCVaultClient` owns one lazily created Mach connection. CLI and MCP calls use the same connection until `close()`, which invalidates it and prevents reuse. The client performs no automatic reconnection that could inherit or recreate session grants.
 

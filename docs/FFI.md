@@ -22,8 +22,9 @@ This slice contains a development C ABI in `core/include/openpass_core.h` and a 
 | `op_core_record_get(core, record_id, output)` | Returns authorized record metadata in an owned `OpRecordMetadata`. Call `op_record_metadata_free` exactly once after success or failure. |
 | `op_core_record_list(core, project, length, output)` | Returns authorized, live record metadata in an owned `OpRecordList`. Denied records are omitted. Call `op_record_list_free` exactly once after success or failure. |
 | `op_core_with_secret(core, record_id, context, callback)` | Authorizes access and synchronously invokes `callback` with borrowed UTF-8 secret bytes. It returns no secret buffer. A failed callback returns `OP_STATUS_CALLBACK_FAILED`. |
-| `op_core_register_github(core, project, length, record, length)` | Registers the fixed GitHub service bound to one project and record name. It creates one gateway and audit log in `CoreState`, never stores the record value, and rejects duplicate registration. Only the trusted host calls it. |
-| `op_core_agent_execute(core, service, operation, pairs, body, output)` | Executes the registered typed route after `trusted_now` and exact-grant authorization. Callers cannot supply a project, record, origin, URL, method or header. Invalid inputs and denials make no transport call and leave output empty. |
+| `op_core_configure_agent_audit(core, path, length)` | Replaces the initial empty in-memory sink with one `PersistentAuditLog`. Call it once before service registration or agent execution. Missing parent directories are created with mode `0700` and the file with mode `0600` on Unix. Existing chains are verified and retained; setup writes no event. Invalid paths, corrupt chains and storage failures leave the current sink unchanged. Only the trusted host calls it. |
+| `op_core_register_github(core, project, length, record, length)` | Registers the fixed GitHub service bound to one project and record name. Its gateway clones the core's shared sink and preserves its own service configuration. It never stores the record value and rejects duplicate registration. Only the trusted host calls it. |
+| `op_core_agent_execute(core, service, operation, pairs, body, output)` | Executes the registered typed route after `trusted_now` and exact-grant authorization. Unknown services go through `reject_unknown_service` with the same shared sink. Callers cannot supply a project, record, origin, URL, method, header or audit path. Invalid inputs and denials make no transport call and leave output empty. |
 | `op_agent_response_free(response)` | Clears HTTP status and frees sanitized body text. Null is a no-op. Call it once after every agent execution attempt. |
 | `op_record_metadata_free(metadata)` | Clears the structure and frees its metadata strings. Null is a no-op. |
 | `op_record_list_free(list)` | Clears the structure and frees all items and metadata strings. Null is a no-op. |
@@ -36,6 +37,8 @@ Every owned `OpBuffer`, `OpRecordList` and browser candidate array originates as
 `OpRecordInput` contains borrowed pointer/length pairs for `url`, `username` and `notes`. Within a non-null structure, a null field pointer with zero length means no URL or username, or empty notes; a null pointer with nonzero length is invalid. This makes a fully null-field structure useful for clearing metadata on update. Non-null field pointers may describe empty UTF-8 strings. Login URLs are optional, but a supplied URL must satisfy the same HTTPS origin parser used by browser matching and may not exceed 2,048 bytes. Login usernames are limited to 1,024 bytes. URL normalization checks the stored URL; it does not rewrite its path, explicit port or spelling. Notes are never returned by metadata or browser APIs.
 
 Agent execution accepts at most 32 argument pairs. Service and operation inputs are limited to 64 and 128 UTF-8 bytes. Argument names and values are limited to 1,024 bytes, although route validation can impose tighter rules. Bodies are limited to 65,536 bytes. Every size is checked before decoded strings are allocated, and duplicate pairs fail before transport. `OpAgentResponse` has no URL, redirect location, response header, project, record, raw error or audit field. [AGENT_HTTP.md](AGENT_HTTP.md) specifies the shared route and scrubbing behavior.
+
+`CoreState` owns one `SharedAudit`, backed by `Rc<RefCell<dyn AuditSink>>` on its confined thread. Every gateway and unknown-service rejection uses that sink. Persistent setup checks that it can encode and write the current chain before configuration succeeds. Every request also checks readiness and capacity before record authorization or transport. A reopen verifies all hashes and continues after the last sequence number. The C ABI has no event export, so inspection belongs to trusted core or host tests rather than XPC clients.
 
 `OpRecordMetadata` contains only `id`, `project`, `name`, `kind`, optional `url`, optional `username`, `modified` and vault `revision`. It never contains `value`, `notes`, deleted bodies, competing conflict bodies or version vectors. No C function returns a vault DEK, deterministic CBOR, payload bytes, or a secret `String` or `Data`. No record call accepts a `Policy`, grant, timestamp, device identity or Ed25519 signing seed.
 
@@ -147,27 +150,49 @@ Status text comes only from fixed Rust strings. Callback errors and secret value
 
 The Swift record API returns `VaultRecordMutation` and `VaultRecordMetadata`. It supports create, base-revision update, tombstone deletion, conflict resolution, metadata get and project list. `VaultRecordMetadata` has no `value`, `notes` or conflict-body properties. Only `withRecordSecret` invokes a synchronous `UnsafeRawBufferPointer` closure for plaintext access.
 
-`configureGitHub(project:record:)` wraps trusted service registration. `agentRequest(service:operation:arguments:body:)` wraps typed execution and returns `VaultAgentResponse`, which contains only HTTP status and sanitized body text. Both methods run on the caller's thread and must stay on the creating thread like every other `VaultCore` operation. `SerializedVault` supplies that thread for broker use.
+`configureAgentAudit(url:)` wraps trusted persistent audit setup for a file URL. `configureGitHub(project:record:)` wraps trusted service registration. `agentRequest(service:operation:arguments:body:)` wraps typed execution and returns `VaultAgentResponse`, which contains only HTTP status and sanitized body text. These methods run on the caller's thread and must stay on the creating thread like every other `VaultCore` operation. `SerializedVault` supplies that thread for broker use and exposes the two configuration methods only to its host. Neither operation is an XPC client method, and no C or Swift API reads back arbitrary audit paths or events.
 
 The package links the debug static archive at `target/debug/libopenpass_core.a`, so the Rust build must run first. Tests use deterministic hybrid material and software Ed25519 fixture keys. The hybrid test double does not perform ML-KEM or P-256 key agreement. Core integration tests pass a fake-backed `KeychainVaultRevisionStore` directly to `VaultCore`; they do not access real Keychain items. A separate probe creates a software `P256.KeyAgreement.PrivateKey` and checks that its X9.63 public key is 65 bytes. No test invokes a Secure Enclave API.
 
 ## Build and test
 
-From the repository root on Apple Silicon:
+Build the production archive first and run both Swift suites without the fixture environment variable:
 
 ```sh
 cargo fmt --all --check
 cargo test --workspace --all-targets
-cargo test -p openpass-core --all-targets --features ffi-test-fixtures
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p openpass-core --all-targets --features ffi-test-fixtures -- -D warnings
 cargo build -p openpass-core
-cargo build -p openpass-core --features ffi-test-fixtures
 swift test --package-path macos/VaultCoreFFI --arch arm64
-cargo build -p openpass-core
+swift test --package-path macos/VaultApp --arch arm64
+swift build --package-path macos/VaultApp --arch arm64 --product vault
+swift build --package-path macos/VaultApp --arch arm64 --product VaultMCP
+swift build --package-path macos/VaultApp --arch arm64 --product VaultNativeHost
 ```
 
-The normal Rust commands require no feature flags. The extra feature commands run exported panic fixtures and check their code with Clippy. Swift agent tests require the archive built with `ffi-test-fixtures`, which substitutes the offline echo transport and exposes credential-scrubbing canaries. No fixture transport symbol or behavior exists in the ordinary build. The final ordinary build restores the production `UreqTransport` archive. Regenerate the deterministic FFI vector only after an intentional format change:
+The packages always default to `target/debug/libopenpass_core.a`. The fixture-only echo test skips in this configuration. All other tests run against the production `UreqTransport`; their rejected requests stop before transport and make no network connection.
+
+Build fixture objects under `target/ffi-fixtures` and opt into that archive with an absolute path for Swift package tests:
+
+```sh
+CARGO_TARGET_DIR=target/ffi-fixtures cargo test -p openpass-core --all-targets --features ffi-test-fixtures
+CARGO_TARGET_DIR=target/ffi-fixtures cargo clippy -p openpass-core --all-targets --features ffi-test-fixtures -- -D warnings
+CARGO_TARGET_DIR=target/ffi-fixtures cargo build -p openpass-core --features ffi-test-fixtures
+OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a" swift test --package-path macos/VaultCoreFFI --arch arm64
+OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a" swift test --package-path macos/VaultApp --arch arm64
+```
+
+`VaultApp` resolves the same archive through its `VaultCoreFFI` dependency. Relative or missing paths select the production archive. Never set the fixture variable for executable builds. Repeat the production build with it unset, then check all final products. No output means the check passed:
+
+```sh
+for product in vault VaultMCP VaultNativeHost; do
+  if nm -gU "macos/VaultApp/.build/arm64-apple-macosx/debug/$product" | grep 'op_core_test_'; then
+    exit 1
+  fi
+done
+```
+
+Regenerate the deterministic FFI vector only after an intentional format change:
 
 ```sh
 OPENPASS_REGENERATE_FFI_VECTOR=1 cargo test -p openpass-core --test ffi deterministic_ffi_envelope_matches_published_vector -- --exact

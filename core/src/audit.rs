@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use ciborium::value::{Integer, Value};
 use sha2::{Digest, Sha256};
@@ -119,6 +121,39 @@ impl AuditEntry {
 pub trait AuditSink {
     fn check_ready(&mut self, entry: &AuditEntry, timestamp: u64) -> Result<()>;
     fn append(&mut self, entry: AuditEntry, timestamp: u64) -> Result<()>;
+}
+
+#[derive(Clone)]
+pub struct SharedAudit {
+    inner: Rc<RefCell<dyn AuditSink>>,
+}
+
+impl SharedAudit {
+    pub fn new(sink: impl AuditSink + 'static) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(sink)),
+        }
+    }
+
+    pub fn in_memory() -> Self {
+        Self::new(AuditLog::new())
+    }
+}
+
+impl Default for SharedAudit {
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
+impl AuditSink for SharedAudit {
+    fn check_ready(&mut self, entry: &AuditEntry, timestamp: u64) -> Result<()> {
+        self.inner.borrow_mut().check_ready(entry, timestamp)
+    }
+
+    fn append(&mut self, entry: AuditEntry, timestamp: u64) -> Result<()> {
+        self.inner.borrow_mut().append(entry, timestamp)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -328,6 +363,19 @@ impl PersistentAuditLog {
     pub fn log(&self) -> &AuditLog {
         &self.log
     }
+
+    pub fn open_with_directories(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        create_audit_directories(&path)?;
+        let sink = Self::open(path)?;
+        sink.ensure_ready()?;
+        Ok(sink)
+    }
+
+    pub fn ensure_ready(&self) -> Result<()> {
+        let encoded = self.log.to_deterministic_cbor()?;
+        persist_atomic(&self.path, &encoded)
+    }
 }
 
 impl AuditSink for PersistentAuditLog {
@@ -335,8 +383,7 @@ impl AuditSink for PersistentAuditLog {
         let mut candidate = self.log.clone();
         candidate.append(entry.clone(), timestamp)?;
         candidate.to_deterministic_cbor()?;
-        let encoded = self.log.to_deterministic_cbor()?;
-        persist_atomic(&self.path, &encoded)
+        self.ensure_ready()
     }
 
     fn append(&mut self, entry: AuditEntry, timestamp: u64) -> Result<()> {
@@ -347,6 +394,31 @@ impl AuditSink for PersistentAuditLog {
         self.log = candidate;
         Ok(())
     }
+}
+
+fn create_audit_directories(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut ancestor = parent;
+    while !ancestor.exists() {
+        missing.push(ancestor.to_path_buf());
+        ancestor = ancestor.parent().ok_or(Error::InvalidStorageConfig)?;
+    }
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for directory in missing {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
 fn persist_atomic(path: &Path, encoded: &[u8]) -> Result<()> {

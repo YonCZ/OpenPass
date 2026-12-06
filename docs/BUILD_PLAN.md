@@ -186,18 +186,20 @@ Keep platform-specific code behind three small interfaces so Windows can be adde
 
 ### Milestone 2 — Secretless Agent Execution (2–3 Weeks)
 - [ ] Implement `vault run <project> -- <command>` for human local dev (explicit GUI/Touch ID approval naming project, key names, and TTL; honest disclosure that child processes can read `process.env`).
-- [ ] Implement **`VaultMCP` (stdio MCP server, zero TCP ports)**. No MCP server or public IPC execution entry point exists in the current slice.
-  * Coding agents are planned to connect to `vault mcp-agent --project <name>` over stdio after broker and prompt integration exists.
-- [x] Implement the portable typed HTTP core used by a future host:
+- [x] Implement a development **`VaultMCP` stdio server with zero TCP ports** and role-scoped agent XPC.
+  * `initialize`, `tools/list` and `tools/call` expose only the typed `http_request` tool. The signed broker, production grant UI and release helper identities remain unimplemented.
+- [x] Implement the portable typed HTTP core and expose it through C, Swift, XPC and MCP:
   * `AgentGateway::execute(records, service, operation, typed_args, body, policy, now)` selects an operation from an immutable service specification; it does not accept caller origins, methods, arbitrary paths or headers.
   * Each service defines an exact HTTPS origin, typed path templates, per-route methods, allowlisted query keys, fixed nonsecret headers and one secret injection binding. Redirects are always disabled and every 3xx status is rejected.
   * The core enforces exact live record grants, bounded requests and responses, raw-byte secret scrubbing before UTF-8 conversion, sanitized public errors and structured audit events without request paths or arguments.
-  * The built-in **read-only GitHub API** template covers only issue and pull list, detail and comments GET routes beneath `/repos/{owner}/{repo}`. A ureq/rustls adapter is compiled, but live-network interoperability and production TLS policy are not established. See `AGENT_HTTP.md`.
+  * One core-owned `SharedAudit` connects every service gateway and unknown-service rejection to the same chain. Trusted C and Swift hosts can configure a persistent sink before agent activity; XPC clients cannot select its path or read events.
+  * The built-in **read-only GitHub API** template covers only issue and pull list, detail and comments GET routes beneath `/repos/{owner}/{repo}`. A ureq/rustls adapter handles production execution, but live-network interoperability and production TLS policy are not established. Fixture transport builds under `target/ffi-fixtures` and requires an explicit absolute archive path for Swift tests. See `AGENT_HTTP.md` and `FFI.md`.
 
 ### Milestone 3 — Browser Autofill (2–3 Weeks)
-- [ ] Build a minimal **Manifest V3 WebExtension** (compatible with Chromium and Firefox-based browsers).
-- [ ] Build **`VaultNativeHost`** (signed helper inside the app bundle; stdio Native Messaging -> Mach XPC -> `VaultBroker`).
-- [ ] Security rules for autofill:
+- [x] Build a development **Manifest V3 WebExtension** for Chromium and Firefox-based browsers.
+- [x] Build a development **`VaultNativeHost`** with stdio Native Messaging, role-scoped Mach XPC, exact-origin queries and single-use selection tickets.
+- [ ] Sign the native helper inside the app bundle, register browser manifests and verify production extension identity and code-signing requirements.
+- [ ] Complete the production security rules for autofill:
   * Require an explicit user gesture (click extension icon or hotkey) — **never** autofill silently on page load.
   * Enforce **exact HTTPS origin matching** (scheme + host + port) against the record's `url` field.
   * Block autofill into cross-origin `<iframe>` elements.

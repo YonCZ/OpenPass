@@ -145,6 +145,7 @@ public protocol VaultServing {
     func withRecordSecret(id: UUID, _ body: (UnsafeRawBufferPointer) throws -> Void) throws
     func commit() throws
     func merge(_ envelope: Data, vaultID: UUID) throws -> Data
+    func configureAgentAudit(url: URL) throws
     func configureGitHub(project: String, record: String) throws
     func agentRequest(
         service: String,
@@ -237,6 +238,10 @@ public final class CoreVaultServing: VaultServing {
         return merged
     }
 
+    public func configureAgentAudit(url: URL) throws {
+        try core.configureAgentAudit(url: url)
+    }
+
     public func configureGitHub(project: String, record: String) throws {
         try core.configureGitHub(project: project, record: record)
     }
@@ -327,6 +332,13 @@ public final class SerializedVault: @unchecked Sendable {
                 state = .locked
             }
             return VaultReply(status: state == .reloadRequired ? .reloadRequired : .ok)
+        }
+    }
+
+    public func configureAgentAudit(url: URL) throws {
+        try executor.sync { [self] in
+            guard state == .ready, let core else { throw VaultCoreError.invalidBuffer }
+            try core.configureAgentAudit(url: url)
         }
     }
 

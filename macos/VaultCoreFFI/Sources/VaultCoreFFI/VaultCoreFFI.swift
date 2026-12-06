@@ -323,21 +323,27 @@ public final class VaultCore {
         let handle = try currentHandle()
         var output = OpBuffer(data: nil, length: 0)
         defer { op_buffer_free(&output) }
+        guard let openingRecipientID = recipientIDs.last else {
+            throw VaultCoreError.operation(code: OP_STATUS_INVALID_STANZA, message: "invalid stanza")
+        }
         let recipients = recipientBytes(recipientIDs)
         try withUUIDBytes(expectedVaultID) { vaultID in
-            try envelope.withUnsafeBytes { bytes in
-                try recipients.withUnsafeBytes { recipientBytes in
-                    try Self.check(
-                        op_core_merge(
-                            handle,
-                            bytes.bindMemory(to: UInt8.self).baseAddress,
-                            bytes.count,
-                            vaultID,
-                            recipientBytes.bindMemory(to: UInt8.self).baseAddress,
-                            recipientIDs.isEmpty ? 0 : Set(recipientIDs).count,
-                            &output
+            try withUUIDBytes(openingRecipientID) { openingRecipient in
+                try envelope.withUnsafeBytes { bytes in
+                    try recipients.withUnsafeBytes { recipientBytes in
+                        try Self.check(
+                            op_core_merge(
+                                handle,
+                                bytes.bindMemory(to: UInt8.self).baseAddress,
+                                bytes.count,
+                                vaultID,
+                                openingRecipient,
+                                recipientBytes.bindMemory(to: UInt8.self).baseAddress,
+                                Set(recipientIDs).count,
+                                &output
+                            )
                         )
-                    )
+                    }
                 }
             }
         }
@@ -366,6 +372,7 @@ public final class VaultCore {
                             kind.rawValue,
                             valuePointer,
                             valueLength,
+                            nil,
                             &output
                         )
                     )
@@ -392,6 +399,7 @@ public final class VaultCore {
                         baseRevision,
                         valuePointer,
                         valueLength,
+                        nil,
                         &output
                     )
                 )
@@ -537,6 +545,16 @@ public final class VaultCore {
             }
             if let error = access.error { throw error }
             try Self.check(status)
+        }
+    }
+
+    public func configureAgentAudit(url: URL) throws {
+        guard url.isFileURL else {
+            throw VaultCoreError.operation(code: OP_STATUS_INVALID_ARGUMENT, message: "invalid argument")
+        }
+        let handle = try currentHandle()
+        try withStringBytes(url.path) { pathPointer, pathLength in
+            try Self.check(op_core_configure_agent_audit(handle, pathPointer, pathLength))
         }
     }
 

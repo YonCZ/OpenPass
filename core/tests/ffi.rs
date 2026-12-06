@@ -860,6 +860,11 @@ fn test_buffer_free(buffer: *mut OpBuffer) {
     unsafe { op_buffer_free(buffer) }
 }
 
+fn test_configure_agent_audit(fixture: &Fixture, path: &std::path::Path) -> i32 {
+    let path = path.as_os_str().as_encoded_bytes();
+    unsafe { op_core_configure_agent_audit(fixture.core, path.as_ptr(), path.len()) }
+}
+
 fn test_register_github(fixture: &Fixture, project: &str, record: &str) -> i32 {
     unsafe {
         op_core_register_github(
@@ -915,6 +920,111 @@ fn test_agent_execute(
     assert_eq!(output.status, 0);
     assert!(output.body.data.is_null());
     (status, response_status, text)
+}
+
+#[test]
+fn persistent_agent_audit_is_shared_reloaded_and_redacted() {
+    use openpass_core::audit::PersistentAuditLog;
+
+    let directory = std::env::temp_dir().join(format!("openpass-ffi-audit-{}", Uuid::new_v4()));
+    let path = directory.join("owner").join("agent.cbor");
+    let canary = "OPENPASS-AUDIT-CANARY-9f42ad11";
+    let first = Fixture::new();
+    assert_eq!(
+        test_configure_agent_audit(&first, &path),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(
+        test_configure_agent_audit(&first, &path),
+        OpStatus::InvalidState as i32
+    );
+    first.create_record("TOKEN", canary);
+    assert_eq!(
+        test_register_github(&first, "acme", "TOKEN"),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(
+        test_agent_execute(&first, &format!("../../{canary}"), "issues.list", &[], None,).0,
+        OpStatus::AgentDenied as i32
+    );
+    assert_eq!(
+        test_agent_execute(&first, "github", canary, &[], None).0,
+        OpStatus::AgentDenied as i32
+    );
+    drop(first);
+
+    let reopened = PersistentAuditLog::open(&path).unwrap();
+    assert_eq!(reopened.events().len(), 2);
+    assert_eq!(reopened.events()[0].seq(), 0);
+    assert_eq!(reopened.events()[1].seq(), 1);
+    assert!(
+        reopened.events()[0]
+            .detail()
+            .starts_with("service=INVALID ")
+    );
+    assert!(reopened.events()[1].detail().contains("operation=UNKNOWN"));
+    assert!(!reopened.events()[0].detail().contains(canary));
+    reopened.log().verify().unwrap();
+    drop(reopened);
+
+    let second = Fixture::new();
+    assert_eq!(
+        test_configure_agent_audit(&second, &path),
+        OpStatus::Ok as i32
+    );
+    second.create_record("TOKEN", canary);
+    assert_eq!(
+        test_register_github(&second, "acme", "TOKEN"),
+        OpStatus::Ok as i32
+    );
+    assert_eq!(
+        test_agent_execute(&second, "missing", "issues.list", &[], None).0,
+        OpStatus::AgentDenied as i32
+    );
+    drop(second);
+
+    let reopened = PersistentAuditLog::open(&path).unwrap();
+    assert_eq!(reopened.events().len(), 3);
+    assert_eq!(reopened.events()[2].seq(), 2);
+    assert_eq!(
+        reopened.events()[2].prev_hash(),
+        reopened.events()[1].hash()
+    );
+    reopened.log().verify().unwrap();
+    assert!(
+        !std::fs::read(&path)
+            .unwrap()
+            .windows(canary.len())
+            .any(|bytes| bytes == canary.as_bytes())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            directory
+                .join("owner")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    drop(reopened);
+
+    let third = Fixture::new();
+    assert_eq!(
+        test_agent_execute(&third, "unknown", "issues.list", &[], None).0,
+        OpStatus::AgentDenied as i32
+    );
+    assert_eq!(
+        test_configure_agent_audit(&third, &directory.join("other.cbor")),
+        OpStatus::InvalidState as i32
+    );
+    drop(third);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
