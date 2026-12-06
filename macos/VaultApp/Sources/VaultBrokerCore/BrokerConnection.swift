@@ -393,14 +393,21 @@ final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceP
 final class ConnectionAdmission {
     let identity: XPCClientIdentity
     let broker: VaultBroker
+    let peerValidator: any PeerValidating
 
-    init(identity: XPCClientIdentity, broker: VaultBroker) {
+    init(
+        identity: XPCClientIdentity,
+        broker: VaultBroker,
+        peerValidator: any PeerValidating = SecurityPeerValidator()
+    ) {
         self.identity = identity
         self.broker = broker
+        self.peerValidator = peerValidator
     }
 
     @discardableResult
-    func accept(_ connection: any XPCConnectionManaging) -> ConnectionSession {
+    func accept(_ connection: any XPCConnectionManaging) -> ConnectionSession? {
+        guard peerValidator.validate(connection, requirement: identity.requirement) else { return nil }
         connection.setCodeSigningRequirement(identity.requirement)
         let (service, session) = broker.makeConnection(role: identity.role)
         connection.exportedInterface = VaultWireInterface.make(role: identity.role)
@@ -419,12 +426,15 @@ final class ConnectionAdmission {
 public final class VaultListenerDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     private let admission: ConnectionAdmission
 
-    public init(broker: VaultBroker, identity: XPCClientIdentity) {
-        admission = ConnectionAdmission(identity: identity, broker: broker)
+    public convenience init(broker: VaultBroker, identity: XPCClientIdentity) {
+        self.init(broker: broker, identity: identity, peerValidator: SecurityPeerValidator())
+    }
+
+    init(broker: VaultBroker, identity: XPCClientIdentity, peerValidator: any PeerValidating) {
+        admission = ConnectionAdmission(identity: identity, broker: broker, peerValidator: peerValidator)
     }
 
     public func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
-        admission.accept(newConnection)
-        return true
+        admission.accept(newConnection) != nil
     }
 }

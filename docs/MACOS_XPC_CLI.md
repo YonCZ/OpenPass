@@ -46,7 +46,7 @@ macos/VaultApp/.build/arm64-apple-macosx/debug/OpenPass
 
 ## XPC contract
 
-The Mach services are `com.openpass.broker.cli` and `com.openpass.broker.mcp`. Each listener applies an exact Team ID and one role bundle ID before activation. It exports only that role's protocol, and the broker connection checks the role again before every operation.
+The Mach services are `com.openpass.broker.cli` and `com.openpass.broker.mcp`. Each listener dynamically validates the peer audit token's `SecCode` against an exact Team ID and one role bundle ID before export or activation. It exports only that role's protocol, and the broker connection checks the role again before every operation. [MACOS_PEER_ADMISSION.md](MACOS_PEER_ADMISSION.md) defines the fail-closed sequence and signed release gate.
 
 | Role | Methods | Successful reply payload |
 | :--- | :--- | :--- |
@@ -67,7 +67,7 @@ After loading its serving instance, the trusted host can call `SerializedVault.c
 
 ## Admission and grants
 
-`VaultListenerDelegate` is the later Xcode host's listener delegate. It calls `NSXPCConnection.setCodeSigningRequirement` before configuring or activating each accepted connection. The requirement combines the exact Team ID with the CLI or MCP bundle identifier for that listener. It does not use a PID, executable path, audit token or listener-wide API.
+`VaultListenerDelegate` is the later Xcode host's listener delegate. `SecurityPeerValidator` obtains the connection's audit token through a guarded selector, resolves its guest with `SecCodeCopyGuestWithAttributes`, and calls `SecCodeCheckValidity` with `kSecCSCheckAllArchitectures`. The exact Team and role bundle requirement is compiled by `SecRequirementCreateWithString`. Every missing value, malformed token, API error, or non-success identity result returns `false` before session creation, export, or activation. Accepted connections still call `NSXPCConnection.setCodeSigningRequirement` with the same requirement before activation as defense in depth. No check uses a PID, executable path, or caller-provided name.
 
 Each accepted connection creates a new session. Credential grants belong to `ConnectionGrantStore` and match one exact project/key pair plus an optional configured service; metadata grants occupy the independent `ConnectionMetadataGrantStore` and match only an exact project. Credential grants expire at the injected clock's `expiry` boundary when `now >= expiry`. Missing or expired metadata approval always produces the fixed search denial. Internal record lookups remain individually granted. Interruption and invalidation deactivate the session and erase both grant types. A restored old connection remains denied, and a new connection never inherits grants from an earlier session or process.
 
@@ -111,6 +111,6 @@ A trusted T3 secret-request provisioning adapter is not implemented. It remains 
 
 ## Signed-host work still required
 
-SwiftPM tests verify configuration order with a fake connection. They do not prove code-signing evaluation, signed-client admission, entitlements, Touch ID behavior or hardware isolation. The local CLI and test binaries are unsigned development artifacts and must not be treated as successful authentication probes.
+SwiftPM tests verify admission order, token and requirement failures, dynamic-result rejection, and successful admission through injected evaluators. One test reaches real guest lookup with an invalid token. These tests do not prove signed-client admission, entitlements, Touch ID behavior or hardware isolation. Actual unsigned-helper rejection and the valid/tampered/re-signed helper matrix are not run. The local CLI and test binaries are unsigned development artifacts and must not be treated as successful authentication probes. [MACOS_PEER_ADMISSION.md](MACOS_PEER_ADMISSION.md) lists the remaining signed verification, including post-admission signature invalidation and why a valid helper still requires request-bound approval.
 
 A production integration still needs an Xcode application, signed CLI/MCP helpers with one Team ID and hardened runtime, registered Mach services, real provider callbacks, atomic encrypted-file persistence, and a host composition root that loads `CoreVaultServing`. Fresh-auth export and pairing, provisioning profiles, Data Protection Keychain entitlements, and verification of the lifecycle controller on macOS remain open. Device add and remove commands, `vault.lock`, Syncthing service discovery and sync transport remain absent. Until that host exists, the CLI has no production broker to contact and `init` remains explicitly unavailable.

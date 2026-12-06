@@ -647,7 +647,7 @@ func metadataGrantsClearOnLockReloadAndDisconnect() throws {
         role: .mcp
     )
     let connection = FakeConnection()
-    let session = ConnectionAdmission(identity: identity, broker: fixture.broker).accept(connection)
+    let session = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
     let service = connection.exportedObject as! VaultConnection
     fixture.metadataGrant(session)
     #expect(search(service, query: "NONE").status == .ok)
@@ -717,9 +717,13 @@ func expiryRevocationLockAndReconnectDenyGrants() throws {
         bundleID: "com.openpass.vault",
         role: .cli
     )
-    let admission = ConnectionAdmission(identity: identities, broker: fixture.broker)
+    let admission = ConnectionAdmission(
+        identity: identities,
+        broker: fixture.broker,
+        peerValidator: AcceptedTestPeer()
+    )
     let old = FakeConnection()
-    let oldSession = admission.accept(old)
+    let oldSession = try #require(admission.accept(old))
     fixture.grant(oldSession)
     let oldService = old.exportedObject as! VaultConnection
     #expect(removeRecord(oldService).status == .notFound)
@@ -741,7 +745,11 @@ func requirementIsSetBeforeAllActivationAndUsesOnlyExactIdentities() throws {
         role: .cli
     )
     let connection = FakeConnection()
-    ConnectionAdmission(identity: identities, broker: fixture.broker).accept(connection)
+    ConnectionAdmission(
+        identity: identities,
+        broker: fixture.broker,
+        peerValidator: AcceptedTestPeer()
+    ).accept(connection)
     #expect(connection.events.first == "requirement")
     #expect(connection.events.last == "activate")
     #expect(connection.events.firstIndex(of: "requirement")! < connection.events.firstIndex(of: "activate")!)
@@ -764,7 +772,7 @@ func rolesExposeOnlyAssignedMethodsAndExactSigningRequirements() throws {
         #expect(!identity.requirement.contains("pid"))
         #expect(!identity.requirement.contains("path"))
         let connection = FakeConnection()
-        let session = ConnectionAdmission(identity: identity, broker: fixture.broker).accept(connection)
+        let session = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
         #expect(session.role == role)
         #expect(connection.events.first == "requirement")
         #expect(connection.events.last == "activate")
@@ -980,7 +988,7 @@ func invalidationErasesGrantsAndUIEntryPointsRemainUnavailable() throws {
         role: .cli
     )
     let connection = FakeConnection()
-    let session = ConnectionAdmission(identity: identities, broker: fixture.broker).accept(connection)
+    let session = try acceptTestConnection(identity: identities, broker: fixture.broker, connection: connection)
     fixture.grant(session)
     connection.invalidationHandler?()
     let service = connection.exportedObject as! VaultConnection
@@ -1189,7 +1197,7 @@ func supabaseDisconnectAndApprovalReplayClearBothGrants() throws {
         role: .mcp
     )
     let connection = FakeConnection()
-    let session = ConnectionAdmission(identity: identity, broker: fixture.broker).accept(connection)
+    let session = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
     let service = connection.exportedObject as! VaultConnection
     service.requestAgentGrant("supabase.acme") { _ in }
     let approval = try #require(fixture.broker.approvals.pendingRequest)
@@ -1549,6 +1557,24 @@ func ownerPaletteReadsOnlyMetadataWithoutClientGrants() throws {
     #expect(fixture.broker.grants.decision(session: session.id, project: "acme", key: "TOKEN") == .recordDenied)
     _ = fixture.broker.lock()
     #expect(fixture.broker.vault.paletteMetadata().status == .locked)
+}
+
+private struct AcceptedTestPeer: PeerValidating {
+    func validate(_ connection: any XPCConnectionManaging, requirement: String) -> Bool {
+        true
+    }
+}
+
+private func acceptTestConnection(
+    identity: XPCClientIdentity,
+    broker: VaultBroker,
+    connection: FakeConnection
+) throws -> ConnectionSession {
+    try #require(ConnectionAdmission(
+        identity: identity,
+        broker: broker,
+        peerValidator: AcceptedTestPeer()
+    ).accept(connection))
 }
 
 private final class FakeConnection: XPCConnectionManaging {
