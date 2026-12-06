@@ -1415,6 +1415,34 @@ fn record_crud_authorization_and_metadata_redaction() {
         OpStatus::RecordDenied as i32
     );
     assert!(secret.is_empty());
+
+    assert_eq!(
+        unsafe { op_core_palette_metadata(fixture.core, &mut list) },
+        OpStatus::Ok as i32
+    );
+    assert_eq!(list.length, 1);
+    assert_eq!(unsafe { &*list.items }.id, created.id);
+    unsafe { op_record_list_free(&mut list) };
+    let mut context = SecretContext {
+        value: &mut secret,
+        status: OpStatus::Ok as i32,
+        reentrant: false,
+        reentrant_status: -1,
+        core: fixture.core,
+        record_id: created.id,
+    };
+    assert_eq!(
+        unsafe {
+            op_core_with_palette_secret(
+                fixture.core,
+                created.id.as_ptr(),
+                (&mut context as *mut SecretContext).cast(),
+                Some(read_secret),
+            )
+        },
+        OpStatus::Ok as i32
+    );
+    assert_eq!(secret, canary);
     fixture.state.denied_name = None;
 
     for status in [

@@ -9,7 +9,8 @@ let package = Package(
         .library(name: "VaultBrokerCore", targets: ["VaultBrokerCore"]),
         .executable(name: "vault", targets: ["VaultCLI"]),
         .executable(name: "VaultMCP", targets: ["VaultMCP"]),
-        .executable(name: "VaultNativeHost", targets: ["VaultNativeHost"])
+        .executable(name: "VaultNativeHost", targets: ["VaultNativeHost"]),
+        .executable(name: "OpenPass", targets: ["OpenPass"])
     ],
     dependencies: [
         .package(path: "../VaultCoreFFI")
@@ -35,6 +36,11 @@ let package = Package(
             name: "VaultNativeHost",
             dependencies: ["VaultProtocol"]
         ),
+        .executableTarget(
+            name: "OpenPass",
+            dependencies: ["VaultProtocol", "VaultBrokerCore"],
+            resources: [.process("Resources")]
+        ),
         .testTarget(
             name: "VaultProtocolTests",
             dependencies: ["VaultProtocol"]
@@ -54,6 +60,10 @@ let package = Package(
         .testTarget(
             name: "VaultNativeHostTests",
             dependencies: ["VaultNativeHost", "VaultProtocol"]
+        ),
+        .testTarget(
+            name: "OpenPassTests",
+            dependencies: ["OpenPass", "VaultProtocol", "VaultBrokerCore"]
         )
     ]
 )

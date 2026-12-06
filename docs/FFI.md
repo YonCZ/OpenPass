@@ -23,6 +23,8 @@ This slice contains a development C ABI in `core/include/openpass_core.h` and a 
 | `op_core_record_resolve(...)` | Resolves a selected conflict with `keep_current` or `use_competing`, then returns the current record UUID and resulting revision. |
 | `op_core_record_get(core, record_id, output)` | Returns authorized record metadata in an owned `OpRecordMetadata`. Call `op_record_metadata_free` exactly once after success or failure. |
 | `op_core_record_list(core, project, length, output)` | Returns authorized, live record metadata in an owned `OpRecordList`. Denied records are omitted. Call `op_record_list_free` exactly once after success or failure. |
+| `op_core_palette_metadata(core, output)` | Returns every live record's metadata in an owned `OpRecordList`. This bypasses client record grants and is restricted to the trusted owner palette host. Call `op_record_list_free` exactly once after success or failure. |
+| `op_core_with_palette_secret(core, record_id, context, callback)` | Borrows one live record's UTF-8 value by UUID without consulting client record grants. Only the trusted owner palette host may call it. The callback returns no secret buffer. |
 | `op_core_with_secret(core, record_id, context, callback)` | Authorizes access and synchronously invokes `callback` with borrowed UTF-8 secret bytes. It returns no secret buffer. A failed callback returns `OP_STATUS_CALLBACK_FAILED`. |
 | `op_core_configure_agent_audit(core, path, length)` | Replaces the initial empty in-memory sink with one `PersistentAuditLog`. Call it once before service registration or agent execution. Missing parent directories are created with mode `0700` and the file with mode `0600` on Unix. Existing chains are verified and retained; setup writes no event. Invalid paths, corrupt chains and storage failures leave the current sink unchanged. Only the trusted host calls it. |
 | `op_core_register_github(core, project, length, record, length)` | Registers the fixed GitHub service bound to one project and record name. Its gateway clones the core's shared sink and preserves its own service configuration. It never stores the record value and rejects duplicate registration. Only the trusted host calls it. |
@@ -46,7 +48,7 @@ Agent execution accepts at most 32 argument pairs. Service and operation inputs 
 
 `OpRecordMetadata` contains only `id`, `project`, `name`, `kind`, optional `url`, optional `username`, `modified` and vault `revision`. It never contains `value`, `notes`, deleted bodies, competing conflict bodies or version vectors. No C function returns a vault DEK, deterministic CBOR, payload bytes, or a secret `String` or `Data`. No record call accepts a `Policy`, grant, timestamp, device identity or Ed25519 signing seed.
 
-`op_core_with_secret` is the only plaintext read operation. Its pointer remains valid only during the callback. Callers must not retain it. Copying the bytes into Swift `String`, `Data`, another buffer or a log moves that copy beyond Rust's wiping. Swift exposes this operation as `withRecordSecret` with an `UnsafeRawBufferPointer` closure and no plaintext return value.
+`op_core_with_secret` and the host-only `op_core_with_palette_secret` are the only plaintext read operations. Their pointers remain valid only during the callback. Callers must not retain them. Copying the bytes into Swift `String`, `Data`, another buffer or a log moves that copy beyond Rust's wiping. Swift exposes these operations as `withRecordSecret` and `withPaletteSecret` with `UnsafeRawBufferPointer` closures and no plaintext return value.
 
 The caller must provide readable input storage for the full stated length and writable output storage with C-compatible alignment. Rust cannot verify the actual allocation behind a raw pointer. Callers must not pass dangling, misaligned, forged or already-freed pointers. Record text and secret inputs above 4 MiB return `OP_STATUS_LIMIT_EXCEEDED`; invalid UTF-8 returns `OP_STATUS_INVALID_ARGUMENT`. Explicit lengths preserve embedded U+0000 characters, and empty UTF-8 inputs retain zero length. The Swift wrapper passes the entire UTF-8 representation rather than a NUL-terminated C string.
 
@@ -156,7 +158,7 @@ Status text comes only from fixed Rust strings. Callback errors and secret value
 
 `seal(recipientIDs:)` and `open(_:expectedVaultID:recipientIDs:)` wrap the list variants. `merge(_:expectedVaultID:openingRecipientID:retainedRecipientIDs:)` returns encrypted merged bytes and leaves the merge pending. `commitPending()` performs the later Keychain commit and merge adoption; `discardPending()` drops the pending operation. Existing single-recipient methods retain their sealing and opening behavior. `CoreVaultServing` tracks the broker-provisioned local opener separately from the retained recipient list. Its commit and merge both write before committing. A merge disk failure discards staged records, and `SerializedVault` uses its dedicated worker for Core calls, writes, discards, commits, close, and reload.
 
-The Swift record API returns `VaultRecordMutation` and `VaultRecordMetadata`. Existing create and update shapes pass a null `OpRecordInput`, which supplies default metadata on create and preserves it on update. Richer overloads accept optional `url`, `username`, and `notes`. A non-null rich input replaces all three fields. A null optional URL or username clears that field; a non-null empty string remains present but empty, including after metadata retrieval. A null notes field stores empty notes. `VaultRecordMetadata` has no `value`, `notes` or conflict-body properties. Only `withRecordSecret` invokes a synchronous `UnsafeRawBufferPointer` closure for plaintext access.
+The Swift record API returns `VaultRecordMutation` and `VaultRecordMetadata`. Existing create and update shapes pass a null `OpRecordInput`, which supplies default metadata on create and preserves it on update. Richer overloads accept optional `url`, `username`, and `notes`. A non-null rich input replaces all three fields. A null optional URL or username clears that field; a non-null empty string remains present but empty, including after metadata retrieval. A null notes field stores empty notes. `VaultRecordMetadata` has no `value`, `notes` or conflict-body properties. `withRecordSecret` and the owner-only `withPaletteSecret` invoke synchronous `UnsafeRawBufferPointer` closures for plaintext access.
 
 `configureAgentAudit(url:)` wraps trusted persistent audit setup for a file URL. `configureGitHub(project:record:)` wraps trusted service registration. `agentRequest(service:operation:arguments:body:)` wraps typed execution and returns `VaultAgentResponse`, which contains only HTTP status and sanitized body text. These methods run on the caller's thread and must stay on the creating thread like every other `VaultCore` operation. `SerializedVault` supplies that thread for broker use and exposes the two configuration methods only to its host. Neither operation is an XPC client method, and no C or Swift API reads back arbitrary audit paths or events.
 
@@ -176,6 +178,7 @@ swift test --package-path macos/VaultApp --arch arm64
 swift build --package-path macos/VaultApp --arch arm64 --product vault
 swift build --package-path macos/VaultApp --arch arm64 --product VaultMCP
 swift build --package-path macos/VaultApp --arch arm64 --product VaultNativeHost
+swift build --package-path macos/VaultApp --arch arm64 --product OpenPass
 ```
 
 The packages always default to `target/debug/libopenpass_core.a`. The fixture-only echo test skips in this configuration. All other tests run against the production `UreqTransport`; their rejected requests stop before transport and make no network connection.
@@ -193,7 +196,7 @@ OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a"
 `VaultApp` resolves the same archive through its `VaultCoreFFI` dependency. Relative or missing paths select the production archive. Never set the fixture variable for executable builds. Repeat the production build with it unset, then check all final products. No output means the check passed:
 
 ```sh
-for product in vault VaultMCP VaultNativeHost; do
+for product in vault VaultMCP VaultNativeHost OpenPass; do
   if nm -gU "macos/VaultApp/.build/arm64-apple-macosx/debug/$product" | grep 'op_core_test_'; then
     exit 1
   fi

@@ -38,13 +38,19 @@ extension NSXPCConnection: XPCConnectionManaging {}
 
 public final class VaultBroker: @unchecked Sendable {
     let grants: ConnectionGrantStore
-    let vault: SerializedVault
+    public let vault: SerializedVault
+    public let approvals: GrantCoordinator
     private let clock: any VaultClock
     private let sessionLock = NSLock()
     private var sessions: [UUID: ConnectionSession] = [:]
 
-    public init(clock: any VaultClock = SystemVaultClock()) {
+    public convenience init(clock: any VaultClock = SystemVaultClock()) {
+        self.init(clock: clock, approvals: GrantCoordinator())
+    }
+
+    init(clock: any VaultClock, approvals: GrantCoordinator) {
         self.clock = clock
+        self.approvals = approvals
         grants = ConnectionGrantStore(clock: clock)
         vault = SerializedVault(grants: grants)
     }
@@ -59,22 +65,38 @@ public final class VaultBroker: @unchecked Sendable {
 
     func end(_ session: ConnectionSession) {
         session.invalidate()
+        approvals.cancel(session: session.id)
         grants.erase(session: session.id)
         sessionLock.lock()
         sessions.removeValue(forKey: session.id)
         sessionLock.unlock()
     }
 
-    func lock() -> VaultReply {
+    public func lock() -> VaultReply {
+        approvals.invalidateAll()
         let reply = vault.lock()
-        grants.eraseAll()
-        sessionLock.lock()
-        let sessions = Array(self.sessions.values)
-        sessionLock.unlock()
-        for session in sessions {
-            session.clearTickets()
-        }
+        invalidateAuthorization()
         return reply
+    }
+
+    public func load(_ makeCore: @escaping (any VaultAuthorization) throws -> any VaultServing) throws {
+        approvals.invalidateAll()
+        invalidateAuthorization()
+        try vault.load(makeCore)
+    }
+
+    public func approveGrant(id: UUID, duration: VaultGrantDuration) -> VaultWireStatus {
+        guard let now = now() else {
+            approvals.deny(id: id)
+            return .denied
+        }
+        return approvals.approve(id: id, duration: duration, now: now) { [self] request, approvedAt in
+            sessionLock.lock()
+            let session = sessions[request.sessionID]
+            sessionLock.unlock()
+            guard let session else { return .denied }
+            return vault.approveGrant(request: request, session: session, now: approvedAt)
+        }
     }
 
     func now() -> UInt64? {
@@ -85,8 +107,30 @@ public final class VaultBroker: @unchecked Sendable {
         grants.grant(session: session.id, project: project, key: key, expiresAt: expiresAt)
     }
 
-    public func requestUIGrant(project: String, key: String, expiresAt: UInt64) -> VaultWireStatus {
-        .uiUnavailable
+    func requestGrant(
+        session: ConnectionSession,
+        request: VaultKeyRequest,
+        reply: @escaping (VaultReply) -> Void
+    ) {
+        guard session.isActive else {
+            reply(VaultReply(status: .denied))
+            return
+        }
+        guard session.role == .cli else {
+            reply(VaultReply(status: .uiUnavailable))
+            return
+        }
+        guard request.validationFailure() == nil, let now = now() else {
+            reply(VaultReply(status: .denied))
+            return
+        }
+        let snapshot = vault.snapshot()
+        guard snapshot.status == .ok else {
+            reply(VaultReply(status: snapshot.status))
+            return
+        }
+        approvals.waitForSubmission(session: session, request: request, epoch: snapshot.epoch, now: now, reply: reply)
+        if !session.isActive { approvals.cancel(session: session.id) }
     }
 
     public func requestUIExport() -> VaultWireStatus {
@@ -95,6 +139,16 @@ public final class VaultBroker: @unchecked Sendable {
 
     public func requestUIPairing() -> VaultWireStatus {
         .uiUnavailable
+    }
+
+    private func invalidateAuthorization() {
+        grants.eraseAll()
+        sessionLock.lock()
+        let sessions = Array(self.sessions.values)
+        sessionLock.unlock()
+        for session in sessions {
+            session.clearTickets()
+        }
     }
 }
 
@@ -121,6 +175,22 @@ final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceP
             return
         }
         reply(broker.lock())
+    }
+
+    func requestGrant(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void) {
+        guard session.isActive else {
+            reply(VaultReply(status: .denied))
+            return
+        }
+        guard session.role == .cli else {
+            reply(VaultReply(status: .uiUnavailable))
+            return
+        }
+        if let failure = request.validationFailure() {
+            reply(VaultReply(status: failure))
+            return
+        }
+        broker.requestGrant(session: session, request: request, reply: reply)
     }
 
     func set(_ request: VaultSetRequest, reply: @escaping (VaultReply) -> Void) {

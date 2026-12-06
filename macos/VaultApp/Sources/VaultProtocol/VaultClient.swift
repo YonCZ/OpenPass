@@ -90,17 +90,22 @@ public final class XPCVaultClient: VaultRemote, VaultNativeRemote, @unchecked Se
     }
 
     public func set(project: String, key: String, value: Data) -> VaultReply {
+        let grantRequest = VaultKeyRequest(project: project, key: key)
         let request = VaultSetRequest(project: project, key: key, kind: .apiKey, value: value)
-        return perform { proxy, complete in
-            (proxy as? any VaultCLIServiceProtocol)?.set(request, reply: complete)
-        } ?? VaultReply(status: .unavailable)
+        return performWithGrant(grantRequest) {
+            perform { proxy, complete in
+                (proxy as? any VaultCLIServiceProtocol)?.set(request, reply: complete)
+            } ?? VaultReply(status: .unavailable)
+        }
     }
 
     public func get(project: String, key: String) -> VaultReply {
         let request = VaultKeyRequest(project: project, key: key)
-        return perform { proxy, complete in
-            (proxy as? any VaultCLIServiceProtocol)?.get(request, reply: complete)
-        } ?? VaultReply(status: .unavailable)
+        return performWithGrant(request) {
+            perform { proxy, complete in
+                (proxy as? any VaultCLIServiceProtocol)?.get(request, reply: complete)
+            } ?? VaultReply(status: .unavailable)
+        }
     }
 
     public func list(project: String) -> VaultReply {
@@ -112,9 +117,11 @@ public final class XPCVaultClient: VaultRemote, VaultNativeRemote, @unchecked Se
 
     public func remove(project: String, key: String) -> VaultReply {
         let request = VaultKeyRequest(project: project, key: key)
-        return perform { proxy, complete in
-            (proxy as? any VaultCLIServiceProtocol)?.remove(request, reply: complete)
-        } ?? VaultReply(status: .unavailable)
+        return performWithGrant(request) {
+            perform { proxy, complete in
+                (proxy as? any VaultCLIServiceProtocol)?.remove(request, reply: complete)
+            } ?? VaultReply(status: .unavailable)
+        }
     }
 
     public func agent(
@@ -146,6 +153,19 @@ public final class XPCVaultClient: VaultRemote, VaultNativeRemote, @unchecked Se
         return perform { proxy, complete in
             (proxy as? any VaultNativeServiceProtocol)?.selectedLogin(request, reply: complete)
         } ?? VaultSelectedLoginReply(status: .unavailable)
+    }
+
+    private func performWithGrant(
+        _ request: VaultKeyRequest,
+        operation: () -> VaultReply
+    ) -> VaultReply {
+        let first = operation()
+        guard role == .cli, first.status == .denied || first.status == .grantExpired else { return first }
+        let grant = perform { proxy, complete in
+            (proxy as? any VaultCLIServiceProtocol)?.requestGrant(request, reply: complete)
+        } ?? VaultReply(status: .unavailable)
+        guard grant.status == .ok else { return grant }
+        return operation()
     }
 
     private func perform<T>(

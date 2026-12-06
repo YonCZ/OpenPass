@@ -782,6 +782,7 @@ public final class VaultSelectedLoginReply: NSObject, NSSecureCoding, @unchecked
 public protocol VaultCLIServiceProtocol {
     func status(reply: @escaping (VaultReply) -> Void)
     func lock(reply: @escaping (VaultReply) -> Void)
+    func requestGrant(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void)
     func set(_ request: VaultSetRequest, reply: @escaping (VaultReply) -> Void)
     func get(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void)
     func list(_ request: VaultProjectRequest, reply: @escaping (VaultReply) -> Void)
@@ -826,6 +827,7 @@ public enum VaultWireInterface {
         for selector in [
             #selector(VaultCLIServiceProtocol.status(reply:)),
             #selector(VaultCLIServiceProtocol.lock(reply:)),
+            #selector(VaultCLIServiceProtocol.requestGrant(_:reply:)),
             #selector(VaultCLIServiceProtocol.set(_:reply:)),
             #selector(VaultCLIServiceProtocol.get(_:reply:)),
             #selector(VaultCLIServiceProtocol.list(_:reply:)),
@@ -840,6 +842,7 @@ public enum VaultWireInterface {
             ofReply: false
         )
         for selector in [
+            #selector(VaultCLIServiceProtocol.requestGrant(_:reply:)),
             #selector(VaultCLIServiceProtocol.get(_:reply:)),
             #selector(VaultCLIServiceProtocol.remove(_:reply:))
         ] {

@@ -378,6 +378,25 @@ func grantOwnershipDenialAndExpiryArePerConnection() throws {
 }
 
 @Test
+func ownerPaletteAccessDoesNotUseClientRecordAuthorization() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    let canary = "OPENPASS-PALETTE-FFI-CANARY-2458e0e4"
+    let created = try host.core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: canary)
+    let other = try host.core.createRecord(project: "other", name: "OTHER", kind: .apiKey, value: "other fixture value")
+    host.authorization.defaultDecision = .recordDenied
+    #expect(try host.core.listRecords(project: "acme").isEmpty)
+    let palette = try host.core.paletteMetadata()
+    #expect(Set(palette.map(\.id)) == Set([created.id, other.id]))
+    #expect(!String(reflecting: palette).contains(canary))
+    var secret = ""
+    try host.core.withPaletteSecret(id: created.id) { bytes in
+        secret = String(decoding: bytes, as: UTF8.self)
+    }
+    #expect(secret == canary)
+}
+
+@Test
 func staleDeniedAndFailedCallbacksPreserveRecordRevision() throws {
     let host = try FixtureHost()
     try host.createVault()

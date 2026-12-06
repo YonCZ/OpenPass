@@ -1,6 +1,6 @@
 # macOS XPC transport and vault CLI
 
-`macos/VaultApp` adds transport and broker plumbing around the existing `VaultCoreFFI` package. It does not add a production key provider, signed application, menu UI, Touch ID flow, or hardware cryptography. The broker starts locked until a future signed host loads a vault through `SerializedVault.load`. `vault init` reports that no production provider is configured.
+`macos/VaultApp` adds transport, broker plumbing, and a development menu app around the existing `VaultCoreFFI` package. It does not add a production key provider, signed application bundle, Touch ID unlock flow, or hardware cryptography. The broker starts locked until a signed host loads a vault through `SerializedVault.load`. `vault init` reports that no production provider is configured. [MACOS_MENU_APP.md](MACOS_MENU_APP.md) documents the menu app and its release requirements.
 
 ## Build and test
 
@@ -13,6 +13,7 @@ swift test --package-path macos/VaultApp --arch arm64
 swift build --package-path macos/VaultApp --arch arm64 --product vault
 swift build --package-path macos/VaultApp --arch arm64 --product VaultMCP
 swift build --package-path macos/VaultApp --arch arm64 --product VaultNativeHost
+swift build --package-path macos/VaultApp --arch arm64 --product OpenPass
 ```
 
 Those commands use `target/debug/libopenpass_core.a`. Run the isolated fixture suite separately:
@@ -26,7 +27,7 @@ OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a"
 Unset `OPENPASS_FFI_FIXTURE_ARCHIVE` and repeat the production builds afterward. The fixture echo test skips in the production suite, and all other tests run without network access. The following check prints nothing when the final products are clean:
 
 ```sh
-for product in vault VaultMCP VaultNativeHost; do
+for product in vault VaultMCP VaultNativeHost OpenPass; do
   if nm -gU "macos/VaultApp/.build/arm64-apple-macosx/debug/$product" | grep 'op_core_test_'; then
     exit 1
   fi
@@ -39,6 +40,7 @@ The executable is produced at:
 macos/VaultApp/.build/arm64-apple-macosx/debug/vault
 macos/VaultApp/.build/arm64-apple-macosx/debug/VaultMCP
 macos/VaultApp/.build/arm64-apple-macosx/debug/VaultNativeHost
+macos/VaultApp/.build/arm64-apple-macosx/debug/OpenPass
 ```
 
 `VaultProtocolTests` exercise secure coding, interface class allowlists, invalid enums, invalid UTF-8, class substitution, size limits and persistent-client ownership. `VaultBrokerCoreTests` use an authorization-aware serving double and real `VaultCore` instances with test providers. They cover grants, reconnects, authorization scoping, native tickets, agent execution, retained-recipient commit and merge, durable failures and repeated dedicated-thread core lifecycles. `VaultCLITests` use pipes and pseudo-terminals; they require no interactive prompt. `VaultMCPTests` use an in-memory client double and offline JSON frames. `VaultNativeHostTests` use in-memory frames and a native-client double. Only the echo-transport test requires the explicitly selected fixture archive; the production suites use `UreqTransport` and never call `api.github.com`.
@@ -51,7 +53,7 @@ The Mach services are `com.openpass.broker.cli`, `com.openpass.broker.mcp`, and 
 
 | Role | Methods | Successful reply payload |
 | :--- | :--- | :--- |
-| CLI | `status`, `lock`, `set`, `get`, `list`, `remove` | Status, typed UUID and revision, secret bytes, or immutable project metadata without values |
+| CLI | `status`, `lock`, `requestGrant`, `set`, `get`, `list`, `remove` | Status, grant decision, typed UUID and revision, secret bytes, or immutable project metadata without values |
 | MCP | `status`, `lock`, `agent` | Status or HTTP `uint16` status and sanitized body |
 | Native | `candidates`, `selectedLogin` | Tickets, IDs, names, usernames, or one selected password |
 
@@ -63,7 +65,7 @@ Both connection ends use `VaultWireInterface.make()`. It names each request, rep
 
 After loading its serving instance, the trusted host can call `SerializedVault.configureAgentAudit(url:)` once, then `SerializedVault.configureGitHub`. These calls never appear in an XPC protocol. Every service gateway and unknown-service rejection shares the configured in-memory or persistent chain. Persistent setup creates owner-only missing directories and files on Unix, verifies existing hashes on reload and preserves sequence continuity. Sink readiness and capacity checks precede authorization and transport. XPC clients cannot register services, select audit paths or read audit events. Execution enters the Rust `AgentGateway` through the existing `BrokerAuthorization` callback under the current connection session. [AGENT_HTTP.md](AGENT_HTTP.md) lists the six current operations and response rules.
 
-`XPCVaultClient` owns one lazily created Mach connection. CLI and MCP calls use the same connection until `close()`, which invalidates it and prevents reuse. The client performs no automatic reconnection that could inherit or recreate session grants.
+`XPCVaultClient` owns one lazily created Mach connection. CLI and MCP calls use the same connection until `close()`, which invalidates it and prevents reuse. The client performs no automatic reconnection that could inherit or recreate session grants. A denied CLI `get`, `set`, or `remove` makes one `requestGrant` call and redoes the operation only after approval. It retains the original `set` value in the client, outside pending UI state. MCP and native-host calls do not request interactive grants.
 
 ## Admission and grants
 
@@ -71,11 +73,15 @@ After loading its serving instance, the trusted host can call `SerializedVault.c
 
 Each accepted connection creates a new session. Grants belong to the broker's `ConnectionGrantStore`, match one exact project/key pair, and expire at the injected clock's `expiry` boundary when `now >= expiry`. List returns only individually granted records. Interruption and invalidation deactivate the session and erase its grants. A restored old connection remains denied, and a new connection never inherits grants from an earlier session or process.
 
+CLI `requestGrant` sends only a project and key. The broker derives role and session, selects bounded grant durations, and creates a nonce-bound immutable request with a 60-second approval deadline and vault epoch. Approval rechecks every field, session activity, deadline, ready state, epoch, and duration arithmetic on the core executor before grant insertion. Denial, dismissal, replacement, disconnect, sleep, lock, and reload invalidate the prompt and complete its XPC reply once. Views cannot call the grant store.
+
 One `SerializedVault` owns the serving instance on a dedicated `Thread` with a condition-variable executor. Core construction, use, reload, close and executor shutdown stay on that thread; a serial dispatch queue is not sufficient because it can move work between threads. The executor runs synchronous operations and drains queued work during shutdown. It installs the active session in the shared authorization callback with deferred cleanup for every operation return. Successful mutations seal for all retained recipients, preflight revision floors, and write durably before the Keychain commit. Remote merge uses the same order and adopts staged records only after that commit. A seal, write, discard, or post-write commit failure during a local mutation or merge closes the serving instance and leaves the broker in `reloadRequired`. A merge disk failure advances no floor and adopts no records. A post-write Keychain failure can leave disk newer than the local floor, so reload opens the durable envelope to converge.
+
+`SerializedVault.paletteMetadata` and `withPaletteSecret` use owner-specific authorization scope with deferred cleanup on the same executor. The palette reads all live record metadata and borrows one value by UUID without creating client grants. Neither method appears on an XPC protocol. Clipboard write and conditional clearing are documented in [MACOS_MENU_APP.md](MACOS_MENU_APP.md).
 
 `SerializedVault.merge` accepts an encrypted envelope and the expected vault UUID from the future sync host. It is not an XPC client method and does not provide network transport, peer discovery or automatic sync.
 
-The public UI grant, export and pairing entry points return `uiUnavailable`. Tests inject grants directly into the broker store; this is not a hidden UI approval mechanism.
+Export and pairing entry points return `uiUnavailable`. `FreshAuthenticator` supplies a new zero-reuse `LAContext` for each future metadata proof, but no export or pairing operation consumes that proof. Tests inject grants through the internal broker store independently of UI approval.
 
 ## Stdio MCP server
 
@@ -107,4 +113,4 @@ Piped stdin is read to EOF with a 4 MiB bound and is preserved byte-for-byte, in
 
 SwiftPM tests verify configuration order with a fake connection. They do not prove code-signing evaluation, signed-client admission, entitlements, Touch ID behavior or hardware isolation. The local CLI and test binaries are unsigned development artifacts and must not be treated as successful authentication probes.
 
-A production integration still needs an Xcode application, signed CLI/MCP/native-host helpers with one Team ID and hardened runtime, a registered Mach service, real provider callbacks, atomic encrypted-file persistence, and a host composition root that loads `CoreVaultServing`. GUI grant minting, fresh-auth export and pairing, lifecycle locking, provisioning profiles and Data Protection Keychain entitlements remain open. Device add and remove commands, `vault.lock`, Syncthing service discovery and sync transport remain absent. Until that host exists, the CLI has no production broker to contact and `init` remains explicitly unavailable.
+A production integration still needs an Xcode application, signed CLI/MCP/native-host helpers with one Team ID and hardened runtime, registered Mach services, real provider callbacks, atomic encrypted-file persistence, and a host composition root that loads `CoreVaultServing`. Fresh-auth export and pairing, provisioning profiles, Data Protection Keychain entitlements, and verification of the lifecycle controller on macOS remain open. Device add and remove commands, `vault.lock`, Syncthing service discovery and sync transport remain absent. Until that host exists, the CLI has no production broker to contact and `init` remains explicitly unavailable.
