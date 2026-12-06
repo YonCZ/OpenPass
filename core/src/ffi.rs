@@ -2106,14 +2106,18 @@ pub unsafe extern "C" fn op_agent_request_plan_free(plan: *mut OpAgentRequestPla
             unsafe { op_buffer_free(buffer) };
         }
         if !owned.records.is_null() {
-            let records = unsafe {
-                Vec::from_raw_parts(owned.records, owned.record_count, owned.record_count)
-            };
-            for mut record in records {
+            for index in 0..owned.record_count {
+                let record = unsafe { owned.records.add(index) };
                 unsafe {
-                    op_buffer_free(&mut record.project);
-                    op_buffer_free(&mut record.record);
+                    op_buffer_free(&mut (*record).project);
+                    op_buffer_free(&mut (*record).record);
                 }
+            }
+            unsafe {
+                drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+                    owned.records,
+                    owned.record_count,
+                )));
             }
         }
     }));
@@ -2217,7 +2221,8 @@ mod tests {
     use super::*;
 
     fn with_excess_capacity<T>(items: impl IntoIterator<Item = T>) -> Vec<T> {
-        let mut values = Vec::with_capacity(128);
+        let items = items.into_iter();
+        let mut values = Vec::with_capacity(items.size_hint().0 + 8);
         values.extend(items);
         assert!(values.capacity() > values.len());
         values
@@ -2261,6 +2266,56 @@ mod tests {
         assert_eq!(response.status, 0);
         assert!(response.body.data.is_null());
         assert_eq!(response.body.length, 0);
+    }
+
+    #[test]
+    fn agent_request_plan_destructor_accepts_excess_capacity_and_nested_buffers() {
+        let (records, record_count) = into_raw_slice(with_excess_capacity([
+            OpAgentRecordBinding {
+                project: excess_buffer("acme"),
+                record: excess_buffer("SUPABASE_KEY"),
+            },
+            OpAgentRecordBinding {
+                project: excess_buffer("acme"),
+                record: excess_buffer("SUPABASE_URL"),
+            },
+        ]));
+        let mut plan = OpAgentRequestPlan {
+            service: excess_buffer("supabase.acme"),
+            operation: excess_buffer("rest.read"),
+            origin: excess_buffer("https://abcdefghijklmnopqrst.supabase.co"),
+            target: excess_buffer("/rest/v1/people?limit=100"),
+            method: excess_buffer("GET"),
+            records,
+            record_count,
+            headers_digest: [1; 32],
+            body_digest: [2; 32],
+            request_digest: [3; 32],
+        };
+        assert_eq!(plan.record_count, 2);
+        unsafe { op_agent_request_plan_free(&mut plan) };
+        for buffer in [
+            &plan.service,
+            &plan.operation,
+            &plan.origin,
+            &plan.target,
+            &plan.method,
+        ] {
+            assert!(buffer.data.is_null());
+            assert_eq!(buffer.length, 0);
+        }
+        assert!(plan.records.is_null());
+        assert_eq!(plan.record_count, 0);
+        assert_eq!(plan.headers_digest, [0; 32]);
+        assert_eq!(plan.body_digest, [0; 32]);
+        assert_eq!(plan.request_digest, [0; 32]);
+
+        let mut empty = OpAgentRequestPlan::empty();
+        unsafe {
+            op_agent_request_plan_free(&mut empty);
+            op_agent_request_plan_free(&mut empty);
+            op_agent_request_plan_free(ptr::null_mut());
+        }
     }
 
     #[test]
