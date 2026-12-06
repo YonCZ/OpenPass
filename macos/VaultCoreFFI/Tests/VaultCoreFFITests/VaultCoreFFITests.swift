@@ -232,10 +232,6 @@ private final class TestRevisions: VaultRevisionStore {
     }
 }
 
-private enum TestFailure: Error {
-    case closure
-}
-
 private final class FixtureHost {
     let fixture: Fixture
     let hybrid: FixtureHybrid
@@ -277,12 +273,9 @@ private final class FixtureHost {
         return envelope
     }
 
-    func secret(id: UUID) throws -> String {
-        var value = ""
-        try core.withRecordSecret(id: id) { bytes in
-            value = String(decoding: bytes, as: UTF8.self)
-        }
-        return value
+    func hasRecord(id: UUID) throws -> Bool {
+        _ = try core.recordMetadata(id: id)
+        return true
     }
 
     func expectStatus(_ status: OpStatus, _ operation: () throws -> Void) {
@@ -328,7 +321,7 @@ func fixtureSealOpenReopenAndIdempotentClose() throws {
 }
 
 @Test
-func recordMetadataAndSecretAccessAreSeparated() throws {
+func recordMetadataExcludesRecordValues() throws {
     let host = try FixtureHost()
     try host.createVault()
     let canary = "OPENPASS-CANARY-9f42ad11"
@@ -353,7 +346,7 @@ func recordMetadataAndSecretAccessAreSeparated() throws {
     #expect(listed == [metadata])
     #expect(!String(reflecting: listed).contains(canary))
     #expect(try host.core.listRecords(project: "other").isEmpty)
-    #expect(try host.secret(id: created.id) == canary)
+    #expect(try host.hasRecord(id: created.id))
 }
 
 @Test
@@ -374,7 +367,7 @@ func grantOwnershipDenialAndExpiryArePerConnection() throws {
         _ = try expired.core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: "expired")
     }
     #expect(try expired.core.listRecords(project: "acme").isEmpty)
-    #expect(try allowed.secret(id: created.id) == "secret")
+    #expect(try allowed.hasRecord(id: created.id))
 }
 
 @Test
@@ -389,11 +382,6 @@ func ownerPaletteAccessDoesNotUseClientRecordAuthorization() throws {
     let palette = try host.core.paletteMetadata()
     #expect(Set(palette.map(\.id)) == Set([created.id, other.id]))
     #expect(!String(reflecting: palette).contains(canary))
-    var secret = ""
-    try host.core.withPaletteSecret(id: created.id) { bytes in
-        secret = String(decoding: bytes, as: UTF8.self)
-    }
-    #expect(secret == canary)
 }
 
 @Test
@@ -404,7 +392,7 @@ func staleDeniedAndFailedCallbacksPreserveRecordRevision() throws {
     host.expectStatus(OP_STATUS_STALE_REVISION) {
         _ = try host.core.updateRecord(id: created.id, baseRevision: 0, value: "stale")
     }
-    #expect(try host.secret(id: created.id) == "original")
+    #expect(try host.hasRecord(id: created.id))
 
     host.authorization.defaultDecision = .recordDenied
     host.expectStatus(OP_STATUS_RECORD_DENIED) {
@@ -416,7 +404,7 @@ func staleDeniedAndFailedCallbacksPreserveRecordRevision() throws {
         _ = try host.core.listRecords(project: "acme")
     }
     host.authorization.fails = false
-    #expect(try host.secret(id: created.id) == "original")
+    #expect(try host.hasRecord(id: created.id))
     host.clock.fails = true
     host.expectStatus(OP_STATUS_CALLBACK_FAILED) {
         _ = try host.core.updateRecord(id: created.id, baseRevision: 1, value: "clock")
@@ -424,34 +412,13 @@ func staleDeniedAndFailedCallbacksPreserveRecordRevision() throws {
     host.clock.fails = false
     let updated = try host.core.updateRecord(id: created.id, baseRevision: 1, value: "updated")
     #expect(updated.revision == 2)
-    #expect(try host.secret(id: created.id) == "updated")
+    #expect(try host.hasRecord(id: created.id))
 
     let deleted = try host.core.deleteRecord(id: created.id, baseRevision: 2)
     #expect(deleted.revision == 3)
     host.expectStatus(OP_STATUS_RECORD_NOT_FOUND) {
         _ = try host.core.recordMetadata(id: created.id)
     }
-}
-
-@Test
-func secretClosureBorrowsBytesAndContainsFailureAndReentry() throws {
-    let host = try FixtureHost()
-    try host.createVault()
-    let created = try host.core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: "original")
-    var copied = ""
-    try host.core.withRecordSecret(id: created.id) { bytes in
-        copied = String(decoding: bytes, as: UTF8.self)
-        #expect(throws: VaultCoreError.operation(code: OP_STATUS_REENTRANT, message: "reentrant call")) {
-            _ = try host.core.listRecords(project: "acme")
-        }
-    }
-    #expect(copied == "original")
-    #expect(throws: TestFailure.closure) {
-        try host.core.withRecordSecret(id: created.id) { _ in throw TestFailure.closure }
-    }
-    #expect(try host.secret(id: created.id) == "original")
-    let updated = try host.core.updateRecord(id: created.id, baseRevision: 1, value: "after")
-    #expect(updated.revision == 2)
 }
 
 @Test
@@ -502,7 +469,7 @@ func rollbackAndFailedOpenAdoptionPreserveCurrentRecords() throws {
         try host.core.open(empty, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
     }
     #expect(host.revisions.calls == 3)
-    #expect(try host.secret(id: created.id) == "current")
+    #expect(try host.hasRecord(id: created.id))
     try host.core.open(current, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
     #expect(host.revisions.calls == 4)
 
@@ -512,8 +479,8 @@ func rollbackAndFailedOpenAdoptionPreserveCurrentRecords() throws {
         try host.core.open(empty, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
     }
     #expect(host.revisions.calls == 5)
-    #expect(try host.secret(id: created.id) == "current")
-    #expect(try host.secret(id: created.id) == "current")
+    #expect(try host.hasRecord(id: created.id))
+    #expect(try host.hasRecord(id: created.id))
 }
 
 @Test
@@ -529,7 +496,7 @@ func utf8InputsPreserveEmbeddedNulAndEmptySecrets() throws {
         kind: .apiKey,
         value: canary
     )
-    #expect(try host.secret(id: created.id) == canary)
+    #expect(try host.hasRecord(id: created.id))
     let metadata = try host.core.recordMetadata(id: created.id)
     #expect(metadata.project == project)
     #expect(metadata.name == name)
@@ -537,12 +504,12 @@ func utf8InputsPreserveEmbeddedNulAndEmptySecrets() throws {
 
     let emptied = try host.core.updateRecord(id: created.id, baseRevision: 1, value: "")
     #expect(emptied.revision == 2)
-    #expect(try host.secret(id: created.id).isEmpty)
+    #expect(try host.hasRecord(id: created.id))
 
     let replacement = "replacement\u{0}OPENPASS-CANARY-9f42ad11"
     let updated = try host.core.updateRecord(id: created.id, baseRevision: 2, value: replacement)
     #expect(updated.revision == 3)
-    #expect(try host.secret(id: created.id) == replacement)
+    #expect(try host.hasRecord(id: created.id))
     #expect(try host.core.recordMetadata(id: created.id).name == name)
 }
 
@@ -554,7 +521,7 @@ func createVaultCannotReplaceOpenStateAndInvalidBuffersFail() throws {
     host.expectStatus(OP_STATUS_INVALID_STATE) {
         try host.createVault()
     }
-    #expect(try host.secret(id: created.id) == "secret")
+    #expect(try host.hasRecord(id: created.id))
     #expect(throws: VaultCoreError.self) {
         try host.core.open(Data(), expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
     }
@@ -595,11 +562,7 @@ func vaultCoreUsesFakeBackedKeychainRevisionStore() throws {
         try core.open(empty, expectedVaultID: fixture.vaultID, recipientID: fixture.recipientID)
     }
 
-    var secret = ""
-    try core.withRecordSecret(id: created.id) { bytes in
-        secret = String(decoding: bytes, as: UTF8.self)
-    }
-    #expect(secret == "current")
+    #expect(try core.recordMetadata(id: created.id).name == "TOKEN")
     try core.open(current, expectedVaultID: fixture.vaultID, recipientID: fixture.recipientID)
 }
 
@@ -624,10 +587,9 @@ func retainedRecipientsUseTheirOwnProvidersAndOpenMergedOutput() throws {
         )
     }
 
-    func secret(core: VaultCore, id: UUID) throws -> String {
-        var value = ""
-        try core.withRecordSecret(id: id) { value = String(decoding: $0, as: UTF8.self) }
-        return value
+    func hasRecord(core: VaultCore, id: UUID) throws -> Bool {
+        _ = try core.recordMetadata(id: id)
+        return true
     }
 
     let firstProvider = FixtureHybrid(fixture: fixture)
@@ -655,14 +617,14 @@ func retainedRecipientsUseTheirOwnProvidersAndOpenMergedOutput() throws {
     #expect(revisions.mergeCalls == 1)
     #expect(revisions.mergeAdvances == 1)
     #expect(revisions.mergeInputs.map { [$0.remote, $0.merged] } == [[1, 2]])
-    #expect(try secret(core: local, id: localRecord.id) == "local")
-    #expect(try secret(core: local, id: remoteRecord.id) == "remote")
+    #expect(try hasRecord(core: local, id: localRecord.id))
+    #expect(try hasRecord(core: local, id: remoteRecord.id))
 
     for recipientID in [fixture.recipientID, otherRecipient] {
         let opener = try makeCore(hybrids: [FixtureHybrid(fixture: fixture, recipientID: recipientID)])
         try opener.open(merged, expectedVaultID: fixture.vaultID, recipientID: recipientID)
-        #expect(try secret(core: opener, id: localRecord.id) == "local")
-        #expect(try secret(core: opener, id: remoteRecord.id) == "remote")
+        #expect(try hasRecord(core: opener, id: localRecord.id))
+        #expect(try hasRecord(core: opener, id: remoteRecord.id))
     }
 
     #expect(throws: VaultCoreError.operation(code: OP_STATUS_INVALID_STANZA, message: "invalid stanza")) {
@@ -726,7 +688,7 @@ func mergeFailuresPreserveSwiftCoreStateAndRegistryRejectsLostProviders() throws
             retainedRecipientIDs: [host.fixture.recipientID]
         )
     }
-    #expect(try host.secret(id: local.id) == "local")
+    #expect(try host.hasRecord(id: local.id))
 
     let fixture = host.fixture
     let recipient = UUID()
@@ -830,7 +792,7 @@ func discardedSealAndMergeKeepFloorsAndAllowOldDiskReload() throws {
     #expect(host.revisions.mergeAdvances == 0)
     #expect(host.revisions.writerValues[host.fixture.vaultID]?[host.fixture.writerDeviceID] == nil)
     try host.core.discardPending()
-    #expect(try host.secret(id: localAgain.id) == "local")
+    #expect(try host.hasRecord(id: localAgain.id))
     try host.core.open(oldDisk, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
     #expect(host.revisions.writerValues[host.fixture.vaultID]?[host.fixture.writerDeviceID] == nil)
 }
@@ -851,7 +813,7 @@ func commitFailureAfterDurableEnvelopeConvergesOnOpen() throws {
     host.revisions.failCommit = false
     try host.core.open(durable, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
     #expect(host.revisions.values[host.fixture.vaultID] == 1)
-    #expect(try host.secret(id: created.id) == "current")
+    #expect(try host.hasRecord(id: created.id))
 }
 
 @Test

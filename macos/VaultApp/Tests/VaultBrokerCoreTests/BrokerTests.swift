@@ -295,42 +295,6 @@ private final class MockVault: VaultServing {
         }
     }
 
-    func browserCandidates(origin: String) throws -> VaultBrowserCandidateSet {
-        let candidates = records.compactMap { record -> VaultCoreFFI.VaultBrowserCandidate? in
-            guard record.metadata.kind == .login,
-                  let url = record.metadata.url,
-                  url == origin || url == origin + "/login",
-                  (try? authorization.authorize(
-                      project: record.metadata.project,
-                      name: record.metadata.name,
-                      now: clock.value
-                  )) == .allowed else { return nil }
-            return VaultBrowserCandidate(
-                id: record.metadata.id,
-                name: record.metadata.name,
-                username: record.metadata.username ?? ""
-            )
-        }
-        return VaultBrowserCandidateSet(origin: origin, candidates: candidates)
-    }
-
-    func withSelectedLogin(
-        id: UUID,
-        candidateIDs: Set<UUID>,
-        origin: String,
-        _ body: (UnsafeRawBufferPointer) throws -> Void
-    ) throws {
-        guard candidateIDs.contains(id),
-              let record = records.first(where: { $0.metadata.id == id }),
-              record.metadata.kind == .login,
-              let url = record.metadata.url,
-              url == origin || url == origin + "/login" else {
-            throw VaultCoreError.operation(code: 21, message: "denied")
-        }
-        try require(project: record.metadata.project, key: record.metadata.name)
-        try withRecordSecret(id: id, body)
-    }
-
     func installLogin(
         id: UUID,
         project: String,
@@ -352,20 +316,6 @@ private final class MockVault: VaultServing {
             ),
             value: value
         ))
-    }
-
-    func withRecordSecret(id: UUID, _ body: (UnsafeRawBufferPointer) throws -> Void) throws {
-        guard let record = records.first(where: { $0.metadata.id == id }) else {
-            throw VaultCoreError.operation(code: 22, message: "not found")
-        }
-        try require(project: record.metadata.project, key: record.metadata.name)
-        try Array(record.value.utf8).withUnsafeBytes { bytes in
-            try body(bytes)
-        }
-    }
-
-    func withPaletteSecret(id: UUID, _ body: (UnsafeRawBufferPointer) throws -> Void) throws {
-        try withRecordSecret(id: id, body)
     }
 
     func commit() throws {
@@ -482,12 +432,12 @@ private func set(
     }
 }
 
-private func get(
+private func removeRecord(
     _ service: VaultConnection,
     project: String = "acme",
     key: String = "TOKEN"
 ) -> VaultReply {
-    response { service.get(VaultKeyRequest(project: project, key: key), reply: $0) }
+    response { service.remove(VaultKeyRequest(project: project, key: key), reply: $0) }
 }
 
 @Test
@@ -497,17 +447,15 @@ func grantsAreExactAndNeverCrossConnections() throws {
     let (second, secondSession) = fixture.connection()
     fixture.grant(firstSession)
     fixture.grant(secondSession, key: "OTHER")
-    #expect(set(first, "first").status == .ok)
-    #expect(get(first).secret == Data("first".utf8))
-    #expect(get(second).status == .denied)
-    #expect(get(second, key: "OTHER").status == .notFound)
-    #expect(get(first, key: "OTHER").status == .denied)
-    #expect(get(first, project: "other").status == .denied)
-    #expect(set(second, "other", key: "OTHER").status == .ok)
-    let firstList = response { first.list(VaultProjectRequest(project: "acme"), reply: $0) }
-    let secondList = response { second.list(VaultProjectRequest(project: "acme"), reply: $0) }
-    #expect(firstList.metadata.map(\.key) == ["TOKEN"])
-    #expect(secondList.metadata.map(\.key) == ["OTHER"])
+    #expect(set(first, "first").mutation?.revision == 1)
+    #expect(removeRecord(first).mutation?.revision == 2)
+    #expect(removeRecord(second).status == .denied)
+    #expect(removeRecord(second, key: "OTHER").status == .notFound)
+    #expect(removeRecord(first, key: "OTHER").status == .denied)
+    #expect(removeRecord(first, project: "other").status == .denied)
+    #expect(set(second, "other", key: "OTHER").mutation?.revision == 3)
+    #expect(removeRecord(second, key: "OTHER").mutation?.revision == 4)
+    #expect(set(first, "updated").mutation?.revision == 5)
     #expect(fixture.loads == 1)
 }
 
@@ -516,18 +464,18 @@ func expiryRevocationLockAndReconnectDenyGrants() throws {
     let fixture = try BrokerFixture()
     let (service, session) = fixture.connection()
     fixture.grant(session, expiry: 100)
-    #expect(get(service).status == .grantExpired)
+    #expect(removeRecord(service).status == .grantExpired)
     fixture.clock.value = 99
-    #expect(get(service).status == .notFound)
+    #expect(removeRecord(service).status == .notFound)
     fixture.broker.grants.revoke(session: session.id, project: "acme", key: "TOKEN")
-    #expect(get(service).status == .denied)
+    #expect(removeRecord(service).status == .denied)
 
     fixture.grant(session)
     _ = response { service.lock(reply: $0) }
     fixture.clock.value = 100
-    #expect(get(service).status == .locked)
+    #expect(removeRecord(service).status == .locked)
     try fixture.load()
-    #expect(get(service).status == .denied)
+    #expect(removeRecord(service).status == .denied)
 
     let identities = try XPCClientIdentity(
         teamID: "ABCDE12345",
@@ -539,14 +487,14 @@ func expiryRevocationLockAndReconnectDenyGrants() throws {
     let oldSession = admission.accept(old)
     fixture.grant(oldSession)
     let oldService = old.exportedObject as! VaultConnection
-    #expect(get(oldService).status == .notFound)
+    #expect(removeRecord(oldService).status == .notFound)
     old.interruptionHandler?()
-    #expect(get(oldService).status == .denied)
+    #expect(removeRecord(oldService).status == .denied)
 
     let reconnected = FakeConnection()
     _ = admission.accept(reconnected)
     let newService = reconnected.exportedObject as! VaultConnection
-    #expect(get(newService).status == .denied)
+    #expect(removeRecord(newService).status == .denied)
 }
 
 @Test
@@ -573,8 +521,7 @@ func rolesExposeOnlyAssignedMethodsAndExactSigningRequirements() throws {
     let fixture = try BrokerFixture()
     for (role, bundleID) in [
         (VaultConnectionRole.cli, "com.openpass.vault"),
-        (.mcp, "com.openpass.mcp"),
-        (.native, "com.openpass.native")
+        (.mcp, "com.openpass.mcp")
     ] {
         let identity = try XPCClientIdentity(teamID: "ABCDE12345", bundleID: bundleID, role: role)
         #expect(identity.requirement == "anchor apple generic and certificate leaf[subject.OU] = \"ABCDE12345\" and identifier \"\(bundleID)\"")
@@ -590,121 +537,18 @@ func rolesExposeOnlyAssignedMethodsAndExactSigningRequirements() throws {
 
     let (cli, cliSession) = fixture.broker.makeConnection(role: .cli)
     fixture.grant(cliSession)
-    let (native, nativeSession) = fixture.broker.makeConnection(role: .native)
-    fixture.grant(nativeSession)
-    #expect(get(native).status == .denied)
-    #expect(response {
-        native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0)
-    }.status == .ok)
-    #expect(response {
-        cli.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0)
-    }.status == .denied)
-    #expect(response { native.status(reply: $0) }.status == .denied)
-    #expect(response {
-        native.requestGrant(VaultKeyRequest(project: "acme", key: "TOKEN"), reply: $0)
-    }.status == .uiUnavailable)
     let mcp = fixture.broker.makeConnection(role: .mcp).0
+    #expect(removeRecord(mcp).status == .denied)
     #expect(response {
         mcp.requestGrant(VaultKeyRequest(project: "acme", key: "TOKEN"), reply: $0)
     }.status == .uiUnavailable)
     #expect(fixture.broker.approvals.pendingRequest == nil)
     let agent = VaultAgentRequest(service: "github", operation: "issues.list")
     #expect(response { cli.agent(agent, reply: $0) }.status == .denied)
-    #expect(response { native.agent(agent, reply: $0) }.status == .denied)
-}
-
-@Test
-func nativeSelectionTicketsAreSingleUseBoundAndRedacted() throws {
-    let fixture = try BrokerFixture()
-    let id = UUID()
-    let otherID = UUID()
-    let canary = "OPENPASS-BROWSER-CANARY-f54d2891"
-    fixture.core.installLogin(
-        id: id,
-        project: "acme",
-        name: "TOKEN",
-        username: "developer@example.test",
-        url: "https://example.com/login",
-        value: canary
-    )
-    let (native, session) = fixture.broker.makeConnection(role: .native)
-    fixture.grant(session)
-
-    let first = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
-    #expect(first.status == .ok)
-    #expect(first.candidates.count == 1)
-    #expect(first.candidates[0].id == id)
-    #expect(first.candidates[0].name == "TOKEN")
-    #expect(first.candidates[0].username == "developer@example.test")
-    #expect(!String(reflecting: first).contains(canary))
-    let ticket = first.candidates[0].ticket
-
-    let unlisted = response {
-        native.selectedLogin(VaultSelectionRequest(ticket: ticket, id: otherID), reply: $0)
-    }
-    #expect(unlisted.status == .denied)
-    #expect(unlisted.password == nil)
-    #expect(response {
-        native.selectedLogin(VaultSelectionRequest(ticket: ticket, id: id), reply: $0)
-    }.status == .denied)
-
-    let second = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
-    let secondTicket = second.candidates[0].ticket
-    let selected = response {
-        native.selectedLogin(VaultSelectionRequest(ticket: secondTicket, id: id), reply: $0)
-    }
-    #expect(selected.status == .ok)
-    #expect(selected.password == Data(canary.utf8))
-    #expect(response {
-        native.selectedLogin(VaultSelectionRequest(ticket: secondTicket, id: id), reply: $0)
-    }.status == .denied)
-
-    let expiring = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
-    let expiringTicket = expiring.candidates[0].ticket
-    fixture.clock.value = 160
-    #expect(response {
-        native.selectedLogin(VaultSelectionRequest(ticket: expiringTicket, id: id), reply: $0)
-    }.status == .denied)
-
-    fixture.clock.value = 100
-    let crossSession = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
-    let (_, otherSession) = fixture.broker.makeConnection(role: .native)
-    fixture.grant(otherSession)
-    #expect(otherSession.consume(
-        ticket: crossSession.candidates[0].ticket,
-        id: id,
-        now: 100
-    ) == nil)
-    #expect(session.consume(ticket: UUID(), id: id, now: 100) == nil)
-}
-
-@Test
-func nativeTicketsClearOnRenewalInterruptionAndRoleBoundaries() throws {
-    let fixture = try BrokerFixture()
-    let id = UUID()
-    fixture.core.installLogin(
-        id: id,
-        project: "acme",
-        name: "TOKEN",
-        username: "developer@example.test",
-        url: "https://example.com",
-        value: "fixture-not-a-real-password"
-    )
-    let identity = try XPCClientIdentity(teamID: "ABCDE12345", bundleID: "com.openpass.native", role: .native)
-    let connection = FakeConnection()
-    let session = ConnectionAdmission(identity: identity, broker: fixture.broker).accept(connection)
-    let native = connection.exportedObject as! VaultConnection
-    fixture.grant(session)
-    let first = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
-    let renewed = response { native.candidates(VaultOriginRequest(origin: "https://example.com"), reply: $0) }
-    #expect(response {
-        native.selectedLogin(VaultSelectionRequest(ticket: first.candidates[0].ticket, id: id), reply: $0)
-    }.status == .denied)
-    let ticket = renewed.candidates[0].ticket
-    connection.interruptionHandler?()
-    #expect(response {
-        native.selectedLogin(VaultSelectionRequest(ticket: ticket, id: id), reply: $0)
-    }.status == .denied)
+    #expect(response { mcp.set(
+        VaultSetRequest(project: "acme", key: "TOKEN", kind: .apiKey, value: Data()),
+        reply: $0
+    ) }.status == .denied)
 }
 
 @Test
@@ -720,10 +564,8 @@ func failedSetPreservesRevisionAndSecretCanaryStaysOutOfErrors() throws {
     #expect(failed.mutation == nil)
     #expect(!failed.description.contains(newCanary))
     #expect(!String(reflecting: failed).contains(newCanary))
-    #expect(get(service).secret == Data("original".utf8))
-    #expect(get(service).status == .ok)
-    let listed = response { service.list(VaultProjectRequest(project: "acme"), reply: $0) }
-    #expect(listed.metadata.first?.revision == 1)
+    let palette = fixture.broker.vault.paletteMetadata()
+    #expect(palette.metadata.first?.revision == 1)
 }
 
 @Test
@@ -739,7 +581,7 @@ func durableFailureRequiresReloadAndMalformedRequestsNeverReachCore() throws {
     #expect(!String(reflecting: failed).contains(canary))
     #expect(fixture.core.closed)
     #expect(response { service.status(reply: $0) }.status == .reloadRequired)
-    #expect(get(service).status == .reloadRequired)
+    #expect(removeRecord(service).status == .reloadRequired)
 
     let invalid = VaultSetRequest(project: "acme", key: "TOKEN", kindRaw: 500, value: Data(canary.utf8))
     #expect(response { service.set(invalid, reply: $0) }.status == .invalidRequest)
@@ -907,7 +749,7 @@ func invalidationErasesGrantsAndUIEntryPointsRemainUnavailable() throws {
     fixture.grant(session)
     connection.invalidationHandler?()
     let service = connection.exportedObject as! VaultConnection
-    #expect(get(service).status == .denied)
+    #expect(removeRecord(service).status == .denied)
     #expect(fixture.broker.requestUIExport() == .uiUnavailable)
     #expect(fixture.broker.requestUIPairing() == .uiUnavailable)
 }
@@ -1038,10 +880,10 @@ func approvalMintsOnlyConfirmedSessionFieldAndEpochGrant() throws {
     #expect(replies.map(\.status) == [.ok])
     #expect(fixture.broker.approveGrant(id: request.id, duration: .oneMinute) == .denied)
     #expect(replies.count == 1)
-    #expect(get(service).status == .notFound)
-    #expect(get(other).status == .denied)
+    #expect(removeRecord(service).status == .notFound)
+    #expect(removeRecord(other).status == .denied)
     fixture.clock.value = 160
-    #expect(get(service).status == .grantExpired)
+    #expect(removeRecord(service).status == .grantExpired)
 }
 
 @Test
@@ -1064,7 +906,7 @@ func grantExpiryReplacementDismissalAndDisconnectCompleteExactlyOnce() throws {
     #expect(secondReplies.map(\.status) == [.denied])
     #expect(fixture.broker.approveGrant(id: dismissed.id, duration: .oneMinute) == .denied)
     #expect(secondReplies.count == 1)
-    #expect(get(second, key: "SECOND").status == .denied)
+    #expect(removeRecord(second, key: "SECOND").status == .denied)
 
     first.requestGrant(VaultKeyRequest(project: "acme", key: "FIRST")) { firstReplies.append($0) }
     let disconnected = try #require(fixture.broker.approvals.pendingRequest)
@@ -1084,7 +926,7 @@ func staleDeadlineLockAndReloadCannotAuthorizePrompt() throws {
     fixture.clock.value = expired.deadline
     #expect(fixture.broker.approveGrant(id: expired.id, duration: .oneMinute) == .grantExpired)
     #expect(replies.map(\.status) == [.grantExpired])
-    #expect(get(service).status == .denied)
+    #expect(removeRecord(service).status == .denied)
 
     fixture.clock.value = 100
     service.requestGrant(VaultKeyRequest(project: "acme", key: "TOKEN")) { replies.append($0) }
@@ -1100,19 +942,19 @@ func staleDeadlineLockAndReloadCannotAuthorizePrompt() throws {
     try fixture.load()
     #expect(replies.last?.status == .denied)
     #expect(fixture.broker.approveGrant(id: stale.id, duration: .oneMinute) == .denied)
-    #expect(get(service).status == .denied)
+    #expect(removeRecord(service).status == .denied)
 }
 
 @Test
 func approvalRejectsForgedRoleAndSessionFields() throws {
     let fixture = try BrokerFixture()
     let (_, realSession) = fixture.connection()
-    let (_, otherSession) = fixture.broker.makeConnection(role: .native)
+    let (_, otherSession) = fixture.broker.makeConnection(role: .mcp)
     let snapshot = fixture.broker.vault.snapshot()
     let request = VaultGrantRequest(
         id: UUID(),
         sessionID: otherSession.id,
-        role: .native,
+        role: .mcp,
         project: "acme",
         key: "TOKEN",
         duration: .oneMinute,
@@ -1150,7 +992,7 @@ func approvalRejectsForgedRoleAndSessionFields() throws {
 }
 
 @Test
-func ownerPaletteReadsAllMetadataAndOneSecretWithoutClientGrants() throws {
+func ownerPaletteReadsOnlyMetadataWithoutClientGrants() throws {
     let fixture = try BrokerFixture()
     let id = UUID()
     let otherID = UUID()
@@ -1174,23 +1016,14 @@ func ownerPaletteReadsAllMetadataAndOneSecretWithoutClientGrants() throws {
     let palette = fixture.broker.vault.paletteMetadata()
     #expect(palette.status == .ok)
     #expect(Set(palette.metadata.map(\.id)) == Set([id, otherID]))
-    var copied = ""
-    #expect(fixture.broker.vault.withPaletteSecret(id: id) { bytes in
-        copied = String(decoding: bytes, as: UTF8.self)
-    }.status == .ok)
-    #expect(copied == canary)
+    #expect(palette.metadata.first { $0.id == id }?.username == "person@example.test")
     #expect(!String(reflecting: palette).contains(canary))
 
     let (cli, session) = fixture.connection()
-    #expect(get(cli).status == .denied)
+    #expect(removeRecord(cli).status == .denied)
     #expect(fixture.broker.grants.decision(session: session.id, project: "acme", key: "TOKEN") == .recordDenied)
     _ = fixture.broker.lock()
     #expect(fixture.broker.vault.paletteMetadata().status == .locked)
-    copied = ""
-    #expect(fixture.broker.vault.withPaletteSecret(id: id) { bytes in
-        copied = String(decoding: bytes, as: UTF8.self)
-    }.status == .locked)
-    #expect(copied.isEmpty)
 }
 
 private final class FakeConnection: XPCConnectionManaging {

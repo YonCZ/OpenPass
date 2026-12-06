@@ -17,7 +17,6 @@ use crate::agent::{self, AgentError, AgentGateway, ServiceSpec, TypedArguments};
 #[cfg(feature = "ffi-test-fixtures")]
 use crate::agent::{AgentRequest, Transport, TransportError, TransportResponse};
 use crate::audit::{PersistentAuditLog, SharedAudit};
-use crate::browser::{self, MAX_BROWSER_CANDIDATES, MAX_BROWSER_ORIGIN_BYTES};
 use crate::crypto::{self, HybridMaterial};
 use crate::error::Error;
 use crate::format::{
@@ -246,35 +245,6 @@ impl OpRecordList {
     fn from_vec(records: Vec<OpRecordMetadata>) -> Self {
         let (items, length) = into_raw_slice(records);
         Self { items, length }
-    }
-}
-
-pub type OpSecretCallback =
-    unsafe extern "C" fn(context: *mut c_void, value: *const u8, value_length: usize) -> i32;
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct OpBrowserCandidate {
-    pub id: [u8; 16],
-    pub name: OpBuffer,
-    pub username: OpBuffer,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct OpBrowserCandidateList {
-    pub origin: OpBuffer,
-    pub items: *mut OpBrowserCandidate,
-    pub length: usize,
-}
-
-impl OpBrowserCandidateList {
-    fn empty() -> Self {
-        Self {
-            origin: OpBuffer::empty(),
-            items: ptr::null_mut(),
-            length: 0,
-        }
     }
 }
 
@@ -1748,202 +1718,6 @@ pub unsafe extern "C" fn op_core_palette_metadata(
     .unwrap_or_else(|status| status as i32)
 }
 
-#[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn op_core_with_palette_secret(
-    core: *mut OpCore,
-    record_id: *const u8,
-    context: *mut c_void,
-    callback: Option<OpSecretCallback>,
-) -> i32 {
-    core_value(core, |core| {
-        let callback = callback.ok_or(OpStatus::InvalidArgument)?;
-        let record_id = read_record_id(record_id)?;
-        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
-        let record = records
-            .payload()
-            .records
-            .iter()
-            .find(|record| !record.deleted && record.id == record_id)
-            .ok_or(OpStatus::RecordNotFound)?;
-        let value =
-            std::str::from_utf8(record.value().as_bytes()).map_err(|_| OpStatus::InvalidRecord)?;
-        let status = unsafe { callback(context, value.as_ptr(), value.len()) };
-        if status == OpStatus::Ok as i32 {
-            Ok(OpStatus::Ok as i32)
-        } else {
-            Err(OpStatus::CallbackFailed)
-        }
-    })
-    .unwrap_or_else(|status| status as i32)
-}
-
-#[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn op_core_with_secret(
-    core: *mut OpCore,
-    record_id: *const u8,
-    context: *mut c_void,
-    callback: Option<OpSecretCallback>,
-) -> i32 {
-    core_value(core, |core| {
-        let callback = callback.ok_or(OpStatus::InvalidArgument)?;
-        let record_id = read_record_id(record_id)?;
-        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
-        let now = map_result(trusted_now(core.callbacks))?;
-        let authorization = BrokerAuthorization {
-            callbacks: core.callbacks,
-        };
-        let record = map_result(records.get_by_id(record_id, &authorization, now))?;
-        let value =
-            std::str::from_utf8(record.value().as_bytes()).map_err(|_| OpStatus::InvalidRecord)?;
-        let status = unsafe { callback(context, value.as_ptr(), value.len()) };
-        if status == OpStatus::Ok as i32 {
-            Ok(OpStatus::Ok as i32)
-        } else {
-            Err(OpStatus::CallbackFailed)
-        }
-    })
-    .unwrap_or_else(|status| status as i32)
-}
-
-fn browser_text<'a>(pointer: *const u8, length: usize) -> std::result::Result<&'a str, OpStatus> {
-    agent_text(pointer, length, MAX_BROWSER_ORIGIN_BYTES)
-}
-
-#[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn op_core_browser_candidates(
-    core: *mut OpCore,
-    origin: *const u8,
-    origin_length: usize,
-    output: *mut OpBrowserCandidateList,
-) -> i32 {
-    if output.is_null() {
-        return OpStatus::InvalidArgument as i32;
-    }
-    unsafe { output.write(OpBrowserCandidateList::empty()) };
-    core_value(core, |core| {
-        let origin = browser_text(origin, origin_length)?;
-        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
-        let now = map_result(trusted_now(core.callbacks))?;
-        let authorization = BrokerAuthorization {
-            callbacks: core.callbacks,
-        };
-        let listed = map_result(browser::candidates(records, origin, &authorization, now))?;
-        let items = listed
-            .candidates
-            .into_iter()
-            .map(|candidate| OpBrowserCandidate {
-                id: *candidate.id.as_bytes(),
-                name: owned_text(&candidate.name),
-                username: owned_text(&candidate.username),
-            })
-            .collect::<Vec<_>>();
-        let (items, length) = into_raw_slice(items);
-        let result = OpBrowserCandidateList {
-            origin: owned_text(&listed.origin),
-            items,
-            length,
-        };
-        unsafe { output.write(result) };
-        Ok(OpStatus::Ok as i32)
-    })
-    .unwrap_or_else(|status| status as i32)
-}
-
-#[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn op_core_browser_selected_login(
-    core: *mut OpCore,
-    candidate_ids: *const u8,
-    candidate_count: usize,
-    origin: *const u8,
-    origin_length: usize,
-    record_id: *const u8,
-    context: *mut c_void,
-    callback: Option<OpSecretCallback>,
-) -> i32 {
-    core_value(core, |core| {
-        if candidate_count == 0 || candidate_ids.is_null() {
-            return Err(OpStatus::RecordDenied);
-        }
-        if candidate_count > MAX_BROWSER_CANDIDATES {
-            return Err(OpStatus::LimitExceeded);
-        }
-        let byte_count = candidate_count
-            .checked_mul(16)
-            .ok_or(OpStatus::LimitExceeded)?;
-        let raw_ids = unsafe { slice::from_raw_parts(candidate_ids, byte_count) };
-        let candidate_ids = raw_ids
-            .chunks_exact(16)
-            .map(|bytes| {
-                let bytes = bytes.try_into().map_err(|_| OpStatus::InvalidArgument)?;
-                Ok(Uuid::from_bytes(bytes))
-            })
-            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-        if candidate_ids.len() != candidate_count {
-            return Err(OpStatus::RecordDenied);
-        }
-        let origin = browser_text(origin, origin_length)?;
-        let record_id = read_record_id(record_id)?;
-        let callback = callback.ok_or(OpStatus::InvalidArgument)?;
-        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
-        let now = map_result(trusted_now(core.callbacks))?;
-        let authorization = BrokerAuthorization {
-            callbacks: core.callbacks,
-        };
-        let record = map_result(browser::selected_login(
-            records,
-            &candidate_ids,
-            record_id,
-            origin,
-            &authorization,
-            now,
-        ))?;
-        let status = unsafe {
-            callback(
-                context,
-                record.value().as_bytes().as_ptr(),
-                record.value().len(),
-            )
-        };
-        if status == OpStatus::Ok as i32 {
-            Ok(OpStatus::Ok as i32)
-        } else {
-            Err(OpStatus::CallbackFailed)
-        }
-    })
-    .unwrap_or_else(|status| status as i32)
-}
-
-#[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn op_browser_candidate_list_free(list: *mut OpBrowserCandidateList) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if list.is_null() {
-            return;
-        }
-        let mut owned = unsafe { list.replace(OpBrowserCandidateList::empty()) };
-        unsafe { op_buffer_free(&mut owned.origin) };
-        if !owned.items.is_null() {
-            for index in 0..owned.length {
-                let item = unsafe { &mut *owned.items.add(index) };
-                unsafe {
-                    op_buffer_free(&mut item.name);
-                    op_buffer_free(&mut item.username);
-                }
-            }
-            unsafe {
-                drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
-                    owned.items,
-                    owned.length,
-                )));
-            }
-        }
-    }));
-}
-
 fn agent_text<'a>(
     pointer: *const u8,
     length: usize,
@@ -2299,27 +2073,6 @@ mod tests {
         ]));
         assert_eq!(list.length, 2);
         unsafe { op_record_list_free(&mut list) };
-        assert!(list.items.is_null());
-        assert_eq!(list.length, 0);
-    }
-
-    #[test]
-    fn browser_list_destructor_accepts_normalized_excess_capacity_and_nested_buffers() {
-        let candidates = with_excess_capacity((0..65).map(|id| OpBrowserCandidate {
-            id: [id; 16],
-            name: excess_buffer("login"),
-            username: excess_buffer("user@example.com"),
-        }));
-        let (items, length) = into_raw_slice(candidates);
-        let mut list = OpBrowserCandidateList {
-            origin: excess_buffer("https://example.com"),
-            items,
-            length,
-        };
-        assert_eq!(list.length, 65);
-        unsafe { op_browser_candidate_list_free(&mut list) };
-        assert!(list.origin.data.is_null());
-        assert_eq!(list.origin.length, 0);
         assert!(list.items.is_null());
         assert_eq!(list.length, 0);
     }

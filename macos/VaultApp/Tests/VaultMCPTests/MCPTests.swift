@@ -11,8 +11,6 @@ private final class MCPRemote: VaultRemote {
     func status() -> VaultReply { VaultReply(status: .ok) }
     func lock() -> VaultReply { VaultReply(status: .ok) }
     func set(project: String, key: String, value: Data) -> VaultReply { VaultReply(status: .ok) }
-    func get(project: String, key: String) -> VaultReply { VaultReply(status: .notFound) }
-    func list(project: String) -> VaultReply { VaultReply(status: .ok) }
     func remove(project: String, key: String) -> VaultReply { VaultReply(status: .ok) }
 
     func agent(

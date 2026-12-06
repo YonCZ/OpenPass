@@ -1,7 +1,0 @@
-{
-  "name": "com.openpass.native",
-  "description": "OpenPass Native Messaging host",
-  "path": "/Applications/OpenPass.app/Contents/MacOS/VaultNativeHost",
-  "type": "stdio",
-  "allowed_origins": []
-}

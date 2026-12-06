@@ -80,7 +80,7 @@ func substitutedRootAndContainerClassesAreRejected() throws {
 
     let mutable = NSMutableArray()
     mutable.add(NSString(string: "substituted"))
-    let reply = VaultReply(statusRaw: 0, mutation: nil, metadataObjects: mutable, secret: nil)
+    let reply = VaultReply(statusRaw: 0, mutation: nil, metadataObjects: mutable)
     #expect(reply.validationFailure() == .invalidRequest)
     #expect(reply.metadata.isEmpty)
 }
@@ -94,7 +94,7 @@ func unknownEnumsInvalidUTF8AndLimitsHaveFixedFailures() {
     let invalidUTF8 = VaultSetRequest(project: "acme", key: "TOKEN", kind: .apiKey, value: Data([0xff]))
     #expect(invalidUTF8.validationFailure() == .invalidRequest)
 
-    let unknownStatus = VaultReply(statusRaw: 99, mutation: nil, metadataObjects: NSArray(), secret: nil)
+    let unknownStatus = VaultReply(statusRaw: 99, mutation: nil, metadataObjects: NSArray())
     #expect(unknownStatus.status == nil)
     #expect(unknownStatus.validationFailure() == .invalidRequest)
 
@@ -122,16 +122,16 @@ func interfaceAllowlistsRequestsRepliesAndCollections() {
     #expect(includesClass(setArguments, NSData.self))
     #expect(!includesClass(setArguments, NSObject.self))
 
-    let listArguments = interface.classes(
-        for: #selector(VaultCLIServiceProtocol.list(_:reply:)),
+    let removeArguments = interface.classes(
+        for: #selector(VaultCLIServiceProtocol.remove(_:reply:)),
         argumentIndex: 0,
         ofReply: false
     )
-    #expect(includesClass(listArguments, VaultProjectRequest.self))
-    #expect(!includesClass(listArguments, VaultKeyRequest.self))
+    #expect(includesClass(removeArguments, VaultKeyRequest.self))
+    #expect(!includesClass(removeArguments, VaultSetRequest.self))
 
     let replies = interface.classes(
-        for: #selector(VaultCLIServiceProtocol.get(_:reply:)),
+        for: #selector(VaultCLIServiceProtocol.remove(_:reply:)),
         argumentIndex: 0,
         ofReply: true
     )
@@ -305,79 +305,6 @@ func missingScalarKeysFailSecureUnarchivingInsteadOfDefaultingToZero() throws {
     let reply = try removingArchiveKeys(["status"], from: archive(VaultReply(status: .locked)))
     #expect((try? NSKeyedUnarchiver.unarchivedObject(ofClass: VaultReply.self, from: reply)) == nil)
 
-    let candidates = try removingArchiveKeys(["status"], from: archive(VaultCandidatesReply(status: .locked)))
-    #expect((try? NSKeyedUnarchiver.unarchivedObject(
-        ofClass: VaultCandidatesReply.self,
-        from: candidates
-    )) == nil)
-
-    let selected = try removingArchiveKeys(["status"], from: archive(VaultSelectedLoginReply(status: .locked)))
-    #expect((try? NSKeyedUnarchiver.unarchivedObject(
-        ofClass: VaultSelectedLoginReply.self,
-        from: selected
-    )) == nil)
-}
-
-@Test
-func nativeWireRoundTripsOnlyCandidateAndSelectedLoginTypes() throws {
-    let origin = VaultOriginRequest(origin: "https://example.com")
-    let decodedOrigin = try #require(try NSKeyedUnarchiver.unarchivedObject(
-        ofClasses: [VaultOriginRequest.self, NSString.self],
-        from: archive(origin)
-    ) as? VaultOriginRequest)
-    #expect(decodedOrigin.origin == "https://example.com")
-}
-
-@Test
-func nativeCandidatesRoundTripWithoutGeneralMetadata() throws {
-    let id = UUID()
-    let ticket = UUID()
-    let candidates = VaultCandidatesReply(status: .ok, candidates: [
-        VaultBrowserCandidate(ticket: ticket, id: id, name: "Login", username: "dev@example.test")
-    ])
-    let decodedCandidates = try #require(try NSKeyedUnarchiver.unarchivedObject(
-        ofClasses: [
-            VaultCandidatesReply.self, VaultBrowserCandidate.self, NSArray.self,
-            NSString.self, NSUUID.self
-        ],
-        from: archive(candidates)
-    ) as? VaultCandidatesReply)
-    #expect(decodedCandidates.validationFailure() == nil)
-    #expect(decodedCandidates.candidates[0].ticket == ticket)
-    #expect(decodedCandidates.candidates[0].id == id)
-    #expect(VaultCandidatesReply(status: .denied, candidates: candidates.candidates).validationFailure() == .invalidRequest)
-}
-
-@Test
-func nativeSelectedLoginRoundTripAndNativeInterfaceStayScoped() throws {
-    let selected = VaultSelectedLoginReply(status: .ok, password: Data("fixture".utf8))
-    let decodedSelected = try #require(try NSKeyedUnarchiver.unarchivedObject(
-        ofClass: VaultSelectedLoginReply.self,
-        from: archive(selected)
-    ))
-    #expect(decodedSelected.validationFailure() == nil)
-    #expect(!decodedSelected.description.contains("fixture"))
-    #expect(VaultSelectedLoginReply(status: .denied, password: Data("fixture".utf8)).validationFailure() == .invalidRequest)
-    #expect(VaultOriginRequest(
-        origin: String(repeating: "o", count: VaultWireLimits.browserOriginUTF8Bytes + 1)
-    ).validationFailure() == .limitExceeded)
-
-    let interface = VaultWireInterface.make(role: .native)
-    let requestClasses = interface.classes(
-        for: #selector(VaultNativeServiceProtocol.candidates(_:reply:)),
-        argumentIndex: 0,
-        ofReply: false
-    )
-    #expect(includesClass(requestClasses, VaultOriginRequest.self))
-    #expect(!includesClass(requestClasses, VaultSetRequest.self))
-    let replyClasses = interface.classes(
-        for: #selector(VaultNativeServiceProtocol.selectedLogin(_:reply:)),
-        argumentIndex: 0,
-        ofReply: true
-    )
-    #expect(includesClass(replyClasses, VaultSelectedLoginReply.self))
-    #expect(includesClass(replyClasses, NSData.self))
-    #expect(!includesClass(replyClasses, VaultReply.self))
 }
 
 private func includesClass(_ classes: Set<AnyHashable>, _ type: AnyClass) -> Bool {

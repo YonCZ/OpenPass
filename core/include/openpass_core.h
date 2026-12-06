@@ -102,18 +102,6 @@ typedef struct OpRecordList {
     size_t length;
 } OpRecordList;
 
-typedef struct OpBrowserCandidate {
-    uint8_t id[OP_UUID_BYTES];
-    OpBuffer name;
-    OpBuffer username;
-} OpBrowserCandidate;
-
-typedef struct OpBrowserCandidateList {
-    OpBuffer origin;
-    OpBrowserCandidate *items;
-    size_t length;
-} OpBrowserCandidateList;
-
 typedef struct OpAgentArgument {
     const uint8_t *name;
     size_t name_length;
@@ -205,11 +193,6 @@ typedef OpStatus (*OpMergeRevisionCallback)(
     const uint8_t *remote_writer_device_id,
     uint64_t remote_revision,
     uint64_t merged_revision);
-
-typedef OpStatus (*OpSecretCallback)(
-    void *context,
-    const uint8_t *value,
-    size_t value_length);
 
 typedef struct OpCallbacks {
     void *context;
@@ -323,34 +306,6 @@ OpStatus op_core_palette_metadata(
     OpCore *core,
     OpRecordList *output);
 
-OpStatus op_core_with_palette_secret(
-    OpCore *core,
-    const uint8_t *record_id,
-    void *context,
-    OpSecretCallback callback);
-
-OpStatus op_core_with_secret(
-    OpCore *core,
-    const uint8_t *record_id,
-    void *context,
-    OpSecretCallback callback);
-
-OpStatus op_core_browser_candidates(
-    OpCore *core,
-    const uint8_t *origin,
-    size_t origin_length,
-    OpBrowserCandidateList *output);
-
-OpStatus op_core_browser_selected_login(
-    OpCore *core,
-    const uint8_t *candidate_ids,
-    size_t candidate_count,
-    const uint8_t *origin,
-    size_t origin_length,
-    const uint8_t *record_id,
-    void *context,
-    OpSecretCallback callback);
-
 OpStatus op_core_configure_agent_audit(
     OpCore *core,
     const uint8_t *path,
@@ -375,7 +330,6 @@ OpStatus op_core_agent_execute(
     size_t body_length,
     OpAgentResponse *output);
 
-void op_browser_candidate_list_free(OpBrowserCandidateList *list);
 void op_agent_response_free(OpAgentResponse *response);
 void op_record_metadata_free(OpRecordMetadata *metadata);
 void op_record_list_free(OpRecordList *list);

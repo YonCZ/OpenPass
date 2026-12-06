@@ -4,7 +4,7 @@ This document describes what the current `openpass-core` slice does and does not
 
 ## Scope
 
-The repository contains a portable Rust crate, development C ABI, SwiftPM packages, a development XPC broker and CLI, a stdio MCP server, a Native Messaging host, an MV3 extension, deterministic test vectors and tests. Keychain adapters issue Security.framework queries, but tests use fake backends and no signed host establishes their entitlements. There is no production macOS application, Secure Enclave provider, network listener or sync transport. Typed outbound HTTPS runs through Rust, C and Swift APIs, role-scoped MCP XPC and the stdio `VaultMCP` tool. Native browser clients can request origin-matched candidates and one selected login through their separate XPC role.
+The repository contains a portable Rust crate, development C ABI, SwiftPM packages, a development XPC broker and CLI, a stdio MCP server, a metadata-only menu app, deterministic test vectors, and tests. V1 removes every agent-accessible plaintext record output. Keychain adapters issue Security.framework queries, but tests use fake backends and no signed host establishes their entitlements. There is no production macOS application, Secure Enclave provider, network listener, or sync transport. Typed outbound HTTPS runs through Rust, C and Swift APIs, role-scoped MCP XPC, and the stdio `VaultMCP` tool with internal record injection and sanitized results.
 
 The test software key providers and Swift callback doubles use deterministic fixture material and provide no hardware-backed security. The C ABI adapts host callbacks to the hybrid provider, but no production host provider exists. The passphrase provider is private to offline recovery and cannot unlock the daily vault through the C ABI or Swift.
 
@@ -43,7 +43,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 - A stanza wraps the same DEK for one recipient. Daily unlock has no production provider. Offline recovery implements a private passphrase provider whose wrapping key and derived output are held in zeroizing memory.
 - Recovery uses fresh salts and nonzero wrapping nonces, domain-separated HMAC-SHA-256 and fixed-width stanza encoding. Wrong passphrases and modified HMAC tags fail before trust resolution.
 - The `combine_hybrid_secrets` helper implements the documented SHA3-256 combiner and is covered by a published vector.
-- The C ABI combines callback-produced shared secrets, wraps the DEK in Rust and encodes a bounded hybrid stanza. Sealed and merged envelopes cross the boundary without the DEK or CBOR payload. Recipient lists contain only UUIDs, and each callback receives its operation's recipient UUID. Metadata reads exclude values, notes and conflict bodies. The authorized record callback and trusted owner-palette callback expose plaintext only as borrowed UTF-8 bytes that the host must not retain. The fixture host does not perform real ML-KEM or P-256 key agreement.
+- The C ABI combines callback-produced shared secrets, wraps the DEK in Rust and encodes a bounded hybrid stanza. Sealed and merged envelopes cross the boundary without the DEK or CBOR payload. Recipient lists contain only UUIDs, and each callback receives its operation's recipient UUID. Metadata reads exclude values, notes, and conflict bodies. The C ABI and Swift wrapper expose no general plaintext record read. Protected provisioning accepts record values as inputs, and typed HTTP reads them only inside the core for injection and response scrubbing. The fixture host does not perform real ML-KEM or P-256 key agreement.
 
 ### Parsing and canonicalization
 
@@ -59,7 +59,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 - `disable_core_dumps()` sets the macOS `RLIMIT_CORE` soft and hard limit to zero and is covered by a macOS test.
 - Callback-produced shared secrets occupy fixed-size `Zeroizing` arrays in Rust and are wiped on success and failure paths.
 - C handles reject cross-thread and reentrant operations. Rust catches panics at the C boundary in unwind builds, including the release profile.
-- These measures are best-effort inside the Rust process. They do not cover OS swap, hibernation images, crash reporters, debuggers, memory dumps taken by other processes, or copies made by a host application. Swift `Data` copies of callback secrets and copies made inside `withRecordSecret` are outside Rust's control.
+- These measures are best-effort inside the Rust process. They do not cover OS swap, hibernation images, crash reporters, debuggers, memory dumps taken by other processes, or copies made by a host application. Swift `Data` copies used for provisioning and callback-produced shared secrets are outside Rust's control.
 
 ### Storage
 
@@ -90,7 +90,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 - Conflict selection requires authorization for both sides. Resolution never converts a tombstone into a live record and rejected or repeated resolution leaves the payload unchanged.
 - The C ABI resolves authorization through its narrow `Authorization` trait and host callbacks. Record calls do not accept grants, `Policy`, caller time or caller-selected writer identities. Exact project denial, record denial and expiry remain distinct statuses.
 - The broker device UUID is fixed when the C handle is created. Seals use that identity and an Ed25519 signing callback; no Ed25519 seed crosses the C ABI.
-- Metadata getters and lists include only id, project, name, kind, URL, username, modification time and vault revision. `op_core_with_secret` requires fresh authorization and invokes a synchronous borrowed-byte callback. Invalid UTF-8, reentry and callback failure leave records unchanged.
+- Metadata getters and lists include only id, project, name, kind, URL, username, modification time, and vault revision. No C or Swift operation returns a record value. Agent metadata search is not implemented yet. Internal typed HTTP record access retains exact-grant authorization and sanitized public results.
 - Failed open or merge leaves the previous `VaultRecords` unchanged, including after signature, decode, payload-validation, sealing and rollback failures. Create-vault rejects state replacement. Mutation, seal, merge and metadata outputs start empty on every path.
 - Tombstone values are zeroized on deletion and when a payload is adopted by `VaultRecords`. Mutation arithmetic is checked so revision or counter overflow cannot wrap.
 - Scrubbing removes every occurrence of each non-empty supplied secret, choosing the longest match at the earliest position, and ignores empty secrets.
@@ -133,7 +133,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 - No device pairing or removal commands, fresh-auth device approval, verification-code flow, Syncthing discovery, `vault.lock`, automatic sync or sync transport. The internal recipient plan does not establish device trust.
 - No protection against a compromised host, root attacker, malicious provider, debugger, memory scraper, cold-boot attack or side channel.
 - No memory locking, no swap encryption control and no guarantee that every transient copy outside `zeroize` is wiped.
-- No network listener or cloud sync. The stdio MCP server and browser integration are development components without signed installation, a production unlock flow or production grant UI.
+- No network listener or cloud sync. The stdio MCP server and menu app are development components without signed installation, a production unlock flow, or production grant UI. Browser login, palette copying, and environment execution are post-V1 exclusions rather than hidden fallback paths.
 - No per-operation prompt grants, GUI consent flow for agent HTTP, certificate pinning, DNS rebinding defense or private-address filtering.
 - No Windows TPM or Windows Hello path.
 - No signed audit log. Anyone with write access can recompute the whole hash chain. Tamper evidence requires a trusted head hash stored and compared outside this crate.
@@ -144,6 +144,10 @@ The test software key providers and Swift callback doubles use deterministic fix
 ## Cryptographic assumptions
 
 The slice relies on the RustCrypto implementations of ChaCha20-Poly1305, Ed25519, SHA-256 and SHA3-256, RustCrypto Argon2id and HMAC-SHA-256, and the operating system CSPRNG exposed through `rand::rngs::OsRng`. It does not implement its own constant-time primitives, envelope signature comparisons or HMAC tag comparisons.
+
+## Provisioning boundary
+
+Nonterminal CLI provisioning is refused before input reading. The local alternative opens `/dev/tty` with echo disabled and restores terminal state after completion. Secret-looking environment variables and value-bearing arguments are rejected. A separate trusted T3 secret-request adapter is not implemented.
 
 ## Development gate
 

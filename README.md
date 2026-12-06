@@ -1,59 +1,66 @@
 # OpenPass
 
-OpenPass is a local secret vault project. This repository contains the portable Rust core and development-only SwiftPM packages for the C ABI, XPC transport, broker core and thin CLI.
+OpenPass is a local secret vault and typed coding-agent gateway. The repository contains the portable Rust core and development-only SwiftPM packages for the C ABI, XPC transport, broker, CLI, MCP server, and metadata-only menu app.
 
 ## Status
 
-Development-only. This slice is not production-ready and must not hold real secrets.
+Development-only. This slice is not production-ready and must not hold real secrets. V1 is agent-only: agent-accessible interfaces cannot return record values or copy them to a pasteboard. Protected provisioning and secret use inside typed HTTP remain.
 
 Implemented in `core`:
 
-- Deterministic CBOR payload model with UUID version vectors, tombstones, version-vector merge and conflict copies.
-- `LVLT` v1 signed envelope with bounded parsing, recipient stanzas, provider traits, trusted-writer checks and signature verification before unwrap or decryption.
-- ChaCha20-Poly1305 payload encryption and the documented hybrid KEK combiner helper with published test vectors.
-- Atomic `vault.bin` storage with `fsync`, atomic rename and ten rotating backups outside the sync directory.
-- Offline `LVRC` v1 recovery archives with Argon2id passphrase wrapping, a one-writer HMAC-authenticated manifest, bounded import and atomic owner-only export. Recovery defaults and KDF ceilings are 65,536 KiB memory, three iterations and one lane; archives are limited to 8,454,668 bytes.
-- Hash-chained audit events with chain verification and tamper detection. Every service gateway in one core shares the same in-memory or persistent sink. Trusted C and Swift configuration reloads the persistent chain and preserves sequence continuity.
+- Deterministic CBOR records with UUID version vectors, tombstones, merge, and conflict copies.
+- Signed `LVLT` v1 envelopes with bounded parsing, recipient stanzas, trusted-writer checks, and signature verification before unwrap or decryption.
+- ChaCha20-Poly1305 encryption and the documented hybrid KEK combiner with published test vectors.
+- Atomic `vault.bin` storage with `fsync`, atomic rename, and ten rotating backups outside the sync directory.
+- Offline `LVRC` v1 recovery archives with Argon2id passphrase wrapping, authenticated manifests, bounded import, and atomic owner-only export.
+- Hash-chained in-memory or persistent audit events shared by every service gateway in a core.
 - Exact project/key/TTL grants and secret scrubbing.
-- Grant-authorized typed outbound HTTPS with immutable service routes, strict origin and header validation, preflight audit capacity checks, encoded-secret scrubbing, zero redirects, bounded responses and sanitized errors. A read-only GitHub template and a ureq/rustls adapter are included. C, Swift, role-scoped XPC and stdio MCP expose execution, while only the trusted host configures services and audit storage.
-- `zeroize`-backed secret values, redacted record debug output and a macOS core-dump limit helper.
-- Authenticated remote-envelope merge with deterministic records, retained-recipient sealing, two-revision validation and adoption only after successful advancement.
-- Opaque C handles with a fixed broker device identity, trusted authorization, clock, signing and revision callbacks.
-- Authorized record creation, base-revision updates, tombstones, conflict resolution, metadata reads and borrowed secret callbacks. The C ABI has no DEK, CBOR, signing-seed or persistent plaintext getter.
-- A SwiftPM wrapper for record operations, encrypted seal/open round trips, per-recipient providers and encrypted merge, tested with fixture-driven software callbacks.
-- Role-scoped Mach-XPC protocols, a serialized broker core with connection-scoped grants, a thin `vault` CLI with stdin/no-echo secret input, and a stdio MCP server. The signed broker host and production unlock flow remain absent.
-- Exact-origin Rust browser candidates and selected-login revalidation, expiring single-use native session tickets, a bounded Native Messaging host, and a plain MV3 extension with two explicit user actions. These are development fixtures with no signed host registration or production grant UI.
+- Typed outbound HTTPS with immutable routes, strict origin and header validation, bounded responses, no redirects, internal record injection, and sanitized results. C, Swift, role-scoped XPC, and stdio MCP retain this path.
+- `zeroize`-backed record values and redacted debug output.
+- Authenticated encrypted merge with retained-recipient sealing and two-revision validation.
+- Opaque C handles with trusted authorization, clock, signing, and revision callbacks.
+- Record creation, update, tombstones, conflict resolution, and metadata reads. The C ABI has no plaintext record getter, DEK getter, CBOR getter, or signing-seed getter.
+- A SwiftPM wrapper for record operations and encrypted seal/open/merge round trips using fixture software callbacks.
+- Role-scoped Mach-XPC protocols, a serialized broker, a thin `vault` CLI with no-echo terminal provisioning, a stdio MCP server, and a locked metadata-only owner palette.
 
-Not implemented in this slice:
+Not implemented:
 
-- Secure Enclave, ML-KEM, production P-256 key agreement, Touch ID, a production daily-unlock `KeyProvider` or hardware-backed OS integration.
-- A signed XPC application host, GUI grant minting, menu bar app, browser host registration, and production browser packaging.
-- Device add and remove commands, fresh-auth device pairing, sync transport, service discovery, `vault.lock` and automatic sync.
-- Signed-host verification of Data Protection Keychain access groups and rollback storage. Device provisioning, audit anchor storage and Windows TPM support are also missing. GUI recovery remains blocked until export and import require fresh interactive authentication.
+- Agent metadata search. It is the next V1 surface, not part of this change.
+- Trusted host-adapter provisioning through a secret-request facility. No such adapter is implemented.
+- Secure Enclave, production ML-KEM or P-256 key agreement, Touch ID unlock, or a production daily-unlock provider.
+- A signed XPC application host, production grant UI, registered Mach services, or release helper identities.
+- Device pairing commands, sync transport, discovery, `vault.lock`, or automatic sync.
+- Signed-host verification of Data Protection Keychain access groups and rollback storage.
+- Browser login products, palette copying, and environment execution. These are post-V1 goals.
 
-The software key providers in the test suites exist only to exercise the portable traits. They are not secure storage.
+The software key providers in tests exercise portable traits only. They are not secure storage.
+
+## V1 boundary
+
+[docs/V1_AGENT_SURFACES.md](docs/V1_AGENT_SURFACES.md) lists the exact remaining agent operations and post-V1 exclusions. In short, agents can use typed HTTP with sanitized responses. Local interactive provisioning and granted removal remain on the CLI. Piped secret input and secret-looking environment input are refused. No CLI command, MCP tool, C export, Swift wrapper, app action, or browser product exposes a record password.
+
+The owner app displays project, name, kind, URL, username, modification time, and revision only when its trusted host has loaded a vault. Locking clears that metadata and erases grants. The app has no copy action or pasteboard implementation.
 
 ## Layout
 
 ```text
 core/                  portable Rust crate
-core/src/              model, envelope, crypto, storage, merge, audit, policy, agent HTTP, C ABI
+core/src/              model, crypto, storage, merge, audit, policy, agent HTTP, C ABI
 core/include/          public C header
 core/test-vectors/     deterministic JSON vectors and expected hex
-core/tests/            integration tests for vectors, CBOR, envelope, agent HTTP and C ABI
-macos/VaultCoreFFI/    SwiftPM wrapper, test doubles and fixture tests
-macos/VaultApp/        XPC protocol, broker core, thin vault CLI and tests
-docs/BUILD_PLAN.md     full project plan
+core/tests/            integration tests
+macos/VaultCoreFFI/    SwiftPM wrapper and fixture tests
+macos/VaultApp/        XPC protocol, broker, CLI, MCP, menu app, and tests
+docs/BUILD_PLAN.md     project plan with V1 boundaries
+docs/V1_AGENT_SURFACES.md current agent and owner surfaces
 docs/FORMAT.md         implemented wire format
-docs/FFI.md            C ABI, callbacks, ownership and build commands
-docs/RECOVERY.md       offline recovery format usage and restore requirements
+docs/FFI.md            C ABI, callbacks, ownership, and builds
+docs/RECOVERY.md       offline recovery format and restore requirements
 docs/MACOS_KEYCHAIN.md Keychain adapters and signed-host limits
-docs/MACOS_XPC_CLI.md  role-specific transport and signed-host limitations
-docs/NATIVE_BROWSER.md  browser message rules and signed installation requirements
-extension/             dependency-free MV3 browser extension and static visual fixture
-native-messaging/      deny-by-default host manifests and unpacked development overrides
-docs/AGENT_HTTP.md     typed HTTP execution, validation, scrubbing and adapter limits
-docs/THREAT_MODEL.md   implemented guarantees and boundaries
+docs/MACOS_XPC_CLI.md  transport, provisioning, and broker boundaries
+docs/MACOS_MENU_APP.md metadata palette and lifecycle behavior
+docs/AGENT_HTTP.md     typed HTTP validation, scrubbing, and adapter limits
+docs/THREAT_MODEL.md   guarantees and residual risks
 ```
 
 ## Build and test
@@ -69,11 +76,10 @@ swift test --package-path macos/VaultCoreFFI --arch arm64
 swift test --package-path macos/VaultApp --arch arm64
 swift build --package-path macos/VaultApp --arch arm64 --product vault
 swift build --package-path macos/VaultApp --arch arm64 --product VaultMCP
-swift build --package-path macos/VaultApp --arch arm64 --product VaultNativeHost
-node --test extension/tests/*.test.js
+swift build --package-path macos/VaultApp --arch arm64 --product OpenPass
 ```
 
-The fixture echo transport and `op_core_test_*` symbols use a separate Cargo target directory. Set the absolute archive path only for the two Swift test commands. The echo test skips without it, and no test contacts `api.github.com`.
+The fixture echo transport and `op_core_test_*` symbols use a separate Cargo target directory. Set the absolute archive path only for the two isolated Swift test commands:
 
 ```sh
 CARGO_TARGET_DIR=target/ffi-fixtures cargo test -p openpass-core --all-targets --features ffi-test-fixtures
@@ -83,10 +89,10 @@ OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a"
 OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a" swift test --package-path macos/VaultApp --arch arm64
 ```
 
-Do not set the fixture variable for application builds. After an isolated test run, repeat the production build commands with the variable unset. This `nm` check prints nothing and fails if any final product contains a fixture symbol:
+Do not set the fixture variable for application builds. After isolated testing, repeat production builds with it unset. This check prints nothing and fails if a final product contains a fixture symbol:
 
 ```sh
-for product in vault VaultMCP VaultNativeHost; do
+for product in vault VaultMCP OpenPass; do
   if nm -gU "macos/VaultApp/.build/arm64-apple-macosx/debug/$product" | grep 'op_core_test_'; then
     exit 1
   fi

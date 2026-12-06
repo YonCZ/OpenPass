@@ -10,23 +10,11 @@ public struct SystemVaultClock: VaultClock {
     }
 }
 
-struct TicketSelection {
-    let origin: String
-    let candidateIDs: Set<UUID>
-}
-
 final class ConnectionSession: @unchecked Sendable {
-    private struct SelectionTicket {
-        let origin: String
-        let candidateIDs: Set<UUID>
-        let expiresAt: UInt64
-    }
-
     let id = UUID()
     let role: VaultConnectionRole
     private let lock = NSLock()
     private var active = true
-    private var tickets: [UUID: SelectionTicket] = [:]
 
     init(role: VaultConnectionRole = .cli) {
         self.role = role
@@ -38,35 +26,9 @@ final class ConnectionSession: @unchecked Sendable {
         return active
     }
 
-    func issue(origin: String, candidateIDs: Set<UUID>, now: UInt64) -> UUID? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard active, role == .native, candidateIDs.count <= VaultWireLimits.browserCandidateCount,
-              now <= UInt64.max - 60 else { return nil }
-        tickets.removeAll()
-        let id = UUID()
-        tickets[id] = SelectionTicket(origin: origin, candidateIDs: candidateIDs, expiresAt: now + 60)
-        return id
-    }
-
-    func consume(ticket: UUID, id: UUID, now: UInt64) -> TicketSelection? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard active, role == .native, let selected = tickets.removeValue(forKey: ticket),
-              now < selected.expiresAt, selected.candidateIDs.contains(id) else { return nil }
-        return TicketSelection(origin: selected.origin, candidateIDs: selected.candidateIDs)
-    }
-
-    func clearTickets() {
-        lock.lock()
-        tickets.removeAll()
-        lock.unlock()
-    }
-
     func invalidate() {
         lock.lock()
         active = false
-        tickets.removeAll()
         lock.unlock()
     }
 }
@@ -124,14 +86,6 @@ final class ConnectionGrantStore: @unchecked Sendable {
         return candidates.contains { now < $0.expiresAt } ? .allowed : .grantExpired
     }
 
-    func projectDecision(session: UUID, project: String) -> VaultAuthorizationDecision {
-        guard let now = try? clock.now() else { return .projectDenied }
-        lock.lock()
-        let candidates = grants[session]?.filter { $0.project == project } ?? []
-        lock.unlock()
-        guard !candidates.isEmpty else { return .projectDenied }
-        return candidates.contains { now < $0.expiresAt } ? .allowed : .grantExpired
-    }
 }
 
 final class ScopedVaultAuthorization: VaultAuthorization, @unchecked Sendable {

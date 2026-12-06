@@ -11,34 +11,37 @@ final class VaultCLIApplication {
     private let secrets: any SecretReading
     private let output: any CLIOutput
     private let stdinIsTerminal: () -> Bool
-    private let standardInputFileDescriptor: Int32
 
     init(
         client: any VaultRemote,
         secrets: any SecretReading,
         output: any CLIOutput,
-        stdinIsTerminal: @escaping () -> Bool = { isatty(STDIN_FILENO) == 1 },
-        standardInputFileDescriptor: Int32 = STDIN_FILENO
+        stdinIsTerminal: @escaping () -> Bool = { isatty(STDIN_FILENO) == 1 }
     ) {
         self.client = client
         self.secrets = secrets
         self.output = output
         self.stdinIsTerminal = stdinIsTerminal
-        self.standardInputFileDescriptor = standardInputFileDescriptor
     }
 
     func run(arguments: [String], environment: [String: String]) -> Int32 {
         guard let command = Self.parse(arguments) else {
-            fail("usage: vault init|status|lock|set <project> <key>|get <project> <key>|list <project>|remove <project> <key>")
+            fail("usage: vault init|status|lock|set <project> <key>|remove <project> <key>")
             return 2
         }
         if case .initialize = command {
             fail("init unavailable: no production key provider is configured")
             return 1
         }
-        if case .set = command, Self.rejectsSecretEnvironment(environment) {
-            fail("secret environment variables are not supported")
-            return 2
+        if case .set = command {
+            guard stdinIsTerminal() else {
+                fail("secret input requires an interactive terminal")
+                return 2
+            }
+            if Self.rejectsSecretEnvironment(environment) {
+                fail("secret environment variables are not supported")
+                return 2
+            }
         }
         switch command {
         case .initialize:
@@ -49,9 +52,7 @@ final class VaultCLIApplication {
             return report(client.lock())
         case let .set(project, key):
             do {
-                let data = try stdinIsTerminal()
-                    ? secrets.readTerminal()
-                    : secrets.readPiped(fileDescriptor: standardInputFileDescriptor)
+                let data = try secrets.readTerminal()
                 guard String(data: data, encoding: .utf8) != nil else {
                     fail("secret input must be valid UTF-8")
                     return 2
@@ -64,24 +65,6 @@ final class VaultCLIApplication {
                 fail("could not read secret input")
                 return 2
             }
-        case let .get(project, key):
-            let reply = client.get(project: project, key: key)
-            guard let result = successfulOutput(reply, successText: nil) else { return 1 }
-            if let secret = result.secret {
-                output.writeOutput(secret)
-            }
-            return 0
-        case let .list(project):
-            let reply = client.list(project: project)
-            guard let result = successfulOutput(reply, successText: nil) else { return 1 }
-            for item in result.metadata {
-                guard let kind = item.kind else {
-                    fail("vault unavailable")
-                    return 1
-                }
-                write("\(item.id.uuidString)\t\(item.key)\t\(kind.rawValue)\t\(item.revision)\n")
-            }
-            return 0
         case let .remove(project, key):
             return report(client.remove(project: project, key: key))
         }
@@ -107,18 +90,10 @@ final class VaultCLIApplication {
             let values = Array(rest)
             guard Self.validArguments(values) else { return nil }
             return .set(values[0], values[1])
-        case "get" where rest.count == 2:
-            let values = Array(rest)
-            guard Self.validArguments(values) else { return nil }
-            return .get(values[0], values[1])
         case "remove" where rest.count == 2:
             let values = Array(rest)
             guard Self.validArguments(values) else { return nil }
             return .remove(values[0], values[1])
-        case "list" where rest.count == 1:
-            let project = rest.first!
-            guard !project.isEmpty, !rejectsValueOption(project) else { return nil }
-            return .list(project)
         default: return nil
         }
     }
@@ -179,8 +154,6 @@ final class VaultCLIApplication {
         case status
         case lock
         case set(String, String)
-        case get(String, String)
-        case list(String)
         case remove(String, String)
     }
 }

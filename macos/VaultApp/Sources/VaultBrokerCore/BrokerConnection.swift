@@ -143,16 +143,10 @@ public final class VaultBroker: @unchecked Sendable {
 
     private func invalidateAuthorization() {
         grants.eraseAll()
-        sessionLock.lock()
-        let sessions = Array(self.sessions.values)
-        sessionLock.unlock()
-        for session in sessions {
-            session.clearTickets()
-        }
     }
 }
 
-final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceProtocol, VaultNativeServiceProtocol, @unchecked Sendable {
+final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceProtocol, @unchecked Sendable {
     private let broker: VaultBroker
     private let session: ConnectionSession
 
@@ -211,30 +205,6 @@ final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceP
         ))
     }
 
-    func get(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void) {
-        guard allows([.cli]) else {
-            reply(VaultReply(status: .denied))
-            return
-        }
-        if let failure = request.validationFailure() {
-            reply(VaultReply(status: failure))
-            return
-        }
-        reply(broker.vault.get(session: session, project: request.project, key: request.key))
-    }
-
-    func list(_ request: VaultProjectRequest, reply: @escaping (VaultReply) -> Void) {
-        guard allows([.cli]) else {
-            reply(VaultReply(status: .denied))
-            return
-        }
-        if let failure = request.validationFailure() {
-            reply(VaultReply(status: failure))
-            return
-        }
-        reply(broker.vault.list(session: session, project: request.project))
-    }
-
     func remove(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void) {
         guard allows([.cli]) else {
             reply(VaultReply(status: .denied))
@@ -257,26 +227,6 @@ final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceP
             return
         }
         reply(broker.vault.agent(session: session, request: request))
-    }
-
-    func candidates(_ request: VaultOriginRequest, reply: @escaping (VaultCandidatesReply) -> Void) {
-        guard allows([.native]) else {
-            reply(VaultCandidatesReply(status: .denied))
-            return
-        }
-        if let failure = request.validationFailure() {
-            reply(VaultCandidatesReply(status: failure))
-            return
-        }
-        reply(broker.vault.candidates(session: session, broker: broker, origin: request.origin))
-    }
-
-    func selectedLogin(_ request: VaultSelectionRequest, reply: @escaping (VaultSelectedLoginReply) -> Void) {
-        guard allows([.native]) else {
-            reply(VaultSelectedLoginReply(status: .denied))
-            return
-        }
-        reply(broker.vault.selectedLogin(session: session, broker: broker, request: request))
     }
 
     private func allows(_ roles: [VaultConnectionRole]) -> Bool {

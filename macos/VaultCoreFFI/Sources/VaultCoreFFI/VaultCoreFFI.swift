@@ -170,28 +170,6 @@ public struct VaultRecordMetadata: Equatable {
     public let revision: UInt64
 }
 
-public struct VaultBrowserCandidate: Equatable, Sendable {
-    public let id: UUID
-    public let name: String
-    public let username: String
-
-    public init(id: UUID, name: String, username: String) {
-        self.id = id
-        self.name = name
-        self.username = username
-    }
-}
-
-public struct VaultBrowserCandidateSet: Equatable, Sendable {
-    public let origin: String
-    public let candidates: [VaultBrowserCandidate]
-
-    public init(origin: String, candidates: [VaultBrowserCandidate]) {
-        self.origin = origin
-        self.candidates = candidates
-    }
-}
-
 public struct VaultAgentResponse: Equatable, Sendable {
     public let status: UInt16
     public let body: String
@@ -545,70 +523,6 @@ public final class VaultCore {
         }
     }
 
-    public func browserCandidates(origin: String) throws -> VaultBrowserCandidateSet {
-        let handle = try currentHandle()
-        var output = OpBrowserCandidateList()
-        defer { op_browser_candidate_list_free(&output) }
-        try withStringBytes(origin) { originPointer, originLength in
-            try Self.check(op_core_browser_candidates(handle, originPointer, originLength, &output))
-        }
-        guard output.length <= 64 else { throw VaultCoreError.invalidBuffer }
-        let canonicalOrigin = try requiredString(from: output.origin)
-        if output.length == 0 {
-            return VaultBrowserCandidateSet(origin: canonicalOrigin, candidates: [])
-        }
-        guard let items = output.items else { throw VaultCoreError.invalidBuffer }
-        let candidates = try (0..<output.length).map { index in
-            let item = items[index]
-            guard item.name.length <= 1_024, item.username.length <= 1_024 else {
-                throw VaultCoreError.invalidBuffer
-            }
-            return VaultBrowserCandidate(
-                id: try uuid(fromFixedBytes: item.id),
-                name: try requiredString(from: item.name),
-                username: try requiredString(from: item.username)
-            )
-        }
-        return VaultBrowserCandidateSet(origin: canonicalOrigin, candidates: candidates)
-    }
-
-    public func withSelectedLogin(
-        id: UUID,
-        candidateIDs: Set<UUID>,
-        origin: String,
-        _ body: (UnsafeRawBufferPointer) throws -> Void
-    ) throws {
-        let handle = try currentHandle()
-        guard !candidateIDs.isEmpty, candidateIDs.count <= 64, candidateIDs.contains(id) else {
-            throw VaultCoreError.operation(code: OP_STATUS_RECORD_DENIED, message: "record access denied")
-        }
-        let ids = candidateIDs.sorted { $0.uuidString < $1.uuidString }.flatMap { candidateID in
-            withUnsafeBytes(of: candidateID.uuid) { Array($0) }
-        }
-        try withoutActuallyEscaping(body) { escapableBody in
-            let access = SecretAccess(escapableBody)
-            let context = Unmanaged.passUnretained(access).toOpaque()
-            let status = withStringBytes(origin) { originPointer, originLength in
-                withUUIDBytes(id) { idPointer in
-                    ids.withUnsafeBytes { idBytes in
-                        op_core_browser_selected_login(
-                            handle,
-                            idBytes.bindMemory(to: UInt8.self).baseAddress,
-                            candidateIDs.count,
-                            originPointer,
-                            originLength,
-                            idPointer,
-                            context,
-                            vaultSecret
-                        )
-                    }
-                }
-            }
-            if let error = access.error { throw error }
-            try Self.check(status)
-        }
-    }
-
     public func paletteMetadata() throws -> [VaultRecordMetadata] {
         let handle = try currentHandle()
         var output = OpRecordList()
@@ -617,38 +531,6 @@ public final class VaultCore {
         if output.length == 0 { return [] }
         guard let items = output.items else { throw VaultCoreError.invalidBuffer }
         return try (0..<output.length).map { try metadata(from: items[$0]) }
-    }
-
-    public func withPaletteSecret(
-        id: UUID,
-        _ body: (UnsafeRawBufferPointer) throws -> Void
-    ) throws {
-        let handle = try currentHandle()
-        try withoutActuallyEscaping(body) { escapableBody in
-            let access = SecretAccess(escapableBody)
-            let context = Unmanaged.passUnretained(access).toOpaque()
-            let status = withUUIDBytes(id) { idPointer in
-                op_core_with_palette_secret(handle, idPointer, context, vaultSecret)
-            }
-            if let error = access.error { throw error }
-            try Self.check(status)
-        }
-    }
-
-    public func withRecordSecret(
-        id: UUID,
-        _ body: (UnsafeRawBufferPointer) throws -> Void
-    ) throws {
-        let handle = try currentHandle()
-        try withoutActuallyEscaping(body) { escapableBody in
-            let access = SecretAccess(escapableBody)
-            let context = Unmanaged.passUnretained(access).toOpaque()
-            let status = withUUIDBytes(id) { idPointer in
-                op_core_with_secret(handle, idPointer, context, vaultSecret)
-            }
-            if let error = access.error { throw error }
-            try Self.check(status)
-        }
     }
 
     public func configureAgentAudit(url: URL) throws {
@@ -816,15 +698,6 @@ private final class CallbackBridge {
         self.clock = clock
         self.signer = signer
         self.revisions = revisions
-    }
-}
-
-private final class SecretAccess {
-    let body: (UnsafeRawBufferPointer) throws -> Void
-    var error: (any Error)?
-
-    init(_ body: @escaping (UnsafeRawBufferPointer) throws -> Void) {
-        self.body = body
     }
 }
 
@@ -1246,20 +1119,4 @@ private func vaultCommitMerge(
         mergedRevision: mergedRevision,
         commit: true
     )
-}
-
-private func vaultSecret(
-    context: UnsafeMutableRawPointer?,
-    value: UnsafePointer<UInt8>?,
-    valueLength: Int
-) -> OpStatus {
-    guard let context else { return OP_STATUS_CALLBACK_FAILED }
-    let access = Unmanaged<SecretAccess>.fromOpaque(context).takeUnretainedValue()
-    do {
-        try access.body(UnsafeRawBufferPointer(start: value, count: valueLength))
-        return OP_STATUS_OK
-    } catch {
-        access.error = error
-        return OP_STATUS_CALLBACK_FAILED
-    }
 }
