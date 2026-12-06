@@ -135,24 +135,40 @@ final class ConnectionGrantStore: @unchecked Sendable {
 }
 
 final class ScopedVaultAuthorization: VaultAuthorization, @unchecked Sendable {
+    private enum Scope {
+        case client(UUID)
+        case ownerPalette
+    }
+
     private let grants: ConnectionGrantStore
-    private var activeSession: UUID?
+    private var activeScope: Scope?
 
     init(grants: ConnectionGrantStore) {
         self.grants = grants
     }
 
     func scope(to session: UUID) {
-        precondition(activeSession == nil)
-        activeSession = session
+        precondition(activeScope == nil)
+        activeScope = .client(session)
+    }
+
+    func scopeToOwnerPalette() {
+        precondition(activeScope == nil)
+        activeScope = .ownerPalette
     }
 
     func clearScope() {
-        activeSession = nil
+        activeScope = nil
     }
 
     func authorize(project: String, name: String, now: UInt64) throws -> VaultAuthorizationDecision {
-        guard let activeSession else { return .recordDenied }
-        return grants.decision(session: activeSession, project: project, key: name, now: now)
+        switch activeScope {
+        case .client(let session):
+            grants.decision(session: session, project: project, key: name, now: now)
+        case .ownerPalette:
+            .allowed
+        case nil:
+            .recordDenied
+        }
     }
 }

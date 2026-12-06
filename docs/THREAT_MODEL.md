@@ -43,7 +43,7 @@ The test software key providers and Swift callback doubles use deterministic fix
 - A stanza wraps the same DEK for one recipient. Daily unlock has no production provider. Offline recovery implements a private passphrase provider whose wrapping key and derived output are held in zeroizing memory.
 - Recovery uses fresh salts and nonzero wrapping nonces, domain-separated HMAC-SHA-256 and fixed-width stanza encoding. Wrong passphrases and modified HMAC tags fail before trust resolution.
 - The `combine_hybrid_secrets` helper implements the documented SHA3-256 combiner and is covered by a published vector.
-- The C ABI combines callback-produced shared secrets, wraps the DEK in Rust and encodes a bounded hybrid stanza. Sealed and merged envelopes cross the boundary without the DEK or CBOR payload. Recipient lists contain only UUIDs, and each callback receives its operation's recipient UUID. Metadata reads exclude values, notes and conflict bodies. Only the authorized synchronous secret callback exposes a plaintext value, as borrowed UTF-8 bytes that the host must not retain. The fixture host does not perform real ML-KEM or P-256 key agreement.
+- The C ABI combines callback-produced shared secrets, wraps the DEK in Rust and encodes a bounded hybrid stanza. Sealed and merged envelopes cross the boundary without the DEK or CBOR payload. Recipient lists contain only UUIDs, and each callback receives its operation's recipient UUID. Metadata reads exclude values, notes and conflict bodies. The authorized record callback and trusted owner-palette callback expose plaintext only as borrowed UTF-8 bytes that the host must not retain. The fixture host does not perform real ML-KEM or P-256 key agreement.
 
 ### Parsing and canonicalization
 

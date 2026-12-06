@@ -319,6 +319,16 @@ OpStatus op_core_record_list(
     size_t project_length,
     OpRecordList *output);
 
+OpStatus op_core_palette_metadata(
+    OpCore *core,
+    OpRecordList *output);
+
+OpStatus op_core_with_palette_secret(
+    OpCore *core,
+    const uint8_t *record_id,
+    void *context,
+    OpSecretCallback callback);
+
 OpStatus op_core_with_secret(
     OpCore *core,
     const uint8_t *record_id,

@@ -609,6 +609,32 @@ public final class VaultCore {
         }
     }
 
+    public func paletteMetadata() throws -> [VaultRecordMetadata] {
+        let handle = try currentHandle()
+        var output = OpRecordList()
+        defer { op_record_list_free(&output) }
+        try Self.check(op_core_palette_metadata(handle, &output))
+        if output.length == 0 { return [] }
+        guard let items = output.items else { throw VaultCoreError.invalidBuffer }
+        return try (0..<output.length).map { try metadata(from: items[$0]) }
+    }
+
+    public func withPaletteSecret(
+        id: UUID,
+        _ body: (UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        let handle = try currentHandle()
+        try withoutActuallyEscaping(body) { escapableBody in
+            let access = SecretAccess(escapableBody)
+            let context = Unmanaged.passUnretained(access).toOpaque()
+            let status = withUUIDBytes(id) { idPointer in
+                op_core_with_palette_secret(handle, idPointer, context, vaultSecret)
+            }
+            if let error = access.error { throw error }
+            try Self.check(status)
+        }
+    }
+
     public func withRecordSecret(
         id: UUID,
         _ body: (UnsafeRawBufferPointer) throws -> Void

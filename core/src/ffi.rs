@@ -1725,6 +1725,61 @@ pub unsafe extern "C" fn op_core_record_list(
 
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_palette_metadata(
+    core: *mut OpCore,
+    output: *mut OpRecordList,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpRecordList::empty()) };
+    core_value(core, |core| {
+        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
+        let items = records
+            .payload()
+            .records
+            .iter()
+            .filter(|record| !record.deleted)
+            .map(|record| metadata(record, records.revision()))
+            .collect();
+        unsafe { output.write(OpRecordList::from_vec(items)) };
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_with_palette_secret(
+    core: *mut OpCore,
+    record_id: *const u8,
+    context: *mut c_void,
+    callback: Option<OpSecretCallback>,
+) -> i32 {
+    core_value(core, |core| {
+        let callback = callback.ok_or(OpStatus::InvalidArgument)?;
+        let record_id = read_record_id(record_id)?;
+        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
+        let record = records
+            .payload()
+            .records
+            .iter()
+            .find(|record| !record.deleted && record.id == record_id)
+            .ok_or(OpStatus::RecordNotFound)?;
+        let value =
+            std::str::from_utf8(record.value().as_bytes()).map_err(|_| OpStatus::InvalidRecord)?;
+        let status = unsafe { callback(context, value.as_ptr(), value.len()) };
+        if status == OpStatus::Ok as i32 {
+            Ok(OpStatus::Ok as i32)
+        } else {
+            Err(OpStatus::CallbackFailed)
+        }
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn op_core_with_secret(
     core: *mut OpCore,
     record_id: *const u8,

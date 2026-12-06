@@ -152,6 +152,7 @@ public protocol VaultServing {
     ) throws -> VaultRecordMutation
     func deleteRecord(id: UUID, baseRevision: UInt64) throws -> VaultRecordMutation
     func listRecords(project: String) throws -> [VaultRecordMetadata]
+    func paletteMetadata() throws -> [VaultRecordMetadata]
     func browserCandidates(origin: String) throws -> VaultBrowserCandidateSet
     func withSelectedLogin(
         id: UUID,
@@ -160,6 +161,7 @@ public protocol VaultServing {
         _ body: (UnsafeRawBufferPointer) throws -> Void
     ) throws
     func withRecordSecret(id: UUID, _ body: (UnsafeRawBufferPointer) throws -> Void) throws
+    func withPaletteSecret(id: UUID, _ body: (UnsafeRawBufferPointer) throws -> Void) throws
     func commit() throws
     func merge(_ envelope: Data, vaultID: UUID) throws -> Data
     func configureAgentAudit(url: URL) throws
@@ -263,6 +265,10 @@ public final class CoreVaultServing: VaultServing {
         try core.listRecords(project: project)
     }
 
+    public func paletteMetadata() throws -> [VaultRecordMetadata] {
+        try core.paletteMetadata()
+    }
+
     public func browserCandidates(origin: String) throws -> VaultBrowserCandidateSet {
         try core.browserCandidates(origin: origin)
     }
@@ -281,6 +287,13 @@ public final class CoreVaultServing: VaultServing {
         _ body: (UnsafeRawBufferPointer) throws -> Void
     ) throws {
         try core.withRecordSecret(id: id, body)
+    }
+
+    public func withPaletteSecret(
+        id: UUID,
+        _ body: (UnsafeRawBufferPointer) throws -> Void
+    ) throws {
+        try core.withPaletteSecret(id: id, body)
     }
 
     public func commit() throws {
@@ -358,6 +371,7 @@ public final class SerializedVault: @unchecked Sendable {
     private let authorization: ScopedVaultAuthorization
     private var core: (any VaultServing)?
     private var state = State.locked
+    private var epoch: UInt64 = 1
 
     public convenience init(clock: any VaultClock = SystemVaultClock()) {
         let grants = ConnectionGrantStore(clock: clock)
@@ -371,12 +385,24 @@ public final class SerializedVault: @unchecked Sendable {
 
     public func load(_ makeCore: @escaping (any VaultAuthorization) throws -> any VaultServing) throws {
         try executor.sync { [self] in
+            epoch &+= 1
             try? core?.close()
             core = nil
             state = .locked
             let loaded = try makeCore(authorization)
             core = loaded
             state = .ready
+        }
+    }
+
+    func snapshot() -> (status: VaultWireStatus, epoch: UInt64) {
+        executor.sync { [self] in
+            let status: VaultWireStatus = switch state {
+            case .locked: .locked
+            case .ready: .ok
+            case .reloadRequired: .reloadRequired
+            }
+            return (status, epoch)
         }
     }
 
@@ -406,12 +432,83 @@ public final class SerializedVault: @unchecked Sendable {
 
     public func lock() -> VaultReply {
         executor.sync { [self] in
+            epoch &+= 1
             if state != .reloadRequired {
                 try? core?.close()
                 core = nil
                 state = .locked
             }
             return VaultReply(status: state == .reloadRequired ? .reloadRequired : .ok)
+        }
+    }
+
+    func approveGrant(request: VaultGrantRequest, session: ConnectionSession, now: UInt64) -> VaultWireStatus {
+        executor.sync { [self] in
+            let duration = request.duration.rawValue
+            guard state == .ready,
+                  session.isActive,
+                  session.role == .cli,
+                  request.role == .cli,
+                  request.sessionID == session.id,
+                  request.epoch == epoch,
+                  now < request.deadline,
+                  now <= UInt64.max - duration
+            else { return state == .locked ? .locked : state == .reloadRequired ? .reloadRequired : .denied }
+            grants.grant(
+                session: session.id,
+                project: request.project,
+                key: request.key,
+                expiresAt: now + duration
+            )
+            guard session.isActive else {
+                grants.revoke(session: session.id, project: request.project, key: request.key)
+                return .denied
+            }
+            return .ok
+        }
+    }
+
+    public func paletteMetadata() -> VaultReply {
+        executor.sync { [self] in
+            guard state == .ready, let core else { return stateReply() }
+            authorization.scopeToOwnerPalette()
+            defer { authorization.clearScope() }
+            do {
+                let records = try core.paletteMetadata()
+                guard records.count <= VaultWireLimits.metadataCount else {
+                    return VaultReply(status: .limitExceeded)
+                }
+                let metadata = try records.map(Self.metadata)
+                return VaultReply(status: .ok, metadata: metadata)
+            } catch InputFailure.invalid {
+                return VaultReply(status: .unavailable)
+            } catch {
+                return Self.reply(for: error)
+            }
+        }
+    }
+
+    public func withPaletteSecret(id: UUID, _ body: @escaping (UnsafeRawBufferPointer) throws -> Void) -> VaultReply {
+        executor.sync { [self] in
+            guard state == .ready, let core else { return stateReply() }
+            authorization.scopeToOwnerPalette()
+            defer { authorization.clearScope() }
+            do {
+                try core.withPaletteSecret(id: id) { bytes in
+                    guard bytes.count <= VaultWireLimits.secretBytes else { throw InputFailure.limit }
+                    guard String(data: Data(bytes), encoding: .utf8) != nil else {
+                        throw InputFailure.invalid
+                    }
+                    try body(bytes)
+                }
+                return VaultReply(status: .ok)
+            } catch InputFailure.limit {
+                return VaultReply(status: .limitExceeded)
+            } catch InputFailure.invalid {
+                return VaultReply(status: .invalidRequest)
+            } catch {
+                return Self.reply(for: error)
+            }
         }
     }
 
@@ -461,6 +558,7 @@ public final class SerializedVault: @unchecked Sendable {
 
     public func close() throws {
         try executor.sync { [self] in
+            epoch &+= 1
             if state != .reloadRequired { state = .locked }
             try core?.close()
             core = nil
@@ -573,21 +671,7 @@ public final class SerializedVault: @unchecked Sendable {
                 guard records.count <= VaultWireLimits.metadataCount else {
                     return VaultReply(status: .limitExceeded)
                 }
-                let metadata = try records.map { record in
-                    guard let kind = VaultWireSecretKind(rawValue: Int32(record.kind.rawValue)) else {
-                        throw InputFailure.invalid
-                    }
-                    return VaultMetadata(
-                        id: record.id,
-                        project: record.project,
-                        key: record.name,
-                        kind: kind,
-                        url: record.url,
-                        username: record.username,
-                        modified: record.modified,
-                        revision: record.revision
-                    )
-                }
+                let metadata = try records.map(Self.metadata)
                 guard session.isActive else { return VaultReply(status: .denied) }
                 return VaultReply(status: .ok, metadata: metadata)
             } catch InputFailure.invalid {
@@ -727,6 +811,22 @@ public final class SerializedVault: @unchecked Sendable {
         try? core.close()
         self.core = nil
         state = .reloadRequired
+    }
+
+    private static func metadata(_ record: VaultRecordMetadata) throws -> VaultMetadata {
+        guard let kind = VaultWireSecretKind(rawValue: Int32(record.kind.rawValue)) else {
+            throw InputFailure.invalid
+        }
+        return VaultMetadata(
+            id: record.id,
+            project: record.project,
+            key: record.name,
+            kind: kind,
+            url: record.url,
+            username: record.username,
+            modified: record.modified,
+            revision: record.revision
+        )
     }
 
     private static func kind(_ kind: VaultWireSecretKind) -> VaultSecretKind {
