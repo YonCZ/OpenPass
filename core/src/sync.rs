@@ -7,17 +7,25 @@ use crate::error::{Error, Result};
 use crate::format::{self, EnvelopeSigner, KeyProvider};
 use crate::records::VaultRecords;
 
-pub struct MergedEnvelope {
-    encoded: Vec<u8>,
+pub struct PendingMerge {
+    pub records: VaultRecords,
+    pub remote_writer_id: Uuid,
+    pub remote_revision: u64,
+    pub merged_revision: u64,
 }
 
-impl MergedEnvelope {
+pub struct PreparedMerge {
+    encoded: Vec<u8>,
+    pub pending: PendingMerge,
+}
+
+impl PreparedMerge {
     pub fn as_bytes(&self) -> &[u8] {
         &self.encoded
     }
 
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.encoded
+    pub fn into_parts(self) -> (Vec<u8>, PendingMerge) {
+        (self.encoded, self.pending)
     }
 }
 
@@ -27,27 +35,30 @@ pub struct MergeCryptography<'a> {
     pub signer: &'a dyn EnvelopeSigner,
 }
 
-pub fn merge_remote<F, R>(
-    local: &mut VaultRecords,
+pub fn merge_remote<F>(
+    local: &VaultRecords,
     remote_envelope: &[u8],
     cryptography: MergeCryptography<'_>,
     expected_vault_id: Uuid,
     trusted_writer: F,
-    validate_and_advance: R,
-) -> Result<MergedEnvelope>
+) -> Result<PreparedMerge>
 where
     F: FnOnce(Uuid) -> Option<VerifyingKey>,
-    R: FnOnce(Uuid, u64, u64) -> Result<()>,
 {
     if local.vault_id() != expected_vault_id {
         return Err(Error::VaultIdMismatch);
     }
+    let mut authenticated_writer = None;
     let remote_payload = format::open(
         remote_envelope,
         cryptography.opening_provider,
         expected_vault_id,
-        trusted_writer,
+        |writer_device_id| {
+            authenticated_writer = Some(writer_device_id);
+            trusted_writer(writer_device_id)
+        },
     )?;
+    let remote_writer_id = authenticated_writer.ok_or(Error::UntrustedWriter)?;
     let remote = VaultRecords::from_payload(remote_payload, local.device_id())?;
     let remote_revision = remote.revision();
     let merged = local.merge(remote.payload(), local.device_id())?;
@@ -71,7 +82,14 @@ where
         &retained_providers,
     )?;
     let encoded = envelope.to_bytes()?;
-    validate_and_advance(expected_vault_id, remote_revision, merged.revision())?;
-    *local = merged;
-    Ok(MergedEnvelope { encoded })
+    let merged_revision = merged.revision();
+    Ok(PreparedMerge {
+        encoded,
+        pending: PendingMerge {
+            records: merged,
+            remote_writer_id,
+            remote_revision,
+            merged_revision,
+        },
+    })
 }

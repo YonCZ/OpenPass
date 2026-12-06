@@ -236,8 +236,10 @@ public final class VaultCore {
         callbacks.authorize = vaultAuthorize
         callbacks.clock = vaultClock
         callbacks.sign = vaultSign
-        callbacks.validate_and_advance = vaultValidateAndAdvance
-        callbacks.validate_and_advance_merge = vaultValidateAndAdvanceMerge
+        callbacks.preflight_revision = vaultPreflightRevision
+        callbacks.commit_revision = vaultCommitRevision
+        callbacks.preflight_merge = vaultPreflightMerge
+        callbacks.commit_merge = vaultCommitMerge
         var handle: OpaquePointer?
         try withUUIDBytes(deviceID) { deviceID in
             try Self.check(op_core_create(deviceID, callbacks, &handle))
@@ -284,6 +286,14 @@ public final class VaultCore {
         return try outputEnvelope(output)
     }
 
+    public func commitPending() throws {
+        try Self.check(op_core_commit_pending(try currentHandle()))
+    }
+
+    public func discardPending() throws {
+        try Self.check(op_core_discard_pending(try currentHandle()))
+    }
+
     public func open(_ envelope: Data, expectedVaultID: UUID, recipientID: UUID) throws {
         let handle = try currentHandle()
         try withUUIDBytes(expectedVaultID) { vaultID in
@@ -319,14 +329,16 @@ public final class VaultCore {
         }
     }
 
-    public func merge(_ envelope: Data, expectedVaultID: UUID, recipientIDs: [UUID]) throws -> Data {
+    public func merge(
+        _ envelope: Data,
+        expectedVaultID: UUID,
+        openingRecipientID: UUID,
+        retainedRecipientIDs: [UUID]
+    ) throws -> Data {
         let handle = try currentHandle()
         var output = OpBuffer(data: nil, length: 0)
         defer { op_buffer_free(&output) }
-        guard let openingRecipientID = recipientIDs.last else {
-            throw VaultCoreError.operation(code: OP_STATUS_INVALID_STANZA, message: "invalid stanza")
-        }
-        let recipients = recipientBytes(recipientIDs)
+        let recipients = recipientBytes(retainedRecipientIDs)
         try withUUIDBytes(expectedVaultID) { vaultID in
             try withUUIDBytes(openingRecipientID) { openingRecipient in
                 try envelope.withUnsafeBytes { bytes in
@@ -339,7 +351,7 @@ public final class VaultCore {
                                 vaultID,
                                 openingRecipient,
                                 recipientBytes.bindMemory(to: UInt8.self).baseAddress,
-                                Set(recipientIDs).count,
+                                retainedRecipientIDs.isEmpty ? 0 : Set(retainedRecipientIDs).count,
                                 &output
                             )
                         )
@@ -357,6 +369,43 @@ public final class VaultCore {
         kind: VaultSecretKind,
         value: String
     ) throws -> VaultRecordMutation {
+        try createRecord(
+            project: project,
+            name: name,
+            kind: kind,
+            value: value,
+            input: nil
+        )
+    }
+
+    @discardableResult
+    public func createRecord(
+        project: String,
+        name: String,
+        kind: VaultSecretKind,
+        value: String,
+        url: String?,
+        username: String?,
+        notes: String?
+    ) throws -> VaultRecordMutation {
+        try withRecordInput(url: url, username: username, notes: notes) { input in
+            try createRecord(
+                project: project,
+                name: name,
+                kind: kind,
+                value: value,
+                input: input
+            )
+        }
+    }
+
+    private func createRecord(
+        project: String,
+        name: String,
+        kind: VaultSecretKind,
+        value: String,
+        input: UnsafePointer<OpRecordInput>?
+    ) throws -> VaultRecordMutation {
         let handle = try currentHandle()
         var output = OpRecordMutation()
         return try withStringBytes(project) { projectPointer, projectLength in
@@ -372,7 +421,7 @@ public final class VaultCore {
                             kind.rawValue,
                             valuePointer,
                             valueLength,
-                            nil,
+                            input,
                             &output
                         )
                     )
@@ -388,6 +437,34 @@ public final class VaultCore {
         baseRevision: UInt64,
         value: String
     ) throws -> VaultRecordMutation {
+        try updateRecord(id: id, baseRevision: baseRevision, value: value, input: nil)
+    }
+
+    @discardableResult
+    public func updateRecord(
+        id: UUID,
+        baseRevision: UInt64,
+        value: String,
+        url: String?,
+        username: String?,
+        notes: String?
+    ) throws -> VaultRecordMutation {
+        try withRecordInput(url: url, username: username, notes: notes) { input in
+            try updateRecord(
+                id: id,
+                baseRevision: baseRevision,
+                value: value,
+                input: input
+            )
+        }
+    }
+
+    private func updateRecord(
+        id: UUID,
+        baseRevision: UInt64,
+        value: String,
+        input: UnsafePointer<OpRecordInput>?
+    ) throws -> VaultRecordMutation {
         let handle = try currentHandle()
         var output = OpRecordMutation()
         return try withUUIDBytes(id) { idPointer in
@@ -399,7 +476,7 @@ public final class VaultCore {
                         baseRevision,
                         valuePointer,
                         valueLength,
-                        nil,
+                        input,
                         &output
                     )
                 )
@@ -776,6 +853,43 @@ private func withStringBytes<Result>(
     }
 }
 
+private func withOptionalStringBytes<Result>(
+    _ value: String?,
+    _ body: (UnsafePointer<UInt8>?, Int) throws -> Result
+) rethrows -> Result {
+    guard let value else { return try body(nil, 0) }
+    let bytes = Array(value.utf8)
+    let storage = bytes.isEmpty ? [UInt8.zero] : bytes
+    return try storage.withUnsafeBytes { rawBytes in
+        try body(rawBytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+    }
+}
+
+private func withRecordInput<Result>(
+    url: String?,
+    username: String?,
+    notes: String?,
+    _ body: (UnsafePointer<OpRecordInput>?) throws -> Result
+) rethrows -> Result {
+    try withOptionalStringBytes(url) { urlPointer, urlLength in
+        try withOptionalStringBytes(username) { usernamePointer, usernameLength in
+            try withOptionalStringBytes(notes) { notesPointer, notesLength in
+                var input = OpRecordInput(
+                    url: urlPointer,
+                    url_length: urlLength,
+                    username: usernamePointer,
+                    username_length: usernameLength,
+                    notes: notesPointer,
+                    notes_length: notesLength
+                )
+                return try withUnsafePointer(to: &input) { pointer in
+                    try body(pointer)
+                }
+            }
+        }
+    }
+}
+
 private func string(from pointer: UnsafePointer<UInt8>?, length: Int) -> String? {
     guard let pointer else { return length == 0 ? "" : nil }
     return String(decoding: UnsafeBufferPointer(start: pointer, count: length), as: UTF8.self)
@@ -821,9 +935,12 @@ private func data(from pointer: UnsafePointer<UInt8>?, length: Int) -> Data? {
 }
 
 private func copy(_ source: Data, to pointer: UnsafeMutablePointer<UInt8>?, length: Int) -> Bool {
-    guard let pointer, source.count == length else { return false }
+    guard source.count == length else { return false }
+    if length == 0 { return true }
+    guard let pointer else { return false }
     source.withUnsafeBytes { bytes in
-        pointer.update(from: bytes.bindMemory(to: UInt8.self).baseAddress!, count: length)
+        guard let source = bytes.bindMemory(to: UInt8.self).baseAddress else { return }
+        pointer.update(from: source, count: length)
     }
     return true
 }
@@ -969,45 +1086,140 @@ private func vaultSign(
     }
 }
 
-private func vaultValidateAndAdvance(
-    context: UnsafeMutableRawPointer?,
-    vaultID: UnsafePointer<UInt8>?,
-    revision: UInt64
-) -> OpStatus {
-    guard let bridge = bridge(context), let vaultID = uuid(from: vaultID) else {
-        return OP_STATUS_CALLBACK_FAILED
-    }
+private func revisionStatus(_ operation: () throws -> Void) -> OpStatus {
     do {
-        try bridge.revisions.validateAndAdvance(vaultID: vaultID, to: revision)
+        try operation()
         return OP_STATUS_OK
     } catch KeychainStoreError.revisionRegression(_, _) {
         return OP_STATUS_REVISION_ROLLBACK
+    } catch KeychainStoreError.writerLimitExceeded {
+        return OP_STATUS_LIMIT_EXCEEDED
     } catch {
         return OP_STATUS_CALLBACK_FAILED
     }
 }
 
-private func vaultValidateAndAdvanceMerge(
+private func localRevisionStatus(
     context: UnsafeMutableRawPointer?,
     vaultID: UnsafePointer<UInt8>?,
+    writerDeviceID: UnsafePointer<UInt8>?,
+    revision: UInt64,
+    commit: Bool
+) -> OpStatus {
+    guard let bridge = bridge(context),
+          let vaultID = uuid(from: vaultID),
+          let writerDeviceID = uuid(from: writerDeviceID)
+    else { return OP_STATUS_CALLBACK_FAILED }
+    return revisionStatus {
+        if commit {
+            try bridge.revisions.commit(
+                vaultID: vaultID,
+                writerDeviceID: writerDeviceID,
+                to: revision
+            )
+        } else {
+            try bridge.revisions.preflight(
+                vaultID: vaultID,
+                writerDeviceID: writerDeviceID,
+                to: revision
+            )
+        }
+    }
+}
+
+private func vaultPreflightRevision(
+    context: UnsafeMutableRawPointer?,
+    vaultID: UnsafePointer<UInt8>?,
+    writerDeviceID: UnsafePointer<UInt8>?,
+    revision: UInt64
+) -> OpStatus {
+    localRevisionStatus(
+        context: context,
+        vaultID: vaultID,
+        writerDeviceID: writerDeviceID,
+        revision: revision,
+        commit: false
+    )
+}
+
+private func vaultCommitRevision(
+    context: UnsafeMutableRawPointer?,
+    vaultID: UnsafePointer<UInt8>?,
+    writerDeviceID: UnsafePointer<UInt8>?,
+    revision: UInt64
+) -> OpStatus {
+    localRevisionStatus(
+        context: context,
+        vaultID: vaultID,
+        writerDeviceID: writerDeviceID,
+        revision: revision,
+        commit: true
+    )
+}
+
+private func mergeRevisionStatus(
+    context: UnsafeMutableRawPointer?,
+    vaultID: UnsafePointer<UInt8>?,
+    remoteWriterDeviceID: UnsafePointer<UInt8>?,
+    remoteRevision: UInt64,
+    mergedRevision: UInt64,
+    commit: Bool
+) -> OpStatus {
+    guard let bridge = bridge(context),
+          let vaultID = uuid(from: vaultID),
+          let remoteWriterDeviceID = uuid(from: remoteWriterDeviceID)
+    else { return OP_STATUS_CALLBACK_FAILED }
+    return revisionStatus {
+        if commit {
+            try bridge.revisions.commit(
+                vaultID: vaultID,
+                remoteWriterDeviceID: remoteWriterDeviceID,
+                remoteRevision: remoteRevision,
+                mergedRevision: mergedRevision
+            )
+        } else {
+            try bridge.revisions.preflight(
+                vaultID: vaultID,
+                remoteWriterDeviceID: remoteWriterDeviceID,
+                remoteRevision: remoteRevision,
+                mergedRevision: mergedRevision
+            )
+        }
+    }
+}
+
+private func vaultPreflightMerge(
+    context: UnsafeMutableRawPointer?,
+    vaultID: UnsafePointer<UInt8>?,
+    remoteWriterDeviceID: UnsafePointer<UInt8>?,
     remoteRevision: UInt64,
     mergedRevision: UInt64
 ) -> OpStatus {
-    guard let bridge = bridge(context), let vaultID = uuid(from: vaultID) else {
-        return OP_STATUS_CALLBACK_FAILED
-    }
-    do {
-        try bridge.revisions.validateAndAdvance(
-            vaultID: vaultID,
-            remoteRevision: remoteRevision,
-            mergedRevision: mergedRevision
-        )
-        return OP_STATUS_OK
-    } catch KeychainStoreError.revisionRegression(_, _) {
-        return OP_STATUS_REVISION_ROLLBACK
-    } catch {
-        return OP_STATUS_CALLBACK_FAILED
-    }
+    mergeRevisionStatus(
+        context: context,
+        vaultID: vaultID,
+        remoteWriterDeviceID: remoteWriterDeviceID,
+        remoteRevision: remoteRevision,
+        mergedRevision: mergedRevision,
+        commit: false
+    )
+}
+
+private func vaultCommitMerge(
+    context: UnsafeMutableRawPointer?,
+    vaultID: UnsafePointer<UInt8>?,
+    remoteWriterDeviceID: UnsafePointer<UInt8>?,
+    remoteRevision: UInt64,
+    mergedRevision: UInt64
+) -> OpStatus {
+    mergeRevisionStatus(
+        context: context,
+        vaultID: vaultID,
+        remoteWriterDeviceID: remoteWriterDeviceID,
+        remoteRevision: remoteRevision,
+        mergedRevision: mergedRevision,
+        commit: true
+    )
 }
 
 private func vaultSecret(

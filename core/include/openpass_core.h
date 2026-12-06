@@ -196,11 +196,13 @@ typedef OpStatus (*OpSignCallback)(
 typedef OpStatus (*OpRevisionCallback)(
     void *context,
     const uint8_t *vault_id,
+    const uint8_t *writer_device_id,
     uint64_t revision);
 
 typedef OpStatus (*OpMergeRevisionCallback)(
     void *context,
     const uint8_t *vault_id,
+    const uint8_t *remote_writer_device_id,
     uint64_t remote_revision,
     uint64_t merged_revision);
 
@@ -217,8 +219,10 @@ typedef struct OpCallbacks {
     OpAuthorizeCallback authorize;
     OpClockCallback clock;
     OpSignCallback sign;
-    OpRevisionCallback validate_and_advance;
-    OpMergeRevisionCallback validate_and_advance_merge;
+    OpRevisionCallback preflight_revision;
+    OpRevisionCallback commit_revision;
+    OpMergeRevisionCallback preflight_merge;
+    OpMergeRevisionCallback commit_merge;
 } OpCallbacks;
 
 const char *op_status_message(OpStatus status);
@@ -240,6 +244,9 @@ OpStatus op_core_seal_recipients(
     const uint8_t *recipients,
     size_t recipient_count,
     OpBuffer *output);
+
+OpStatus op_core_commit_pending(OpCore *core);
+OpStatus op_core_discard_pending(OpCore *core);
 
 OpStatus op_core_open(
     OpCore *core,

@@ -416,12 +416,17 @@ pub type OpSignCallback = unsafe extern "C" fn(
     signature_length: usize,
 ) -> i32;
 
-pub type OpRevisionCallback =
-    unsafe extern "C" fn(context: *mut c_void, vault_id: *const u8, revision: u64) -> i32;
+pub type OpRevisionCallback = unsafe extern "C" fn(
+    context: *mut c_void,
+    vault_id: *const u8,
+    writer_device_id: *const u8,
+    revision: u64,
+) -> i32;
 
 pub type OpMergeRevisionCallback = unsafe extern "C" fn(
     context: *mut c_void,
     vault_id: *const u8,
+    remote_writer_device_id: *const u8,
     remote_revision: u64,
     merged_revision: u64,
 ) -> i32;
@@ -436,12 +441,26 @@ pub struct OpCallbacks {
     pub authorize: Option<OpAuthorizeCallback>,
     pub clock: Option<OpClockCallback>,
     pub sign: Option<OpSignCallback>,
-    pub validate_and_advance: Option<OpRevisionCallback>,
-    pub validate_and_advance_merge: Option<OpMergeRevisionCallback>,
+    pub preflight_revision: Option<OpRevisionCallback>,
+    pub commit_revision: Option<OpRevisionCallback>,
+    pub preflight_merge: Option<OpMergeRevisionCallback>,
+    pub commit_merge: Option<OpMergeRevisionCallback>,
+}
+
+struct PendingLocalCommit {
+    vault_id: Uuid,
+    writer_device_id: Uuid,
+    revision: u64,
+}
+
+enum PendingCommit {
+    Local(PendingLocalCommit),
+    Merge(crate::sync::PendingMerge),
 }
 
 struct CoreState {
     records: Option<VaultRecords>,
+    pending: Option<PendingCommit>,
     agents: BTreeMap<String, RegisteredAgent>,
     audit: SharedAudit,
     agent_activity: bool,
@@ -478,6 +497,7 @@ impl OpCore {
         Self {
             state: CoreState {
                 records: None,
+                pending: None,
                 agents: BTreeMap::new(),
                 audit: SharedAudit::in_memory(),
                 agent_activity: false,
@@ -820,34 +840,43 @@ fn revision_status(status: i32) -> std::result::Result<(), OpStatus> {
     match status {
         status if status == OpStatus::Ok as i32 => Ok(()),
         status if status == OpStatus::RevisionRollback as i32 => Err(OpStatus::RevisionRollback),
+        status if status == OpStatus::LimitExceeded as i32 => Err(OpStatus::LimitExceeded),
         _ => Err(OpStatus::CallbackFailed),
     }
 }
 
-fn validate_and_advance(
+fn revision_callback(
+    callback: Option<OpRevisionCallback>,
     callbacks: OpCallbacks,
     vault_id: Uuid,
+    writer_device_id: Uuid,
     revision: u64,
 ) -> std::result::Result<(), OpStatus> {
-    let callback = callbacks
-        .validate_and_advance
-        .ok_or(OpStatus::CallbackFailed)?;
-    revision_status(unsafe { callback(callbacks.context, vault_id.as_bytes().as_ptr(), revision) })
-}
-
-fn validate_and_advance_merge(
-    callbacks: OpCallbacks,
-    vault_id: Uuid,
-    remote_revision: u64,
-    merged_revision: u64,
-) -> std::result::Result<(), OpStatus> {
-    let callback = callbacks
-        .validate_and_advance_merge
-        .ok_or(OpStatus::CallbackFailed)?;
+    let callback = callback.ok_or(OpStatus::CallbackFailed)?;
     revision_status(unsafe {
         callback(
             callbacks.context,
             vault_id.as_bytes().as_ptr(),
+            writer_device_id.as_bytes().as_ptr(),
+            revision,
+        )
+    })
+}
+
+fn merge_revision_callback(
+    callback: Option<OpMergeRevisionCallback>,
+    callbacks: OpCallbacks,
+    vault_id: Uuid,
+    remote_writer_device_id: Uuid,
+    remote_revision: u64,
+    merged_revision: u64,
+) -> std::result::Result<(), OpStatus> {
+    let callback = callback.ok_or(OpStatus::CallbackFailed)?;
+    revision_status(unsafe {
+        callback(
+            callbacks.context,
+            vault_id.as_bytes().as_ptr(),
+            remote_writer_device_id.as_bytes().as_ptr(),
             remote_revision,
             merged_revision,
         )
@@ -1055,7 +1084,8 @@ pub unsafe extern "C" fn op_core_create(
             || callbacks.authorize.is_none()
             || callbacks.clock.is_none()
             || callbacks.sign.is_none()
-            || callbacks.validate_and_advance.is_none()
+            || callbacks.preflight_revision.is_none()
+            || callbacks.commit_revision.is_none()
         {
             return Err(OpStatus::InvalidArgument);
         }
@@ -1091,7 +1121,7 @@ pub unsafe extern "C" fn op_core_destroy(core: *mut OpCore) -> i32 {
 pub unsafe extern "C" fn op_core_create_vault(core: *mut OpCore, vault_id: *const u8) -> i32 {
     core_value(core, |core| {
         let vault_id = unsafe { read_array::<16>(vault_id) }.ok_or(OpStatus::InvalidArgument)?;
-        if core.records.is_some() {
+        if core.records.is_some() || core.pending.is_some() {
             return Err(OpStatus::InvalidState);
         }
         core.records = Some(VaultRecords::new(
@@ -1126,6 +1156,9 @@ pub unsafe extern "C" fn op_core_seal_recipients(
     }
     unsafe { output.write(OpBuffer::empty()) };
     core_value(core, |core| {
+        if core.pending.is_some() {
+            return Err(OpStatus::InvalidState);
+        }
         let providers = callback_providers(core.callbacks, recipients, recipient_count)?;
         let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
         let signer = CallbackSigner {
@@ -1139,8 +1172,59 @@ pub unsafe extern "C" fn op_core_seal_recipients(
             &provider_refs(&providers),
         ))?;
         let encoded = map_result(envelope.to_bytes())?;
-        validate_and_advance(core.callbacks, records.vault_id(), records.revision())?;
+        let pending = PendingLocalCommit {
+            vault_id: records.vault_id(),
+            writer_device_id: core.device_id,
+            revision: records.revision(),
+        };
+        revision_callback(
+            core.callbacks.preflight_revision,
+            core.callbacks,
+            pending.vault_id,
+            pending.writer_device_id,
+            pending.revision,
+        )?;
+        core.pending = Some(PendingCommit::Local(pending));
         unsafe { output.write(OpBuffer::from_vec(encoded)) };
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_commit_pending(core: *mut OpCore) -> i32 {
+    core_value(core, |core| {
+        match core.pending.as_ref().ok_or(OpStatus::InvalidState)? {
+            PendingCommit::Local(pending) => revision_callback(
+                core.callbacks.commit_revision,
+                core.callbacks,
+                pending.vault_id,
+                pending.writer_device_id,
+                pending.revision,
+            )?,
+            PendingCommit::Merge(pending) => merge_revision_callback(
+                core.callbacks.commit_merge,
+                core.callbacks,
+                pending.records.vault_id(),
+                pending.remote_writer_id,
+                pending.remote_revision,
+                pending.merged_revision,
+            )?,
+        }
+        if let Some(PendingCommit::Merge(pending)) = core.pending.take() {
+            core.records = Some(pending.records);
+        }
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_discard_pending(core: *mut OpCore) -> i32 {
+    core_value(core, |core| {
+        core.pending = None;
         Ok(OpStatus::Ok as i32)
     })
     .unwrap_or_else(|status| status as i32)
@@ -1178,6 +1262,9 @@ pub unsafe extern "C" fn op_core_open_recipients(
     recipient_count: usize,
 ) -> i32 {
     core_value(core, |core| {
+        if core.pending.is_some() {
+            return Err(OpStatus::InvalidState);
+        }
         let encoded = unsafe { input_slice(encoded, encoded_length) }.ok_or({
             if encoded_length > MAX_ENVELOPE_BYTES {
                 OpStatus::LimitExceeded
@@ -1190,14 +1277,37 @@ pub unsafe extern "C" fn op_core_open_recipients(
         let expected_vault_id = Uuid::from_bytes(expected_vault_id);
         let providers = callback_providers(core.callbacks, recipients, recipient_count)?;
         let callbacks = core.callbacks;
+        let mut authenticated_writer = None;
         let payload = map_result(format::open_recipients(
             encoded,
             &provider_refs(&providers),
             expected_vault_id,
-            |writer_device_id| verifying_key(callbacks, writer_device_id),
+            |writer_device_id| {
+                authenticated_writer = Some(writer_device_id);
+                verifying_key(callbacks, writer_device_id)
+            },
         ))?;
+        let writer_device_id = authenticated_writer.ok_or(OpStatus::UntrustedWriter)?;
         let records = map_result(VaultRecords::from_payload(payload, core.device_id))?;
-        validate_and_advance(callbacks, records.vault_id(), records.revision())?;
+        let pending = PendingLocalCommit {
+            vault_id: records.vault_id(),
+            writer_device_id,
+            revision: records.revision(),
+        };
+        revision_callback(
+            callbacks.preflight_revision,
+            callbacks,
+            pending.vault_id,
+            pending.writer_device_id,
+            pending.revision,
+        )?;
+        revision_callback(
+            callbacks.commit_revision,
+            callbacks,
+            pending.vault_id,
+            pending.writer_device_id,
+            pending.revision,
+        )?;
         core.records = Some(records);
         Ok(OpStatus::Ok as i32)
     })
@@ -1221,6 +1331,9 @@ pub unsafe extern "C" fn op_core_merge(
     }
     unsafe { output.write(OpBuffer::empty()) };
     core_value(core, |core| {
+        if core.pending.is_some() {
+            return Err(OpStatus::InvalidState);
+        }
         let encoded = unsafe { input_slice(encoded, encoded_length) }.ok_or({
             if encoded_length > MAX_ENVELOPE_BYTES {
                 OpStatus::LimitExceeded
@@ -1238,13 +1351,13 @@ pub unsafe extern "C" fn op_core_merge(
             retained_recipient_count,
         )?;
         let callbacks = core.callbacks;
-        let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
+        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
         let retained_providers = provider_refs(&providers);
         let signer = CallbackSigner {
             callbacks,
             device_id: core.device_id,
         };
-        let merged = map_result(crate::sync::merge_remote(
+        let (merged, pending) = map_result(crate::sync::merge_remote(
             records,
             encoded,
             crate::sync::MergeCryptography {
@@ -1254,18 +1367,18 @@ pub unsafe extern "C" fn op_core_merge(
             },
             expected_vault_id,
             |writer_device_id| verifying_key(callbacks, writer_device_id),
-            |vault_id, remote_revision, merged_revision| {
-                validate_and_advance_merge(callbacks, vault_id, remote_revision, merged_revision)
-                    .map_err(|status| {
-                        if status == OpStatus::RevisionRollback {
-                            Error::RevisionRollback
-                        } else {
-                            Error::CallbackFailed
-                        }
-                    })
-            },
-        ))?;
-        unsafe { output.write(OpBuffer::from_vec(merged.into_bytes())) };
+        ))?
+        .into_parts();
+        merge_revision_callback(
+            callbacks.preflight_merge,
+            callbacks,
+            pending.records.vault_id(),
+            pending.remote_writer_id,
+            pending.remote_revision,
+            pending.merged_revision,
+        )?;
+        core.pending = Some(PendingCommit::Merge(pending));
+        unsafe { output.write(OpBuffer::from_vec(merged)) };
         Ok(OpStatus::Ok as i32)
     })
     .unwrap_or_else(|status| status as i32)
@@ -1350,6 +1463,16 @@ fn owned_text(value: &str) -> OpBuffer {
     OpBuffer::from_vec(value.as_bytes().to_vec())
 }
 
+fn optional_owned_text(value: Option<&str>) -> OpBuffer {
+    let Some(value) = value else {
+        return OpBuffer::empty();
+    };
+    let bytes = value.as_bytes().to_vec().into_boxed_slice();
+    let length = bytes.len();
+    let data = Box::into_raw(bytes) as *mut u8;
+    OpBuffer { data, length }
+}
+
 fn metadata(record: &VaultRecord, revision: u64) -> OpRecordMetadata {
     OpRecordMetadata {
         id: *record.id.as_bytes(),
@@ -1361,16 +1484,8 @@ fn metadata(record: &VaultRecord, revision: u64) -> OpRecordMetadata {
             SecretKind::Login => 2,
             SecretKind::Note => 3,
         },
-        url: record
-            .url
-            .as_deref()
-            .map(owned_text)
-            .unwrap_or_else(OpBuffer::empty),
-        username: record
-            .username
-            .as_deref()
-            .map(owned_text)
-            .unwrap_or_else(OpBuffer::empty),
+        url: optional_owned_text(record.url.as_deref()),
+        username: optional_owned_text(record.username.as_deref()),
         modified: record.modified,
         revision,
     }
@@ -1407,6 +1522,9 @@ pub unsafe extern "C" fn op_core_record_create(
         let value = unsafe { input_text(value, value_length)? };
         let input = unsafe { record_input(input)? };
         let kind = record_kind(kind)?;
+        if core.pending.is_some() {
+            return Err(OpStatus::InvalidState);
+        }
         let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
         let now = map_result(trusted_now(core.callbacks))?;
         let authorization = BrokerAuthorization {
@@ -1449,6 +1567,9 @@ pub unsafe extern "C" fn op_core_record_update(
         let record_id = read_record_id(record_id)?;
         let value = unsafe { input_text(value, value_length)? };
         let input = unsafe { record_input(input)? };
+        if core.pending.is_some() {
+            return Err(OpStatus::InvalidState);
+        }
         let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
         let now = map_result(trusted_now(core.callbacks))?;
         let authorization = BrokerAuthorization {
@@ -1491,6 +1612,9 @@ pub unsafe extern "C" fn op_core_record_delete(
     unsafe { output.write(OpRecordMutation::empty()) };
     core_value(core, |core| {
         let record_id = read_record_id(record_id)?;
+        if core.pending.is_some() {
+            return Err(OpStatus::InvalidState);
+        }
         let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
         let now = map_result(trusted_now(core.callbacks))?;
         let authorization = BrokerAuthorization {
@@ -1522,6 +1646,9 @@ pub unsafe extern "C" fn op_core_record_resolve(
         let competing_record_id = read_record_id(competing_record_id)?;
         let reason = conflict_reason(reason)?;
         let resolution = conflict_resolution(resolution)?;
+        if core.pending.is_some() {
+            return Err(OpStatus::InvalidState);
+        }
         let records = core.records.as_mut().ok_or(OpStatus::InvalidState)?;
         let now = map_result(trusted_now(core.callbacks))?;
         let authorization = BrokerAuthorization {

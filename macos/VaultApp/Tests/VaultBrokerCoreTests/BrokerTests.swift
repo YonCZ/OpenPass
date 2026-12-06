@@ -62,36 +62,79 @@ private struct ServingSigner: VaultWriterSigner {
 }
 
 private final class ServingRevisions: VaultRevisionStore {
-    private var values: [UUID: UInt64] = [:]
+    struct Failure: Error {}
 
-    func validateAndAdvance(vaultID: UUID, to revision: UInt64) throws {
+    private(set) var values: [UUID: UInt64] = [:]
+    private(set) var writerValues: [UUID: [UUID: UInt64]] = [:]
+    var failCommits = false
+    var onCommit: (() -> Void)?
+
+    func preflight(vaultID: UUID, writerDeviceID: UUID, to revision: UInt64) throws {
+        try validateLocal(vaultID: vaultID, revision: revision)
+    }
+
+    func commit(vaultID: UUID, writerDeviceID: UUID, to revision: UInt64) throws {
+        if failCommits { throw Failure() }
+        try validateLocal(vaultID: vaultID, revision: revision)
+        onCommit?()
+        values[vaultID] = revision
+    }
+
+    func preflight(
+        vaultID: UUID,
+        remoteWriterDeviceID: UUID,
+        remoteRevision: UInt64,
+        mergedRevision: UInt64
+    ) throws {
+        try validateMerge(
+            vaultID: vaultID,
+            writer: remoteWriterDeviceID,
+            remote: remoteRevision,
+            merged: mergedRevision
+        )
+    }
+
+    func commit(
+        vaultID: UUID,
+        remoteWriterDeviceID: UUID,
+        remoteRevision: UInt64,
+        mergedRevision: UInt64
+    ) throws {
+        if failCommits { throw Failure() }
+        try validateMerge(
+            vaultID: vaultID,
+            writer: remoteWriterDeviceID,
+            remote: remoteRevision,
+            merged: mergedRevision
+        )
+        onCommit?()
+        values[vaultID] = mergedRevision
+        writerValues[vaultID, default: [:]][remoteWriterDeviceID] = remoteRevision
+    }
+
+    private func validateLocal(vaultID: UUID, revision: UInt64) throws {
         let stored = values[vaultID] ?? 0
         guard revision >= stored else {
             throw KeychainStoreError.revisionRegression(stored: stored, requested: revision)
         }
-        values[vaultID] = revision
     }
 
-    func validateAndAdvance(
-        vaultID: UUID,
-        remoteRevision: UInt64,
-        mergedRevision: UInt64
-    ) throws {
-        let stored = values[vaultID] ?? 0
-        guard remoteRevision >= stored else {
-            throw KeychainStoreError.revisionRegression(stored: stored, requested: remoteRevision)
+    private func validateMerge(vaultID: UUID, writer: UUID, remote: UInt64, merged: UInt64) throws {
+        let writerFloor = writerValues[vaultID]?[writer] ?? 0
+        guard remote >= writerFloor else {
+            throw KeychainStoreError.revisionRegression(stored: writerFloor, requested: remote)
         }
-        guard mergedRevision > max(remoteRevision, stored) else {
-            throw KeychainStoreError.invalidMergeRevision(remote: remoteRevision, merged: mergedRevision)
+        guard merged > max(remote, values[vaultID] ?? 0) else {
+            throw KeychainStoreError.invalidMergeRevision(remote: remote, merged: merged)
         }
-        values[vaultID] = mergedRevision
     }
 }
 
 private func servingCore(
     deviceID: UUID,
     recipientIDs: [UUID],
-    signingKey: Curve25519.Signing.PrivateKey
+    signingKey: Curve25519.Signing.PrivateKey,
+    revisions: ServingRevisions = ServingRevisions()
 ) throws -> VaultCore {
     let providers: [(UUID, any HybridCryptography)] = recipientIDs.map { ($0, ServingHybrid()) }
     return try VaultCore(
@@ -101,7 +144,7 @@ private func servingCore(
         authorization: ServingAuthorization(),
         clock: TestClock(),
         signer: ServingSigner(signingKey: signingKey),
-        revisions: ServingRevisions()
+        revisions: revisions
     )
 }
 
@@ -113,6 +156,7 @@ private final class MockVault: VaultServing {
     private struct Record {
         var metadata: VaultRecordMetadata
         var value: String
+        var notes: String = ""
     }
 
     private let authorization: any VaultAuthorization
@@ -138,6 +182,26 @@ private final class MockVault: VaultServing {
         kind: VaultSecretKind,
         value: String
     ) throws -> VaultRecordMutation {
+        try createRecord(
+            project: project,
+            name: name,
+            kind: kind,
+            value: value,
+            url: nil,
+            username: nil,
+            notes: nil
+        )
+    }
+
+    func createRecord(
+        project: String,
+        name: String,
+        kind: VaultSecretKind,
+        value: String,
+        url: String?,
+        username: String?,
+        notes: String?
+    ) throws -> VaultRecordMutation {
         try require(project: project, key: name)
         revision += 1
         let id = UUID()
@@ -147,12 +211,13 @@ private final class MockVault: VaultServing {
                 project: project,
                 name: name,
                 kind: kind,
-                url: nil,
-                username: nil,
+                url: url,
+                username: username,
                 modified: 100,
                 revision: revision
             ),
-            value: value
+            value: value,
+            notes: notes ?? ""
         ))
         return VaultRecordMutation(id: id, revision: revision)
     }
@@ -168,6 +233,32 @@ private final class MockVault: VaultServing {
         records[index].value = value
         records[index].metadata = replacingRevision(records[index].metadata, revision: revision)
         return VaultRecordMutation(id: id, revision: revision)
+    }
+
+    func updateRecord(
+        id: UUID,
+        baseRevision: UInt64,
+        value: String,
+        url: String?,
+        username: String?,
+        notes: String?
+    ) throws -> VaultRecordMutation {
+        let mutation = try updateRecord(id: id, baseRevision: baseRevision, value: value)
+        guard let index = records.firstIndex(where: { $0.metadata.id == id }) else {
+            throw VaultCoreError.operation(code: 22, message: "not found")
+        }
+        records[index].metadata = VaultRecordMetadata(
+            id: id,
+            project: records[index].metadata.project,
+            name: records[index].metadata.name,
+            kind: records[index].metadata.kind,
+            url: url,
+            username: username,
+            modified: records[index].metadata.modified,
+            revision: mutation.revision
+        )
+        records[index].notes = notes ?? ""
+        return mutation
     }
 
     func deleteRecord(id: UUID, baseRevision: UInt64) throws -> VaultRecordMutation {
@@ -646,14 +737,38 @@ func coreServingCommitsAndMergesForEveryRetainedRecipient() throws {
     let deviceID = UUID()
     let recipients = [UUID(), UUID()]
     let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 7, count: 32))
-    let core = try servingCore(deviceID: deviceID, recipientIDs: recipients, signingKey: signingKey)
+    let revisions = ServingRevisions()
+    var events: [String] = []
+    revisions.onCommit = { events.append("commit") }
+    let core = try servingCore(
+        deviceID: deviceID,
+        recipientIDs: recipients,
+        signingKey: signingKey,
+        revisions: revisions
+    )
     try core.createVault(id: vaultID)
     var writes: [Data] = []
-    let serving = CoreVaultServing(core: core, recipientIDs: recipients) { writes.append($0) }
-    let local = try serving.createRecord(project: "acme", name: "LOCAL", kind: .apiKey, value: "local")
+    let serving = CoreVaultServing(
+        core: core,
+        openingRecipientID: recipients[1],
+        retainedRecipientIDs: recipients
+    ) {
+        events.append("write")
+        writes.append($0)
+    }
+    let local = try serving.createRecord(
+        project: "acme",
+        name: "LOCAL",
+        kind: .login,
+        value: "local",
+        url: "https://example.com/login",
+        username: "person@example.test",
+        notes: "volatile fixture note"
+    )
     try serving.commit()
     #expect(writes.count == 1)
     #expect(writes[0][38] == 0 && writes[0][39] == 2)
+    #expect(events == ["write", "commit"])
 
     let remoteCore = try servingCore(deviceID: deviceID, recipientIDs: recipients, signingKey: signingKey)
     try remoteCore.createVault(id: vaultID)
@@ -662,22 +777,35 @@ func coreServingCommitsAndMergesForEveryRetainedRecipient() throws {
     let merged = try serving.merge(remoteEnvelope, vaultID: vaultID)
     #expect(merged == writes[1])
     #expect(merged[38] == 0 && merged[39] == 2)
+    #expect(events == ["write", "commit", "write", "commit"])
     let listedIDs = try serving.listRecords(project: "acme").map(\.id)
     let expectedIDs = [local.id, remote.id]
     #expect(listedIDs.count == expectedIDs.count)
     #expect(Set(listedIDs) == Set(expectedIDs))
+    let listed = try serving.listRecords(project: "acme")
+    #expect(listed.first { $0.id == local.id }?.url == "https://example.com/login")
+    #expect(listed.first { $0.id == local.id }?.username == "person@example.test")
 }
 
 @Test
-func diskFailureAfterSerializedMergeRequiresReload() throws {
+func diskFailureAfterSerializedMergeKeepsFloorsAndAllowsReload() throws {
     let vaultID = UUID()
     let deviceID = UUID()
     let recipientID = UUID()
     let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 9, count: 32))
+    let revisions = ServingRevisions()
     let vault = SerializedVault()
+    var oldDisk = Data()
     try vault.load { _ in
-        let core = try servingCore(deviceID: deviceID, recipientIDs: [recipientID], signingKey: signingKey)
+        let core = try servingCore(
+            deviceID: deviceID,
+            recipientIDs: [recipientID],
+            signingKey: signingKey,
+            revisions: revisions
+        )
         try core.createVault(id: vaultID)
+        oldDisk = try core.seal(recipientID: recipientID)
+        try core.commitPending()
         return CoreVaultServing(core: core, recipientID: recipientID) { _ in
             throw VaultCoreError.invalidBuffer
         }
@@ -691,9 +819,60 @@ func diskFailureAfterSerializedMergeRequiresReload() throws {
         _ = try vault.merge(envelope, vaultID: vaultID)
     }
     #expect(vault.status().status == .reloadRequired)
+    #expect(revisions.values[vaultID] == 0)
+    #expect(revisions.writerValues[vaultID]?[deviceID] == nil)
     #expect(throws: VaultCoreError.invalidBuffer) {
         _ = try vault.merge(envelope, vaultID: vaultID)
     }
+
+    try vault.load { _ in
+        let core = try servingCore(
+            deviceID: deviceID,
+            recipientIDs: [recipientID],
+            signingKey: signingKey,
+            revisions: revisions
+        )
+        try core.open(oldDisk, expectedVaultID: vaultID, recipientID: recipientID)
+        return CoreVaultServing(core: core, recipientID: recipientID) { _ in }
+    }
+    #expect(vault.status().status == .ok)
+    try vault.close()
+}
+
+@Test
+func keychainFailureAfterRenameLeavesDurableEnvelopeOpenable() throws {
+    let vaultID = UUID()
+    let deviceID = UUID()
+    let recipientID = UUID()
+    let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 10, count: 32))
+    let revisions = ServingRevisions()
+    let core = try servingCore(
+        deviceID: deviceID,
+        recipientIDs: [recipientID],
+        signingKey: signingKey,
+        revisions: revisions
+    )
+    try core.createVault(id: vaultID)
+    let created = try core.createRecord(project: "acme", name: "CURRENT", kind: .apiKey, value: "current")
+    var durable = Data()
+    let serving = CoreVaultServing(core: core, recipientID: recipientID) { durable = $0 }
+    revisions.failCommits = true
+    #expect(throws: VaultCoreError.operation(code: 4, message: "callback failed")) {
+        try serving.commit()
+    }
+    #expect(!durable.isEmpty)
+    #expect(revisions.values[vaultID] == nil)
+
+    revisions.failCommits = false
+    let reopened = try servingCore(
+        deviceID: deviceID,
+        recipientIDs: [recipientID],
+        signingKey: signingKey,
+        revisions: revisions
+    )
+    try reopened.open(durable, expectedVaultID: vaultID, recipientID: recipientID)
+    #expect(revisions.values[vaultID] == 1)
+    #expect(try reopened.recordMetadata(id: created.id).name == "CURRENT")
 }
 
 @Test

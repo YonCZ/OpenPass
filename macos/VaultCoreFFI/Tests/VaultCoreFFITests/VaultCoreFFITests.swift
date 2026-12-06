@@ -154,43 +154,81 @@ private final class FixtureSigner: VaultWriterSigner {
 
 private final class TestRevisions: VaultRevisionStore {
     var values: [UUID: UInt64] = [:]
+    var writerValues: [UUID: [UUID: UInt64]] = [:]
     var calls = 0
     var advances = 0
     var mergeCalls = 0
     var mergeAdvances = 0
-    var mergeInputs: [(remote: UInt64, merged: UInt64)] = []
+    var mergeInputs: [(writer: UUID, remote: UInt64, merged: UInt64)] = []
     var fails = false
+    var failCommit = false
 
     struct Failure: Error {}
 
-    func validateAndAdvance(vaultID: UUID, to revision: UInt64) throws {
+    func preflight(vaultID: UUID, writerDeviceID: UUID, to revision: UInt64) throws {
         calls += 1
         if fails { throw Failure() }
-        let stored = values[vaultID] ?? 0
-        if stored > revision {
-            throw KeychainStoreError.revisionRegression(stored: stored, requested: revision)
-        }
+        try validateLocal(vaultID: vaultID, revision: revision)
+    }
+
+    func commit(vaultID: UUID, writerDeviceID: UUID, to revision: UInt64) throws {
+        if fails || failCommit { throw Failure() }
+        try validateLocal(vaultID: vaultID, revision: revision)
         values[vaultID] = revision
         advances += 1
     }
 
-    func validateAndAdvance(
+    func preflight(
         vaultID: UUID,
+        remoteWriterDeviceID: UUID,
         remoteRevision: UInt64,
         mergedRevision: UInt64
     ) throws {
         mergeCalls += 1
-        mergeInputs.append((remoteRevision, mergedRevision))
+        mergeInputs.append((remoteWriterDeviceID, remoteRevision, mergedRevision))
         if fails { throw Failure() }
-        let stored = values[vaultID] ?? 0
-        guard remoteRevision >= stored else {
-            throw KeychainStoreError.revisionRegression(stored: stored, requested: remoteRevision)
-        }
-        guard mergedRevision > max(remoteRevision, stored) else {
-            throw KeychainStoreError.invalidMergeRevision(remote: remoteRevision, merged: mergedRevision)
-        }
+        try validateMerge(
+            vaultID: vaultID,
+            writer: remoteWriterDeviceID,
+            remote: remoteRevision,
+            merged: mergedRevision
+        )
+    }
+
+    func commit(
+        vaultID: UUID,
+        remoteWriterDeviceID: UUID,
+        remoteRevision: UInt64,
+        mergedRevision: UInt64
+    ) throws {
+        if fails || failCommit { throw Failure() }
+        try validateMerge(
+            vaultID: vaultID,
+            writer: remoteWriterDeviceID,
+            remote: remoteRevision,
+            merged: mergedRevision
+        )
         values[vaultID] = mergedRevision
+        writerValues[vaultID, default: [:]][remoteWriterDeviceID] = remoteRevision
         mergeAdvances += 1
+    }
+
+    private func validateLocal(vaultID: UUID, revision: UInt64) throws {
+        let stored = values[vaultID] ?? 0
+        if stored > revision {
+            throw KeychainStoreError.revisionRegression(stored: stored, requested: revision)
+        }
+    }
+
+    private func validateMerge(vaultID: UUID, writer: UUID, remote: UInt64, merged: UInt64) throws {
+        let writerFloor = writerValues[vaultID]?[writer] ?? 0
+        let localFloor = values[vaultID] ?? 0
+        guard remote >= writerFloor else {
+            throw KeychainStoreError.revisionRegression(stored: writerFloor, requested: remote)
+        }
+        guard merged > max(remote, localFloor) else {
+            throw KeychainStoreError.invalidMergeRevision(remote: remote, merged: merged)
+        }
     }
 }
 
@@ -233,6 +271,12 @@ private final class FixtureHost {
         try core.createVault(id: fixture.vaultID)
     }
 
+    func seal() throws -> Data {
+        let envelope = try core.seal(recipientID: fixture.recipientID)
+        try core.commitPending()
+        return envelope
+    }
+
     func secret(id: UUID) throws -> String {
         var value = ""
         try core.withRecordSecret(id: id) { bytes in
@@ -270,12 +314,12 @@ private func statusMessage(_ status: OpStatus) -> String {
 func fixtureSealOpenReopenAndIdempotentClose() throws {
     let host = try FixtureHost()
     try host.createVault()
-    let sealed = try host.core.seal(recipientID: host.fixture.recipientID)
+    let sealed = try host.seal()
     #expect(!sealed.isEmpty)
     try host.core.open(sealed, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
     #expect(host.hybrid.decapsulations == 1)
 
-    let resealed = try host.core.seal(recipientID: host.fixture.recipientID)
+    let resealed = try host.seal()
     #expect(sealed != resealed)
     try host.core.open(resealed, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
     #expect(host.hybrid.decapsulations == 2)
@@ -410,7 +454,7 @@ func sealingUsesFixedWriterAndSigningAndRevisionFailuresReturnNoEnvelope() throw
     #expect(host.revisions.calls == 1)
     host.revisions.fails = false
 
-    let sealed = try host.core.seal(recipientID: host.fixture.recipientID)
+    let sealed = try host.seal()
     let writerBytes = sealed.subdata(in: 22..<38)
     let writer = writerBytes.withUnsafeBytes { bytes -> UUID in
         let value = bytes.bindMemory(to: UInt8.self)
@@ -431,9 +475,9 @@ func sealingUsesFixedWriterAndSigningAndRevisionFailuresReturnNoEnvelope() throw
 func rollbackAndFailedOpenAdoptionPreserveCurrentRecords() throws {
     let host = try FixtureHost()
     try host.createVault()
-    let empty = try host.core.seal(recipientID: host.fixture.recipientID)
+    let empty = try host.seal()
     let created = try host.core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: "current")
-    let current = try host.core.seal(recipientID: host.fixture.recipientID)
+    let current = try host.seal()
     #expect(host.revisions.calls == 2)
     host.expectStatus(OP_STATUS_REVISION_ROLLBACK) {
         try host.core.open(empty, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
@@ -516,8 +560,10 @@ func vaultCoreUsesFakeBackedKeychainRevisionStore() throws {
     )
     try core.createVault(id: fixture.vaultID)
     let empty = try core.seal(recipientID: fixture.recipientID)
+    try core.commitPending()
     let created = try core.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: "current")
     let current = try core.seal(recipientID: fixture.recipientID)
+    try core.commitPending()
 
     let stored = backend.value(
         service: "com.openpass.vault-revision",
@@ -580,8 +626,10 @@ func retainedRecipientsUseTheirOwnProvidersAndOpenMergedOutput() throws {
     let merged = try local.merge(
         remoteEnvelope,
         expectedVaultID: fixture.vaultID,
-        recipientIDs: [fixture.recipientID, otherRecipient, otherRecipient]
+        openingRecipientID: otherRecipient,
+        retainedRecipientIDs: [fixture.recipientID, otherRecipient, otherRecipient]
     )
+    try local.commitPending()
     #expect(merged != remoteEnvelope)
     #expect(merged[38] == 0 && merged[39] == 2)
     #expect(secondProvider.encapsulations == 1)
@@ -599,11 +647,21 @@ func retainedRecipientsUseTheirOwnProvidersAndOpenMergedOutput() throws {
     }
 
     #expect(throws: VaultCoreError.operation(code: OP_STATUS_INVALID_STANZA, message: "invalid stanza")) {
-        _ = try local.merge(remoteEnvelope, expectedVaultID: fixture.vaultID, recipientIDs: [])
+        _ = try local.merge(
+            remoteEnvelope,
+            expectedVaultID: fixture.vaultID,
+            openingRecipientID: otherRecipient,
+            retainedRecipientIDs: []
+        )
     }
     let oversized = (0..<17).map { _ in UUID() }
     #expect(throws: VaultCoreError.operation(code: OP_STATUS_LIMIT_EXCEEDED, message: "limit exceeded")) {
-        _ = try local.merge(remoteEnvelope, expectedVaultID: fixture.vaultID, recipientIDs: oversized)
+        _ = try local.merge(
+            remoteEnvelope,
+            expectedVaultID: fixture.vaultID,
+            openingRecipientID: otherRecipient,
+            retainedRecipientIDs: oversized
+        )
     }
 }
 
@@ -615,24 +673,39 @@ func mergeFailuresPreserveSwiftCoreStateAndRegistryRejectsLostProviders() throws
     let remoteHost = try FixtureHost()
     try remoteHost.createVault()
     _ = try remoteHost.core.createRecord(project: "acme", name: "REMOTE", kind: .apiKey, value: "remote")
-    let remote = try remoteHost.core.seal(recipientID: remoteHost.fixture.recipientID)
+    let remote = try remoteHost.seal()
 
     host.signer.fails = true
     host.expectStatus(OP_STATUS_CALLBACK_FAILED) {
-        _ = try host.core.merge(remote, expectedVaultID: host.fixture.vaultID, recipientIDs: [host.fixture.recipientID])
+        _ = try host.core.merge(
+            remote,
+            expectedVaultID: host.fixture.vaultID,
+            openingRecipientID: host.fixture.recipientID,
+            retainedRecipientIDs: [host.fixture.recipientID]
+        )
     }
     #expect(host.revisions.mergeCalls == 0)
     host.signer.fails = false
     host.revisions.fails = true
     host.expectStatus(OP_STATUS_CALLBACK_FAILED) {
-        _ = try host.core.merge(remote, expectedVaultID: host.fixture.vaultID, recipientIDs: [host.fixture.recipientID])
+        _ = try host.core.merge(
+            remote,
+            expectedVaultID: host.fixture.vaultID,
+            openingRecipientID: host.fixture.recipientID,
+            retainedRecipientIDs: [host.fixture.recipientID]
+        )
     }
     #expect(host.revisions.mergeCalls == 1)
     #expect(host.revisions.mergeAdvances == 0)
     host.revisions.fails = false
-    host.revisions.values[host.fixture.vaultID] = 99
+    host.revisions.writerValues[host.fixture.vaultID] = [host.fixture.writerDeviceID: 99]
     host.expectStatus(OP_STATUS_REVISION_ROLLBACK) {
-        _ = try host.core.merge(remote, expectedVaultID: host.fixture.vaultID, recipientIDs: [host.fixture.recipientID])
+        _ = try host.core.merge(
+            remote,
+            expectedVaultID: host.fixture.vaultID,
+            openingRecipientID: host.fixture.recipientID,
+            retainedRecipientIDs: [host.fixture.recipientID]
+        )
     }
     #expect(try host.secret(id: local.id) == "local")
 
@@ -706,6 +779,99 @@ func persistentAgentAuditReloadsWithoutExposingEventsOrSecrets() throws {
     failed.expectStatus(OP_STATUS_AGENT_AUDIT_FAILURE) {
         try failed.core.configureAgentAudit(url: fileURL.appendingPathComponent("audit.cbor"))
     }
+}
+
+func discardedSealAndMergeKeepFloorsAndAllowOldDiskReload() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    let oldDisk = try host.seal()
+    let local = try host.core.createRecord(project: "acme", name: "LOCAL", kind: .apiKey, value: "local")
+    _ = try host.core.seal(recipientID: host.fixture.recipientID)
+    #expect(host.revisions.advances == 1)
+    host.expectStatus(OP_STATUS_INVALID_STATE) {
+        _ = try host.core.createRecord(project: "acme", name: "BLOCKED", kind: .apiKey, value: "blocked")
+    }
+    try host.core.discardPending()
+    try host.core.open(oldDisk, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
+    host.expectStatus(OP_STATUS_RECORD_NOT_FOUND) {
+        _ = try host.core.recordMetadata(id: local.id)
+    }
+
+    let localAgain = try host.core.createRecord(project: "acme", name: "LOCAL", kind: .apiKey, value: "local")
+    let remoteHost = try FixtureHost()
+    try remoteHost.createVault()
+    _ = try remoteHost.core.createRecord(project: "acme", name: "REMOTE", kind: .apiKey, value: "remote")
+    let remote = try remoteHost.seal()
+    _ = try host.core.merge(
+        remote,
+        expectedVaultID: host.fixture.vaultID,
+        openingRecipientID: host.fixture.recipientID,
+        retainedRecipientIDs: [host.fixture.recipientID]
+    )
+    #expect(host.revisions.mergeAdvances == 0)
+    #expect(host.revisions.writerValues[host.fixture.vaultID]?[host.fixture.writerDeviceID] == nil)
+    try host.core.discardPending()
+    #expect(try host.secret(id: localAgain.id) == "local")
+    try host.core.open(oldDisk, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
+    #expect(host.revisions.writerValues[host.fixture.vaultID]?[host.fixture.writerDeviceID] == nil)
+}
+
+@Test
+func commitFailureAfterDurableEnvelopeConvergesOnOpen() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    _ = try host.seal()
+    let created = try host.core.createRecord(project: "acme", name: "CURRENT", kind: .apiKey, value: "current")
+    let durable = try host.core.seal(recipientID: host.fixture.recipientID)
+    host.revisions.failCommit = true
+    host.expectStatus(OP_STATUS_CALLBACK_FAILED) {
+        try host.core.commitPending()
+    }
+    #expect(host.revisions.values[host.fixture.vaultID] == 0)
+    try host.core.discardPending()
+    host.revisions.failCommit = false
+    try host.core.open(durable, expectedVaultID: host.fixture.vaultID, recipientID: host.fixture.recipientID)
+    #expect(host.revisions.values[host.fixture.vaultID] == 1)
+    #expect(try host.secret(id: created.id) == "current")
+}
+
+@Test
+func loginMetadataRoundTripsWithoutChangingLegacyCallShapes() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    let secret = "OPENPASS-SWIFT-LOGIN-CANARY-1d6b2f0a"
+    let created = try host.core.createRecord(
+        project: "acme",
+        name: "LOGIN",
+        kind: .login,
+        value: secret,
+        url: "https://example.com/login",
+        username: "first@example.test",
+        notes: "first private note"
+    )
+    var metadata = try host.core.recordMetadata(id: created.id)
+    #expect(metadata.url == "https://example.com/login")
+    #expect(metadata.username == "first@example.test")
+    #expect(!String(reflecting: metadata).contains(secret))
+    #expect(!String(reflecting: metadata).contains("first private note"))
+
+    _ = try host.core.updateRecord(id: created.id, baseRevision: 1, value: "replacement")
+    metadata = try host.core.recordMetadata(id: created.id)
+    #expect(metadata.url == "https://example.com/login")
+    #expect(metadata.username == "first@example.test")
+
+    _ = try host.core.updateRecord(
+        id: created.id,
+        baseRevision: 2,
+        value: secret,
+        url: nil,
+        username: "",
+        notes: nil
+    )
+    metadata = try host.core.recordMetadata(id: created.id)
+    #expect(metadata.url == nil)
+    #expect(metadata.username == "")
+    #expect(!String(reflecting: metadata).contains(secret))
 }
 
 @Test(.enabled(if: ffiFixtureIsolationEnabled))

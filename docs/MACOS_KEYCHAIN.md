@@ -1,40 +1,66 @@
 # macOS Data Protection Keychain stores
 
-`KeychainWriterTrustStore` stores 32-byte Ed25519 public keys as generic-password items. Its account is `<vaultUUID>/<writerDeviceUUID>`. `KeychainVaultRevisionStore` stores one big-endian `UInt64` revision per vault UUID. Both stores require the keychain access group used by the signed host application.
+`KeychainWriterTrustStore` stores 32-byte Ed25519 public keys as generic-password items. Its account is `<vaultUUID>/<writerDeviceUUID>` in `com.openpass.writer-trust`. `KeychainVaultRevisionStore` stores three kinds of generic-password item:
+
+- The local floor is a big-endian `UInt64` at `<vaultUUID>` in `com.openpass.vault-revision`.
+- A remote writer floor is a big-endian `UInt64` at `<vaultUUID>/<writerDeviceUUID>` in `com.openpass.writer-revision`.
+- The writer index is a concatenation of at most 16 device UUIDs at `<vaultUUID>` in `com.openpass.writer-revision-index`. It bounds the number of remote floor entries.
+
+All stores require the keychain access group used by the signed host application.
 
 ```swift
-let writers = KeychainWriterTrustStore(
+try revisions.preflight(
     vaultID: vaultID,
-    accessGroup: "TEAMID.com.example.OpenPass"
+    writerDeviceID: authenticatedWriterID,
+    to: nextRevision
 )
-try writers.addPublicKey(writerPublicKey, for: writerDeviceID)
+try writeEnvelopeAtomically(envelope)
+try revisions.commit(
+    vaultID: vaultID,
+    writerDeviceID: authenticatedWriterID,
+    to: nextRevision
+)
 
-let revisions = KeychainVaultRevisionStore(
-    accessGroup: "TEAMID.com.example.OpenPass"
-)
-try revisions.validateAndAdvance(vaultID: vaultID, to: nextRevision)
-try revisions.validateAndAdvance(
+try revisions.preflight(
     vaultID: vaultID,
+    remoteWriterDeviceID: authenticatedRemoteWriterID,
     remoteRevision: authenticatedRemoteRevision,
-    mergedRevision: max(localRevision, authenticatedRemoteRevision) + 1
+    mergedRevision: mergedRevision
+)
+try writeEnvelopeAtomically(mergedEnvelope)
+try revisions.commit(
+    vaultID: vaultID,
+    remoteWriterDeviceID: authenticatedRemoteWriterID,
+    remoteRevision: authenticatedRemoteRevision,
+    mergedRevision: mergedRevision
 )
 ```
 
-Only the trusted writer broker should call `addPublicKey`, `replacePublicKey`, or `revokePublicKey`. VaultCore receives the read-only `WriterTrustStore` interface.
+Only the trusted writer broker should call `addPublicKey`, `replacePublicKey`, or `revokePublicKey`. VaultCore receives the read-only `WriterTrustStore` interface. `removeRevision(vaultID:writerDeviceID:)` removes one writer from the floor index and deletes only that writer's floor. Revoking trust and pruning its revision entry are separate operations.
 
 Every Security.framework operation sets the Data Protection Keychain flag, disables synchronization, and requires `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. Each operation also specifies the exact service, account, and access group.
 
+## Persistence order
+
+Local seal and merge use two phases. Rust seals the exact envelope and calls a preflight that reads floors without writing them. The host then writes those bytes with the existing temporary-file, `fsync`, backup, rename, and directory-sync sequence. Only after that sequence returns does Swift call the Core commit operation. A disk failure calls `op_core_discard_pending` without advancing a floor or adopting staged merge records.
+
+A successful merge commit advances the local floor and the authenticated remote writer's floor before Core adopts the staged records. A commit failure can therefore leave disk newer than Keychain. The next ordinary open accepts an equal or newer local revision, completes the local commit, and adopts its records. No local mutation, seal, or merge is accepted while another operation has pending state.
+
+Ordinary open performs preflight, commit, and adoption in one Core call because its input is already a durable source envelope. Seal and merge never advance Keychain before their host disk write returns successfully.
+
 ## Atomicity limits
 
-Revision advancement serializes its read, check, and write within one `KeychainVaultRevisionStore` instance. The merge method checks the authenticated remote revision and writes the merged revision under that same lock. Security.framework has no compare-and-swap operation. Use one broker for all revision writers, and external mutual exclusion if other instances or processes can access the same items. This is not a cross-instance or cross-process atomicity guarantee.
+Each preflight and each commit holds one `KeychainVaultRevisionStore` instance lock for its reads and writes. Commit repeats the floor checks before writing. Security.framework has no compare-and-swap operation, and multiple Keychain items cannot change atomically. Use one committed broker instance and process for all revision writers. Add external mutual exclusion if another instance or process can access the same items. The store does not provide cross-instance or cross-process atomicity.
 
-Call `validateAndAdvance` only after authenticating the writer. Filesystem and Keychain updates are not transactional. If a crash occurs after advancement but before the corresponding file is durable, the stored revision can intentionally reject an older recovered file.
+A merge commit updates the writer index, writer floor, and local floor in that order. A non-crash failure can leave a prefix of those writes applied. Closing the Core and opening the durable envelope converges the local floor. A partial index or writer-floor write remains monotonic and fails subsequent operations closed when stored data fails validation. Filesystem and Keychain updates are not one transaction. A crash between durable rename and Keychain commit leaves the same recoverable disk-newer state; callers must reopen the durable envelope. A crash during individual filesystem or Keychain writes retains the persistence limits of those systems.
 
-## Failure behavior
+## Revision rules
 
-A missing trusted writer returns `nil` only from `publicKey(for:)`. Adding a duplicate writer, replacing or revoking a missing writer, and every other unexpected `OSStatus` throw `KeychainStoreError`. Stored public keys that are not exactly 32 bytes throw instead of being returned.
+A missing local or writer floor means zero. Local preflight and commit reject a revision below the local floor. Equal local revisions do not rewrite an existing item. Higher revisions add or update the local item.
 
-A missing vault revision means zero. A lower requested revision throws `revisionRegression`, while an equal revision returns without adding or updating an item. Higher revisions add a missing item or update the existing item. Merge rejects a remote revision below the stored revision, requires the merged revision to exceed both the remote and stored revisions, and advances once to that merged value. Stored revision data must be exactly eight bytes. Malformed data and Keychain failures are never treated as an empty store.
+Merge rejects a remote revision below that authenticated writer's floor. It permits an authenticated new peer whose revision is lower than the local floor. The merged revision must exceed both the local floor and the remote revision. A successful merge writes the remote writer's supplied revision to that writer's floor and the merged revision to the local floor. Replaying an older envelope from the same writer then fails without comparing that remote revision to an unrelated writer's floor. A seventeenth new remote writer fails with `writerLimitExceeded` until an existing writer entry is pruned.
+
+Stored revisions must contain exactly eight bytes. The writer index must contain unique whole UUIDs and no more than 16 entries. Malformed data and Keychain failures never masquerade as an empty store. Preflight performs no add, update, or delete call.
 
 ## Tests
 
@@ -45,4 +71,4 @@ swift test --package-path macos/VaultCoreFFI --arch arm64
 swift build --package-path macos/VaultCoreFFI --arch arm64
 ```
 
-The tests use a fake Security backend and inspect every query. They do not access real Keychain items or use secret fixtures. Unsigned SwiftPM test processes cannot prove Data Protection access-group enforcement, screen-lock accessibility, or rejection of a process with different signing entitlements. Verify those behaviors separately in signed host application builds with non-secret test values.
+The tests use a fake Security backend and inspect every query and stored value. They do not access real Keychain items or use secret fixtures. Unsigned SwiftPM test processes cannot prove Data Protection access-group enforcement, screen-lock accessibility, or rejection of a process with different signing entitlements. Verify those behaviors separately in signed host application builds with non-secret test values.
