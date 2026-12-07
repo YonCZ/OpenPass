@@ -7,6 +7,8 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::audit::{AuditEntry, AuditKind, AuditLog, AuditSink};
+use crate::error::Error;
+use crate::model::SecretKind;
 use crate::policy::REDACTED;
 use crate::records::{Authorization, VaultRecords};
 
@@ -605,7 +607,36 @@ struct PreparedRequest {
     injections: Vec<(usize, usize)>,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissingSecret {
+    project: String,
+    record: String,
+    kind: SecretKind,
+}
+
+impl MissingSecret {
+    fn new(project: &str, record: &str, kind: SecretKind) -> Self {
+        Self {
+            project: project.to_owned(),
+            record: record.to_owned(),
+            kind,
+        }
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    pub fn record(&self) -> &str {
+        &self.record
+    }
+
+    pub fn kind(&self) -> SecretKind {
+        self.kind
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
 pub enum AgentError {
     #[error("invalid agent service specification")]
     InvalidService,
@@ -621,6 +652,8 @@ pub enum AgentError {
     InvalidResponse,
     #[error("agent audit failure")]
     AuditFailure,
+    #[error("agent credential missing")]
+    MissingRecord(MissingSecret),
 }
 
 pub type AgentResult<T> = Result<T, AgentError>;
@@ -780,6 +813,12 @@ impl AgentResponse {
     }
 }
 
+struct InjectedRecord {
+    project: String,
+    record: String,
+    secret: Zeroizing<Vec<u8>>,
+}
+
 pub struct AgentGateway<T, A = AuditLog> {
     transport: T,
     actor: Uuid,
@@ -833,6 +872,57 @@ impl<T: Transport, A: AuditSink> AgentGateway<T, A> {
         policy: &dyn Authorization,
         now: u64,
     ) -> AgentResult<AgentResponse> {
+        self.execute_with_injection(
+            records, service, method, path, headers, body, None, policy, now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_injected(
+        &mut self,
+        records: &VaultRecords,
+        service: &ServiceSpec,
+        method: Method,
+        path: &str,
+        headers: &TypedHeaders,
+        body: Option<&[u8]>,
+        project: &str,
+        record: &str,
+        secret: Zeroizing<Vec<u8>>,
+        policy: &dyn Authorization,
+        now: u64,
+    ) -> AgentResult<AgentResponse> {
+        let injected = InjectedRecord {
+            project: project.to_owned(),
+            record: record.to_owned(),
+            secret,
+        };
+        self.execute_with_injection(
+            records,
+            service,
+            method,
+            path,
+            headers,
+            body,
+            Some(injected),
+            policy,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_injection(
+        &mut self,
+        records: &VaultRecords,
+        service: &ServiceSpec,
+        method: Method,
+        path: &str,
+        headers: &TypedHeaders,
+        body: Option<&[u8]>,
+        injected: Option<InjectedRecord>,
+        policy: &dyn Authorization,
+        now: u64,
+    ) -> AgentResult<AgentResponse> {
         let route = matching_route(service, method, path);
         let audit_service = audit_label(&service.name, MAX_SERVICE_NAME_BYTES);
         let audit_method = route.map_or("UNKNOWN", |route| route.method.as_str());
@@ -840,8 +930,24 @@ impl<T: Transport, A: AuditSink> AgentGateway<T, A> {
             audit_label(&route.operation, MAX_OPERATION_BYTES)
         });
         self.audit_preflight(audit_service, audit_operation, audit_method, now)?;
+        if injected.is_some() {
+            let entry = agent_audit_entry(
+                self.actor,
+                audit_service,
+                audit_operation,
+                audit_method,
+                "consumed",
+                "none",
+            );
+            self.audit
+                .append(entry, now)
+                .map_err(|_| AgentError::AuditFailure)?;
+            return self.execute_inner(
+                records, service, route, method, path, headers, body, injected, policy, now,
+            );
+        }
         let result = self.execute_inner(
-            records, service, route, method, path, headers, body, policy, now,
+            records, service, route, method, path, headers, body, injected, policy, now,
         );
         self.finish(audit_service, audit_operation, audit_method, result, now)
     }
@@ -856,6 +962,7 @@ impl<T: Transport, A: AuditSink> AgentGateway<T, A> {
         path: &str,
         headers: &TypedHeaders,
         body: Option<&[u8]>,
+        injected: Option<InjectedRecord>,
         policy: &dyn Authorization,
         now: u64,
     ) -> AgentResult<AgentResponse> {
@@ -865,49 +972,92 @@ impl<T: Transport, A: AuditSink> AgentGateway<T, A> {
             mut request,
             injections,
         } = build_request(service, route, method, path, headers, body)?;
+        if let Some(injected) = &injected {
+            std::str::from_utf8(&injected.secret).map_err(|_| AgentError::Denied)?;
+        }
+        if let Some(injected) = &injected {
+            let keys = service
+                .bindings
+                .iter()
+                .map(|binding| (binding.project.as_str(), binding.record.as_str()))
+                .collect::<BTreeSet<_>>();
+            if keys.len() != 1
+                || !keys.contains(&(injected.project.as_str(), injected.record.as_str()))
+                || service.endpoint.as_ref().is_some_and(|endpoint| {
+                    endpoint.project == injected.project && endpoint.record == injected.record
+                })
+            {
+                return Err(AgentError::Denied);
+            }
+        }
         let mut resolved = BTreeMap::new();
         if let Some(endpoint) = &service.endpoint {
             let record = records
                 .get(&endpoint.project, &endpoint.record, policy, now)
-                .map_err(|_| AgentError::Denied)?;
+                .map_err(|error| match error {
+                    Error::RecordNotFound => AgentError::MissingRecord(MissingSecret::new(
+                        &endpoint.project,
+                        &endpoint.record,
+                        SecretKind::Env,
+                    )),
+                    _ => AgentError::Denied,
+                })?;
             if record.value() != service.origin {
                 return Err(AgentError::Denied);
             }
             resolved.insert(
                 (endpoint.project.as_str(), endpoint.record.as_str()),
-                record,
+                record.value(),
             );
         }
         for binding in &service.bindings {
             let key = (binding.project.as_str(), binding.record.as_str());
             if let std::collections::btree_map::Entry::Vacant(entry) = resolved.entry(key) {
-                let record = records
-                    .get(&binding.project, &binding.record, policy, now)
-                    .map_err(|_| AgentError::Denied)?;
-                entry.insert(record);
+                let value = if let Some(injected) = &injected {
+                    if injected.project != binding.project || injected.record != binding.record {
+                        return Err(AgentError::Denied);
+                    }
+                    policy
+                        .authorize(&binding.project, &binding.record, now)
+                        .map_err(|_| AgentError::Denied)?;
+                    std::str::from_utf8(&injected.secret).map_err(|_| AgentError::Denied)?
+                } else {
+                    let record = records
+                        .get(&binding.project, &binding.record, policy, now)
+                        .map_err(|error| match error {
+                            Error::RecordNotFound => AgentError::MissingRecord(MissingSecret::new(
+                                &binding.project,
+                                &binding.record,
+                                SecretKind::ApiKey,
+                            )),
+                            _ => AgentError::Denied,
+                        })?;
+                    entry.insert(record.value());
+                    continue;
+                };
+                entry.insert(value);
             }
         }
         for binding in &service.bindings {
-            let record = resolved
+            let secret = resolved
                 .get(&(binding.project.as_str(), binding.record.as_str()))
                 .expect("every binding is resolved");
             let length = binding
                 .prefix
                 .len()
-                .checked_add(record.value().len())
+                .checked_add(secret.len())
                 .ok_or(AgentError::Denied)?;
             if length > MAX_HEADER_VALUE_BYTES {
                 return Err(AgentError::Denied);
             }
-            validate_header_value(record.value(), length).map_err(|_| AgentError::Denied)?;
+            validate_header_value(secret, length).map_err(|_| AgentError::Denied)?;
         }
         let mut injected_values = Vec::with_capacity(injections.len());
         for (header_index, binding_index) in injections {
             let binding = &service.bindings[binding_index];
             let secret = resolved
                 .get(&(binding.project.as_str(), binding.record.as_str()))
-                .expect("every binding is resolved")
-                .value();
+                .expect("every binding is resolved");
             let mut injected =
                 Zeroizing::new(String::with_capacity(binding.prefix.len() + secret.len()));
             injected.push_str(&binding.prefix);
@@ -924,7 +1074,6 @@ impl<T: Transport, A: AuditSink> AgentGateway<T, A> {
                 resolved
                     .get(&(binding.project.as_str(), binding.record.as_str()))
                     .expect("every binding is resolved")
-                    .value()
                     .as_bytes()
             })
             .collect::<Vec<_>>();

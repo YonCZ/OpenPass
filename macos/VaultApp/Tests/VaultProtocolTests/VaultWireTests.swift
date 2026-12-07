@@ -175,6 +175,20 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
     #expect(decodedReply.validationFailure() == nil)
     #expect(decodedReply.httpStatus == 200)
     #expect(decodedReply.body == "sanitized")
+    let missingReply = VaultAgentReply(
+        status: .notFound,
+        missingSecret: VaultMissingSecret(project: "acme", recordName: "TOKEN", kind: .apiKey)
+    )
+    let decodedMissing = try #require(try NSKeyedUnarchiver.unarchivedObject(
+        ofClass: VaultAgentReply.self,
+        from: archive(missingReply)
+    ))
+    #expect(decodedMissing.validationFailure() == nil)
+    #expect(decodedMissing.missingSecret?.project == "acme")
+    #expect(decodedMissing.missingSecret?.recordName == "TOKEN")
+    #expect(decodedMissing.missingSecret?.kind == .apiKey)
+    #expect(decodedMissing.missingSecret?.missing == true)
+    #expect(decodedMissing.missingSecret?.nextActions == ["saveAndUse", "useOnce"])
     let largeReply = VaultAgentReply(
         status: .ok,
         httpStatus: 200,
@@ -234,6 +248,7 @@ func agentWireTypesBoundInputsAndExposeOnlySanitizedReplies() throws {
         ofReply: true
     )
     #expect(includesClass(replyClasses, VaultAgentReply.self))
+    #expect(includesClass(replyClasses, VaultMissingSecret.self))
     #expect(!includesClass(replyClasses, VaultReply.self))
     let grantClasses = interface.classes(
         for: #selector(VaultMCPServiceProtocol.requestAgentGrant(_:reply:)),

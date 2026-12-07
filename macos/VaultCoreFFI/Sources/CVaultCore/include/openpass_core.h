@@ -44,6 +44,7 @@ extern "C" {
 #define OP_STATUS_AGENT_AUDIT_FAILURE 33
 #define OP_STATUS_STORAGE_FAILURE 34
 #define OP_STATUS_INVALID_STORAGE_CONFIG 35
+#define OP_STATUS_AGENT_RECORD_MISSING 36
 
 #define OP_VAULT_STORAGE_PATH_MAX_BYTES 4096
 
@@ -116,6 +117,9 @@ typedef struct OpAgentHeader {
 typedef struct OpAgentResponse {
     uint16_t status;
     OpBuffer body;
+    OpBuffer missing_project;
+    OpBuffer missing_record;
+    uint32_t missing_kind;
 } OpAgentResponse;
 
 typedef struct OpAgentRecordBinding {
@@ -392,6 +396,27 @@ OpStatus op_core_agent_execute(
     size_t header_count,
     const uint8_t *body,
     size_t body_length,
+    OpAgentResponse *output);
+
+OpStatus op_core_agent_injected_use_once(
+    OpCore *core,
+    const uint8_t *service,
+    size_t service_length,
+    const uint8_t *method,
+    size_t method_length,
+    const uint8_t *path,
+    size_t path_length,
+    const OpAgentHeader *headers,
+    size_t header_count,
+    const uint8_t *body,
+    size_t body_length,
+    const uint8_t *expected_request_digest,
+    const uint8_t *project,
+    size_t project_length,
+    const uint8_t *record,
+    size_t record_length,
+    const uint8_t *secret,
+    size_t secret_length,
     OpAgentResponse *output);
 
 void op_agent_request_plan_free(OpAgentRequestPlan *plan);

@@ -307,6 +307,29 @@ func searchFailuresHaveFixedErrorsWithoutInputEcho() throws {
 }
 
 @Test
+func missingCredentialReturnsOnlyMetadataAndBothHostNextActions() throws {
+    let remote = MCPRemote()
+    remote.reply = VaultAgentReply(
+        status: .notFound,
+        missingSecret: VaultMissingSecret(project: "acme", recordName: "GITHUB_TOKEN", kind: .apiKey)
+    )
+    let server = initialized(remote)
+    let response = try #require(server.process(text(call())).first)
+    let object = try object(response)
+    let result = try #require(object["result"] as? [String: Any])
+    let structured = try #require(result["structuredContent"] as? [String: Any])
+    #expect(Set(structured.keys) == ["project", "recordName", "kind", "missing", "nextActions"])
+    #expect(structured["project"] as? String == "acme")
+    #expect(structured["recordName"] as? String == "GITHUB_TOKEN")
+    #expect(structured["kind"] as? String == "apiKey")
+    #expect(structured["missing"] as? Bool == true)
+    #expect(structured["nextActions"] as? [String] == ["saveAndUse", "useOnce"])
+    #expect(result["content"] == nil)
+    #expect(result["isError"] as? Bool == true)
+    #expect(remote.calls == 1)
+}
+
+@Test
 func brokerFailuresAndSanitizedBodiesCannotEchoCanaries() throws {
     let remote = MCPRemote()
     let server = initialized(remote)

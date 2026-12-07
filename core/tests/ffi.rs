@@ -1084,6 +1084,15 @@ fn test_agent_execute(
             data: ptr::null_mut(),
             length: 0,
         },
+        missing_project: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        missing_record: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        missing_kind: u32::MAX,
     };
     let status = unsafe {
         op_core_agent_execute(
@@ -1098,6 +1107,76 @@ fn test_agent_execute(
             headers.len(),
             body.map_or(ptr::null(), |body| body.as_ptr()),
             body.map_or(0, |body| body.len()),
+            &mut output,
+        )
+    };
+    let response_status = output.status;
+    let text = buffer_text(&output.body).to_owned();
+    unsafe { op_agent_response_free(&mut output) };
+    assert_eq!(output.status, 0);
+    assert!(output.body.data.is_null());
+    (status, response_status, text)
+}
+
+#[cfg(feature = "ffi-test-fixtures")]
+#[allow(clippy::too_many_arguments)]
+fn test_agent_injected(
+    fixture: &Fixture,
+    service: &str,
+    operation: &str,
+    arguments: &[(&str, &str)],
+    body: Option<&[u8]>,
+    digest: &[u8; 32],
+    project: &str,
+    record: &str,
+    secret: &[u8],
+) -> (i32, u16, String) {
+    let (path, request_headers) = test_request_parts(operation, arguments);
+    let headers = request_headers
+        .iter()
+        .map(|(name, value)| OpAgentHeader {
+            name: name.as_ptr(),
+            name_length: name.len(),
+            value: value.as_ptr(),
+            value_length: value.len(),
+        })
+        .collect::<Vec<_>>();
+    let mut output = OpAgentResponse {
+        status: 0,
+        body: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        missing_project: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        missing_record: OpBuffer {
+            data: ptr::null_mut(),
+            length: 0,
+        },
+        missing_kind: u32::MAX,
+    };
+    let status = unsafe {
+        op_core_agent_injected_use_once(
+            fixture.core,
+            service.as_ptr(),
+            service.len(),
+            b"GET".as_ptr(),
+            3,
+            path.as_ptr(),
+            path.len(),
+            headers.as_ptr(),
+            headers.len(),
+            body.map_or(ptr::null(), |body| body.as_ptr()),
+            body.map_or(0, |body| body.len()),
+            digest.as_ptr(),
+            project.as_ptr(),
+            project.len(),
+            record.as_ptr(),
+            record.len(),
+            secret.as_ptr(),
+            secret.len(),
             &mut output,
         )
     };
@@ -1235,6 +1314,117 @@ fn agent_plan_has_no_record_audit_or_transport_side_effects() {
     assert_eq!(op_core_test_agent_transport_count(), transport_calls);
     assert_eq!(PersistentAuditLog::open(&path).unwrap().events().len(), 0);
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "ffi-test-fixtures")]
+#[test]
+fn injected_ffi_validates_plan_and_binding_then_transports_once_without_storage() {
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        test_register_github(&fixture, "acme", "TOKEN"),
+        OpStatus::Ok as i32
+    );
+    let revision_calls = fixture.state.revision_calls;
+    let transport_calls = op_core_test_agent_transport_count();
+    let (status, plan) = test_agent_plan(
+        &fixture,
+        "github",
+        "issues.list",
+        &[("owner", "acme"), ("repo", "vault")],
+        None,
+    );
+    assert_eq!(status, OpStatus::Ok as i32);
+    let digest = plan.unwrap().request_digest;
+    let canary = b"OPENPASS-FFI-EPHEMERAL-CANARY-260d";
+    fixture.state.authorization_calls.clear();
+    let (status, http_status, body) = test_agent_injected(
+        &fixture,
+        "github",
+        "issues.list",
+        &[("owner", "acme"), ("repo", "vault")],
+        None,
+        &digest,
+        "acme",
+        "TOKEN",
+        canary,
+    );
+    assert_eq!(status, OpStatus::Ok as i32);
+    assert_eq!(http_status, 200);
+    assert!(body.contains("[REDACTED]"));
+    assert!(!body.contains(std::str::from_utf8(canary).unwrap()));
+    assert_eq!(op_core_test_agent_transport_count(), transport_calls + 1);
+    assert_eq!(fixture.state.authorization_calls.len(), 1);
+    assert_eq!(fixture.state.authorization_calls[0].0, "acme");
+    assert_eq!(fixture.state.authorization_calls[0].1, "TOKEN");
+    assert_eq!(fixture.state.revision_calls, revision_calls);
+
+    for (service, operation, candidate, project, record, secret) in [
+        (
+            "github",
+            "issues.list",
+            &digest,
+            "other",
+            "TOKEN",
+            canary.as_slice(),
+        ),
+        (
+            "github",
+            "issues.list",
+            &digest,
+            "acme",
+            "OTHER",
+            canary.as_slice(),
+        ),
+        (
+            "github",
+            "issues.detail",
+            &digest,
+            "acme",
+            "TOKEN",
+            canary.as_slice(),
+        ),
+        (
+            "missing",
+            "issues.list",
+            &digest,
+            "acme",
+            "TOKEN",
+            canary.as_slice(),
+        ),
+        (
+            "github",
+            "issues.list",
+            &digest,
+            "acme",
+            "TOKEN",
+            &[0xc3, 0x28][..],
+        ),
+        (
+            "github",
+            "issues.list",
+            &[0; 32],
+            "acme",
+            "TOKEN",
+            canary.as_slice(),
+        ),
+    ] {
+        fixture.state.authorization_calls.clear();
+        let (status, _, _) = test_agent_injected(
+            &fixture,
+            service,
+            operation,
+            &[("owner", "acme"), ("repo", "vault")],
+            None,
+            candidate,
+            project,
+            record,
+            secret,
+        );
+        assert_eq!(status, OpStatus::AgentDenied as i32);
+        assert!(fixture.state.authorization_calls.is_empty());
+    }
+    assert_eq!(op_core_test_agent_transport_count(), transport_calls + 1);
+    assert_eq!(fixture.state.revision_calls, revision_calls);
 }
 
 #[test]

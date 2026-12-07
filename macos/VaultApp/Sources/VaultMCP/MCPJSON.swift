@@ -5,7 +5,7 @@ struct MCPJSONField {
     let value: MCPJSON
 }
 
-enum MCPJSON {
+indirect enum MCPJSON: @unchecked Sendable {
     case fields([MCPJSONField])
     case array([MCPJSON])
     case string(String)

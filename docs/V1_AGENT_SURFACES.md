@@ -7,7 +7,7 @@ V1 is agent-only. An agent can discover approved record names and cause protecte
 | Surface | Allowed operations | Result |
 | :--- | :--- | :--- |
 | MCP stdio | `initialize`, `tools/list`, and `tools/call` for `vault_search` | Approved project/name/kind metadata only |
-| MCP stdio | `initialize`, `tools/list`, and `tools/call` for `http_request` | Typed HTTP status and sanitized body only |
+| MCP stdio | `initialize`, `tools/list`, and `tools/call` for `http_request` | Typed HTTP status and sanitized body, or fixed missing-record metadata and next actions |
 | CLI status | `vault status`, `vault lock` | Fixed status text; no records |
 | CLI provisioning | `vault set <project> <key>` after the existing record grant flow | UUID and revision through the broker; fixed `ok` text at the terminal |
 | CLI removal | `vault remove <project> <key>` after the existing record grant flow | UUID and revision through the broker; fixed `ok` text at the terminal |
@@ -36,7 +36,7 @@ Approval is never a wildcard and never promotes into execution. The MCP client m
 
 A nonterminal CLI `set` fails before secret reading or a grant request. Terminal stdin causes `FDSecretReader` to open `/dev/tty` directly, disable echo and newline echo, bound the line to 4 MiB, and restore the original terminal flags after success or failure. Secret-looking `VAULT...` and `OPENPASS...` environment variables are also refused. No value can arrive through `argv`, a pipe, or a supported environment variable.
 
-`VaultProvisioning` is a host-only fallback for a future trusted T3 `request_secret(delivery: "file")` wrapper. It is not agent-invokable and adds no XPC, MCP, query, or CLI interface. The adapter validates an owner-only regular file, reads at most 4 MiB through a no-follow descriptor, makes one existing `VaultRemote.set` call, attempts deletion after every outcome, and returns only fixed errors or a mutation UUID and revision. The T3 wrapper, host UUID/signature verification, and signed identity are not implemented. [SECURE_FILE_PROVISIONING.md](SECURE_FILE_PROVISIONING.md) distinguishes this fallback from future first-class `secretRef` integration.
+`VaultProvisioning` is a host-only fallback for a future trusted T3 `request_secret(delivery: "file")` wrapper. It is not agent-invokable and adds no XPC, MCP, query, or CLI interface. The adapter validates an owner-only regular file and reads at most 4 MiB through a no-follow descriptor. Save-and-use makes one `VaultRemote.set` call, finishes deletion, and then runs the immutable agent request once. One-use consumes its operation approval before reading the file and injects without `set` or vault persistence. Both modes wipe host staging and return fixed outcomes. A missing credential exposes only project, record name, kind, `missing:true`, and the two constant next actions. The protected wrapper chooses the mode later, not the model. The T3 wrapper, host UUID/signature verification, and signed identity are not implemented. [SECURE_FILE_PROVISIONING.md](SECURE_FILE_PROVISIONING.md) distinguishes this fallback from future first-class `secretRef` integration.
 
 ## Owner-only metadata UI
 

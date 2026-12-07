@@ -1,6 +1,7 @@
 @preconcurrency import Foundation
 import VaultCoreFFI
 import VaultProtocol
+import VaultProvisioning
 
 public struct XPCClientIdentity: Sendable {
     public let role: VaultConnectionRole
@@ -129,6 +130,19 @@ public final class VaultBroker: @unchecked Sendable {
         )
     }
 
+    func vitalAgentInjected(
+        session: ConnectionSession,
+        request: VaultAgentRequest,
+        approvalID: UUID?
+    ) -> any VitalAgentInjected {
+        SerializedVaultAgentInjection(
+            vault: vault,
+            session: session,
+            request: request,
+            approvalID: approvalID
+        )
+    }
+
     func injectMetadataGrant(session: ConnectionSession, project: String, expiresAt: UInt64) {
         metadataGrants.grant(session: session.id, project: project, expiresAt: expiresAt)
     }
@@ -244,6 +258,80 @@ public final class VaultBroker: @unchecked Sendable {
         grants.eraseAll()
         metadataGrants.eraseAll()
         operationGrants.eraseAll()
+    }
+}
+
+private final class SerializedVaultAgentInjection: VitalAgentInjected {
+    private let vault: SerializedVault
+    private let session: ConnectionSession
+    private var request: VaultAgentRequest?
+    private var approvalID: UUID?
+    private var prepared: SerializedVault.PreparedInjection?
+    private var preparedProject: String?
+    private var preparedRecord: String?
+    private var consumed = false
+
+    init(
+        vault: SerializedVault,
+        session: ConnectionSession,
+        request: VaultAgentRequest,
+        approvalID: UUID?
+    ) {
+        self.vault = vault
+        self.session = session
+        self.request = request
+        self.approvalID = approvalID
+    }
+
+    func prepareUseOnce(project: String, record: String) -> VaultWireStatus {
+        guard !consumed, let request else { return .denied }
+        consumed = true
+        self.request = nil
+        let approvalID = self.approvalID
+        self.approvalID = nil
+        switch vault.prepareInjectedUseOnce(
+            session: session,
+            request: request,
+            approvalID: approvalID,
+            project: project,
+            record: record
+        ) {
+        case .failure(let status):
+            return status
+        case .prepared(let prepared):
+            self.prepared = prepared
+            preparedProject = project
+            preparedRecord = record
+            return .ok
+        }
+    }
+
+    func injectedUseOnce(
+        project: String,
+        record: String,
+        secretBytes: NSMutableData
+    ) -> VaultAgentReply {
+        defer {
+            secretBytes.resetBytes(in: NSRange(location: 0, length: secretBytes.length))
+            secretBytes.length = 0
+        }
+        if prepared == nil, !consumed {
+            let status = prepareUseOnce(project: project, record: record)
+            guard status == .ok else { return VaultAgentReply(status: status) }
+        }
+        guard let prepared, preparedProject == project, preparedRecord == record else {
+            return VaultAgentReply(status: .denied)
+        }
+        self.prepared = nil
+        preparedProject = nil
+        preparedRecord = nil
+        return vault.injectedUseOnce(
+            session: session,
+            prepared: prepared,
+            project: project,
+            record: record,
+            secretBytes: secretBytes
+        )
     }
 }
 

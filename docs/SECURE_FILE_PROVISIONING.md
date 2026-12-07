@@ -1,29 +1,44 @@
 # Secure file provisioning provenance
 
-`VaultProvisioning` is a host-only Swift library for a future trusted T3 wrapper. It accepts a path returned by a secret request, validates and reads that file, calls `VaultRemote.set` once, and removes the source path. It returns `SecureFileMutation` with a UUID and revision on success. Failures use `SecureFileProvisionError` with fixed cases and no source text, path, or underlying error description.
+`VaultProvisioning` is a host-only Swift library for a future trusted T3 wrapper. It accepts a path returned by a secret request and supports three operations. `provision` validates and reads the file, calls `VaultRemote.set` once, and removes the source. `saveAndUse` also invokes one approved agent request after the mutation and cleanup finish. `useOnce` reads the same protected file but injects its value without calling `set` or storing a record. Failures use `SecureFileProvisionError` with fixed cases and no source text, path, or underlying error description.
 
-The package does not implement T3 communication. It has no executable, XPC listener, MCP tool, metadata query, plaintext getter, or command-line file argument. `VaultCLI`, `VaultMCP`, and `OpenPass` do not link this product. The ordinary CLI remains a no-echo terminal path and continues to refuse piped input, secret-looking environment variables, and value-bearing arguments.
+The package does not implement T3 communication. It has no executable, XPC listener, MCP tool, metadata query, plaintext getter, or command-line file argument. Only `VaultBrokerCore` links the product so the trusted host can bind an approved operation. `VaultCLI` and `VaultMCP` do not link it. The ordinary CLI remains a no-echo terminal path and continues to refuse piped input, secret-looking environment variables, and value-bearing arguments.
 
-## Wrapper flow
+## Save and use
 
-The following pseudocode describes host work, not a repository API or a complete T3 integration:
+A future wrapper obtains the file through its protected request, then calls `saveAndUse(path:project:key:request:)` with the immutable `VaultAgentRequest` that reported the missing binding. The adapter validates the request and performs the existing provision operation once. `VaultRemote.set` retains the exact project/key grant flow and API-key kind. Cleanup must succeed before the adapter calls `remote.agent(request)`. The XPC client applies its normal one-use operation approval and retries only that approval exchange. The adapter adds no second agent call, grant, transport, or retry.
 
-```text
-path = request_secret(delivery: "file")
-adapter = SecureFileProvisioner(remote: existingCLIVaultRemote)
-result = adapter.provision(
-    path: path,
-    project: hostSelectedProject,
-    key: hostSelectedRecord
-)
-return result
+A `.full` result contains the saved mutation, upstream HTTP status, and sanitized response body. A `.partial` result contains the saved mutation and the fixed wire failure. A denial, transport error, invalid response, audit error, or other agent failure after a successful save produces `.partial`. The adapter never deletes or rolls back the saved record. Provisioning and cleanup failures return an error without calling the agent.
+
+The remote service receives the approved request headers and body. The agent receives only the requested response data after credential scrubbing. Neither flow returns the secret plaintext to the agent, puts it in an error string, or includes it in a debug description.
+
+## Use once without persistence
+
+`VitalAgentInjected` is an in-process host protocol, not an XPC or MCP protocol. A bound implementation contains the immutable request, approval UUID, and connection session for one exact operation plan. `useOnce(path:project:key:injected:)` calls `prepareUseOnce` before reading the file. Preparation recomputes the plan, consumes the matching approval from `OperationGrantStore`, and verifies the project and record against that approval. A wrong role, session, epoch, plan, operation, approval, or binding returns a fixed failure without source ingestion, vault mutation, or transport. Lock or reload after preparation prevents execution.
+
+After preparation, the adapter reads and validates the file as UTF-8. `injectedUseOnce` passes the mutable host buffer only to the scoped broker wrapper. Rust receives a borrowed pointer from `VaultCore.agentInjectedUseOnce`, validates the plan digest and registered secret binding, copies the bytes into `Zeroizing`, and destroys that copy on return. An unscoped authorization callback denies direct calls that did not pass through this broker path. The gateway authorizes the exact bound project and record even though it does not read that record from `VaultRecords`. It keeps stored endpoint verification when a service has an endpoint record. Two headers sharing one key use one authorization and one transport. The gateway appends the fixed ephemeral audit event before authorizing the secret or calling the transport, so every audit failure stops the operation before a wire call. Replays cannot consume another approval.
+
+The scoped wrapper and the provisioner both reset and truncate the mutable staging buffer. `useOnce` returns only HTTP status and sanitized response data on success. It calls no `set`, creates no record, and commits no vault envelope. No secret-bearing field exists in `VaultAgentRequest`, XPC, stdio, MCP, or `VaultAgentRequestPlan`.
+
+After `cleanupFailed`, the trusted host must arrange owner removal of any remaining file without printing its path or bytes. A failed `unlink` or parent-directory `fsync` returns that error even when the vault mutation or ephemeral transport finished. Cleanup failure overrides every earlier result and does not claim the source is absent. Save-and-use never starts its agent call after this failure.
+
+The missing production work is the T3 request wrapper, host UUID and signature verification, signed host identity checks, and host admission that restricts these calls to that wrapper. The T3 wrapper must choose `saveAndUse` or `useOnce` from the missing-credential result through its protected request flow. The model does not see or supply that choice value. Until this integration and the signed host exist, the module is not a production T3 integration and tests must use nonsecret fixtures only.
+
+## Missing-credential result
+
+After normal agent approval and record lookup, a missing registered record returns only this metadata in `structuredContent`:
+
+```json
+{
+  "project": "acme",
+  "recordName": "GITHUB_TOKEN",
+  "kind": "apiKey",
+  "missing": true,
+  "nextActions": ["saveAndUse", "useOnce"]
+}
 ```
 
-Only the trusted host composition root may call the adapter. It selects the project and record names as operation inputs, not through a discovery query. `VaultRemote.set` retains the existing exact project/key grant flow and API-key kind. The adapter creates no additional grant, performs no post-write elevation, and never calls an agent operation.
-
-After `cleanupFailed`, the trusted host must arrange owner removal of any remaining file without printing its path or bytes. A failed `unlink` or parent-directory `fsync` returns that error even when the vault mutation succeeded. That result means cleanup did not complete; it does not claim the source is absent. A production wrapper must expose this state to its owner without printing the path or file bytes.
-
-The missing production work is the T3 request wrapper, host UUID and signature verification, signed host identity checks, and host admission that restricts this call to that wrapper. Until those exist, this module is not a production T3 integration and tests must use nonsecret fixtures only.
+`VaultMissingSecret` carries the same fixed values through secure coding. The next actions are constants; the agent cannot select or invoke either mode through MCP. There is no `value`, secret choice, file path, approval UUID, origin, or response body in this result. Unauthorized lookups and unknown aliases remain fixed denials instead of missing-credential results.
 
 ## File checks
 
@@ -53,4 +68,4 @@ The adapter calls `NSMutableData.resetBytes` over the full staging allocation an
 
 ## Verification
 
-The separate `VaultProvisioningTests` target uses self-owned nonsecret fixture files. It covers `0400` and `0600`, unsafe modes, ownership mismatch, missing paths, symbolic and hard links, directories, FIFOs, oversized data, invalid UTF-8, invalid scope, remote denial and failure statuses, malformed replies, exactly one `set`, cleanup on every outcome, deletion failure, fixed results, and the absence of `.env` artifacts. The real POSIX cleanup test also exercises parent-directory synchronization. No test contacts T3 or uses a temporary credential.
+The separate `VaultProvisioningTests` target uses self-owned nonsecret fixture files. It covers `0400` and `0600`, unsafe modes, ownership mismatch, missing paths, symbolic and hard links, directories, FIFOs, oversized data, invalid UTF-8, invalid scope, remote denial and failure statuses, malformed replies, exactly one `set`, cleanup on every outcome, deletion failure, fixed results, and the absence of `.env` artifacts. Save-and-use tests check one store and one agent invocation, partial persistence after agent failure, and no agent call after provisioning or cleanup failure. Use-once tests check preparation before ingestion, zero `set` calls, one injection, cleanup override, and fixed results. The real POSIX cleanup test also exercises parent-directory synchronization. No test contacts T3 or uses a temporary credential.

@@ -137,7 +137,7 @@ public protocol VaultWriterSigner {
     func sign(writerDeviceID: UUID, message: UnsafeRawBufferPointer) throws -> Data
 }
 
-public enum VaultSecretKind: UInt32 {
+public enum VaultSecretKind: UInt32, Sendable {
     case env = 0
     case apiKey = 1
     case login = 2
@@ -210,9 +210,29 @@ public struct VaultAgentRequestPlan: Equatable, Sendable {
     }
 }
 
+public struct VaultAgentMissingSecret: Equatable, Sendable {
+    public let project: String
+    public let record: String
+    public let kind: VaultSecretKind
+
+    public init(project: String, record: String, kind: VaultSecretKind) {
+        self.project = project
+        self.record = record
+        self.kind = kind
+    }
+}
+
 public enum VaultCoreError: Error, Equatable {
     case invalidBuffer
     case operation(code: Int32, message: String)
+    case agentMissingSecret(VaultAgentMissingSecret)
+}
+
+private struct InjectedAgentExecution {
+    let plan: VaultAgentRequestPlan
+    let project: String
+    let record: String
+    let secretBytes: NSMutableData
 }
 
 public final class VaultCore {
@@ -670,6 +690,54 @@ public final class VaultCore {
         headers: [String: String],
         body: String?
     ) throws -> VaultAgentResponse {
+        try performAgent(
+            service: service,
+            method: method,
+            path: path,
+            headers: headers,
+            body: body,
+            injected: nil
+        )
+    }
+
+    public func agentInjectedUseOnce(
+        plan: VaultAgentRequestPlan,
+        service: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: String?,
+        project: String,
+        record: String,
+        secretBytes: NSMutableData
+    ) throws -> VaultAgentResponse {
+        defer {
+            secretBytes.resetBytes(in: NSRange(location: 0, length: secretBytes.length))
+            secretBytes.length = 0
+        }
+        return try performAgent(
+            service: service,
+            method: method,
+            path: path,
+            headers: headers,
+            body: body,
+            injected: InjectedAgentExecution(
+                plan: plan,
+                project: project,
+                record: record,
+                secretBytes: secretBytes
+            )
+        )
+    }
+
+    private func performAgent(
+        service: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: String?,
+        injected: InjectedAgentExecution?
+    ) throws -> VaultAgentResponse {
         let handle = try currentHandle()
         let encoded = headers.map {
             (name: Array($0.key.utf8), value: Array($0.value.utf8))
@@ -693,7 +761,8 @@ public final class VaultCore {
                                     path: pathPointer,
                                     pathLength: pathLength,
                                     pairs: pairBuffer,
-                                    body: body
+                                    body: body,
+                                    injected: injected
                                 )
                             }
                         }
@@ -825,6 +894,39 @@ private func fixedData<T>(_ value: T) -> Data {
     withUnsafeBytes(of: value) { Data($0) }
 }
 
+private func emptyAgentResponse() -> OpAgentResponse {
+    OpAgentResponse(
+        status: 0,
+        body: OpBuffer(data: nil, length: 0),
+        missing_project: OpBuffer(data: nil, length: 0),
+        missing_record: OpBuffer(data: nil, length: 0),
+        missing_kind: UInt32.max
+    )
+}
+
+private func decodeAgentResponse(
+    status: OpStatus,
+    output: OpAgentResponse
+) throws -> VaultAgentResponse {
+    if status == OP_STATUS_AGENT_RECORD_MISSING {
+        guard output.status == 0,
+              output.body.length == 0,
+              let kind = VaultSecretKind(rawValue: output.missing_kind)
+        else { throw VaultCoreError.invalidBuffer }
+        throw VaultCoreError.agentMissingSecret(VaultAgentMissingSecret(
+            project: try requiredString(from: output.missing_project),
+            record: try requiredString(from: output.missing_record),
+            kind: kind
+        ))
+    }
+    try VaultCore.check(status)
+    guard output.missing_project.length == 0,
+          output.missing_record.length == 0,
+          output.missing_kind == UInt32.max
+    else { throw VaultCoreError.invalidBuffer }
+    return VaultAgentResponse(status: output.status, body: try requiredString(from: output.body))
+}
+
 private func invokeAgent(
     handle: OpaquePointer,
     service: UnsafePointer<UInt8>?,
@@ -834,13 +936,14 @@ private func invokeAgent(
     path: UnsafePointer<UInt8>?,
     pathLength: Int,
     pairs: UnsafeBufferPointer<OpAgentHeader>,
-    body: String?
+    body: String?,
+    injected: InjectedAgentExecution?
 ) throws -> VaultAgentResponse {
     func execute(bodyPointer: UnsafePointer<UInt8>?, bodyLength: Int) throws -> VaultAgentResponse {
-        var output = OpAgentResponse(status: 0, body: OpBuffer(data: nil, length: 0))
+        var output = emptyAgentResponse()
         defer { op_agent_response_free(&output) }
-        try VaultCore.check(
-            op_core_agent_execute(
+        guard let injected else {
+            let status = op_core_agent_execute(
                 handle,
                 service,
                 serviceLength,
@@ -854,8 +957,38 @@ private func invokeAgent(
                 bodyLength,
                 &output
             )
-        )
-        return VaultAgentResponse(status: output.status, body: try requiredString(from: output.body))
+            return try decodeAgentResponse(status: status, output: output)
+        }
+        return try Array(injected.plan.requestDigest).withUnsafeBytes { digestBytes in
+            try withStringBytes(injected.project) { projectPointer, projectLength in
+                try withStringBytes(injected.record) { recordPointer, recordLength in
+                    let digestPointer = digestBytes.bindMemory(to: UInt8.self).baseAddress
+                    let secretPointer = injected.secretBytes.bytes.assumingMemoryBound(to: UInt8.self)
+                    let status = op_core_agent_injected_use_once(
+                        handle,
+                        service,
+                        serviceLength,
+                        method,
+                        methodLength,
+                        path,
+                        pathLength,
+                        pairs.baseAddress,
+                        pairs.count,
+                        bodyPointer,
+                        bodyLength,
+                        digestPointer,
+                        projectPointer,
+                        projectLength,
+                        recordPointer,
+                        recordLength,
+                        secretPointer,
+                        injected.secretBytes.length,
+                        &output
+                    )
+                    return try decodeAgentResponse(status: status, output: output)
+                }
+            }
+        }
     }
     guard let body else { return try execute(bodyPointer: nil, bodyLength: 0) }
     return try Array(body.utf8).withUnsafeBytes { bytes in

@@ -228,7 +228,13 @@ final class MCPServer {
             headers: headers,
             body: body
         )
-        guard reply.status == .ok, reply.validationFailure() == nil else {
+        guard reply.validationFailure() == nil else {
+            return .textResponse(id: id, code: -32603, message: "Request failed")
+        }
+        if reply.status == .notFound, let missing = reply.missingSecret {
+            return missingSecretResponse(id: id, missing: missing)
+        }
+        guard reply.status == .ok else {
             return .textResponse(id: id, code: -32603, message: "Request failed")
         }
         return .result(id: id, result: .object([
@@ -272,6 +278,23 @@ final class MCPServer {
                 ("truncated", .bool(reply.truncated)),
             ])),
             ("isError", .bool(false)),
+        ]))
+    }
+
+    private func missingSecretResponse(id: MCPJSON, missing: VaultMissingSecret) -> MCPJSON {
+        var nextActions: [MCPJSON] = []
+        for action in missing.nextActions {
+            nextActions.append(.string(action))
+        }
+        return .result(id: id, result: .object([
+            ("structuredContent", .object([
+                ("project", .string(missing.project)),
+                ("recordName", .string(missing.recordName)),
+                ("kind", .string(searchKind(missing.kind))),
+                ("missing", .bool(missing.missing)),
+                ("nextActions", .array(nextActions)),
+            ])),
+            ("isError", .bool(true)),
         ]))
     }
 

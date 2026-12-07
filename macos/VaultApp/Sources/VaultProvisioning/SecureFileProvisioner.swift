@@ -12,6 +12,31 @@ public struct SecureFileMutation: Equatable, Sendable {
     }
 }
 
+public enum SecureFileSaveAndUseResult: Equatable, Sendable {
+    case full(mutation: SecureFileMutation, httpStatus: UInt16, body: String)
+    case partial(mutation: SecureFileMutation, wireFailure: VaultWireStatus)
+}
+
+public struct SecureFileUseOnceResult: Equatable, Sendable {
+    public let httpStatus: UInt16
+    public let body: String
+
+    public init(httpStatus: UInt16, body: String) {
+        self.httpStatus = httpStatus
+        self.body = body
+    }
+}
+
+public protocol VitalAgentInjected: AnyObject {
+    func prepareUseOnce(project: String, record: String) -> VaultWireStatus
+
+    func injectedUseOnce(
+        project: String,
+        record: String,
+        secretBytes: NSMutableData
+    ) -> VaultAgentReply
+}
+
 public enum SecureFileProvisionError: Error, Equatable, Sendable {
     case invalidRequest
     case sourceUnavailable
@@ -64,14 +89,115 @@ public final class SecureFileProvisioner {
         project: String,
         key: String
     ) -> Result<SecureFileMutation, SecureFileProvisionError> {
-        var outcome = Result<SecureFileMutation, SecureFileProvisionError>.failure(.sourceReadFailed)
+        withDeferredCleanup(path: path) {
+            performProvision(path: path, project: project, key: key)
+        }
+    }
+
+    public func saveAndUse(
+        path: String,
+        project: String,
+        key: String,
+        request: VaultAgentRequest
+    ) -> Result<SecureFileSaveAndUseResult, SecureFileProvisionError> {
+        if let failure = request.validationFailure() {
+            return withDeferredCleanup(path: path) { .failure(.vault(failure)) }
+        }
+        switch provision(path: path, project: project, key: key) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let mutation):
+            return performSavedAgent(mutation: mutation, request: request)
+        }
+    }
+
+    public func useOnce(
+        path: String,
+        project: String,
+        key: String,
+        injected: any VitalAgentInjected
+    ) -> Result<SecureFileUseOnceResult, SecureFileProvisionError> {
+        withDeferredCleanup(path: path) {
+            performUseOnce(path: path, project: project, key: key, injected: injected)
+        }
+    }
+
+    private func withDeferredCleanup<T>(
+        path: String,
+        operation: () -> Result<T, SecureFileProvisionError>
+    ) -> Result<T, SecureFileProvisionError> {
+        var outcome = Result<T, SecureFileProvisionError>.failure(.sourceReadFailed)
         do {
             defer {
                 if !removeSource(at: path) { outcome = .failure(.cleanupFailed) }
             }
-            outcome = performProvision(path: path, project: project, key: key)
+            outcome = operation()
         }
         return outcome
+    }
+
+    private func performSavedAgent(
+        mutation: SecureFileMutation,
+        request: VaultAgentRequest
+    ) -> Result<SecureFileSaveAndUseResult, SecureFileProvisionError> {
+        let reply = remote.agent(request)
+        guard reply.validationFailure() == nil, let status = reply.status else {
+            return .success(.partial(mutation: mutation, wireFailure: .invalidRequest))
+        }
+        guard status == .ok else {
+            return .success(.partial(mutation: mutation, wireFailure: status))
+        }
+        return .success(.full(
+            mutation: mutation,
+            httpStatus: reply.httpStatus,
+            body: reply.body
+        ))
+    }
+
+    private func performUseOnce(
+        path: String,
+        project: String,
+        key: String,
+        injected: any VitalAgentInjected
+    ) -> Result<SecureFileUseOnceResult, SecureFileProvisionError> {
+        guard VaultKeyRequest(project: project, key: key).validationFailure() == nil else {
+            return .failure(.invalidRequest)
+        }
+        let prepared = injected.prepareUseOnce(project: project, record: key)
+        guard prepared == .ok else { return .failure(.vault(prepared)) }
+        do {
+            let buffer = try readSource(at: path)
+            defer { erase(buffer) }
+            guard NSString(
+                bytes: buffer.bytes,
+                length: buffer.length,
+                encoding: String.Encoding.utf8.rawValue
+            ) != nil else {
+                return .failure(.invalidSecret)
+            }
+            let reply = injected.injectedUseOnce(
+                project: project,
+                record: key,
+                secretBytes: buffer
+            )
+            defer { erase(buffer) }
+            guard reply.validationFailure() == nil, let status = reply.status else {
+                return .failure(.vault(.invalidRequest))
+            }
+            guard status == .ok else { return .failure(.vault(status)) }
+            return .success(SecureFileUseOnceResult(
+                httpStatus: reply.httpStatus,
+                body: reply.body
+            ))
+        } catch SecureSourceFailure.unavailable {
+            return .failure(.sourceUnavailable)
+        } catch SecureSourceFailure.unsafe {
+            return .failure(.unsafeSource)
+        } catch SecureSourceFailure.tooLarge {
+            return .failure(.sourceTooLarge)
+        } catch {
+            return .failure(.sourceReadFailed)
+        }
     }
 
     private func performProvision(
