@@ -62,6 +62,10 @@ Merge rejects a remote revision below that authenticated writer's floor. It perm
 
 Stored revisions must contain exactly eight bytes. The writer index must contain unique whole UUIDs and no more than 16 entries. Malformed data and Keychain failures never masquerade as an empty store. Preflight performs no add, update, or delete call.
 
+## Secure Enclave identity storage
+
+`VaultSecureEnclave` has separate versioned generic-password services for each recipient's public identity, two Secure Enclave handles, and raw writer signing seed. Its accounts are `<vaultUUID>/<deviceUUID>/<recipientUUID>` under the same exact Data Protection and access-group rules. Adds are provisioning-only; no update or delete path replaces an existing identity. See [MACOS_SECURE_ENCLAVE.md](MACOS_SECURE_ENCLAVE.md) for operation and recovery semantics.
+
 ## Tests
 
 Run these commands from the repository root:

@@ -23,12 +23,13 @@ Implemented in `core`:
 - A SwiftPM wrapper for record operations and encrypted seal/open/merge round trips using fixture software callbacks.
 - Role-scoped Mach-XPC protocols, a serialized broker, a thin `vault` CLI with no-echo terminal provisioning, a stdio MCP server, and a locked metadata-only owner palette.
 - A separate host-only `VaultProvisioning` library that validates owner-only secret-request files, calls the existing granted mutation path once, and reports cleanup failures.
+- A compiled `VaultSecureEnclave` production provider using Secure Enclave ML-KEM-768 and P-256 key agreement, scoped Data Protection persistence, and private Ed25519 writer signing. It has no software ML-KEM fallback.
 
 Not implemented:
 
 - Agent metadata search. It is the next V1 surface, not part of this change.
 - A T3 `request_secret` wrapper and verified production host identity for the file-provisioning adapter. The repository implements only the host-side file validation and mutation library.
-- Secure Enclave, production ML-KEM or P-256 key agreement, Touch ID unlock, or a production daily-unlock provider.
+- Physical one-prompt Secure Enclave verification, signed-host Touch ID validation, and a configured production daily-unlock flow.
 - A signed XPC application host, production grant UI, registered Mach services, or release helper identities.
 - Device pairing commands, sync transport, discovery, `vault.lock`, or automatic sync.
 - Signed-host verification of Data Protection Keychain access groups and rollback storage.
@@ -58,6 +59,7 @@ docs/FORMAT.md         implemented wire format
 docs/FFI.md            C ABI, callbacks, ownership, and builds
 docs/RECOVERY.md       offline recovery format and restore requirements
 docs/MACOS_KEYCHAIN.md Keychain adapters and signed-host limits
+docs/MACOS_SECURE_ENCLAVE.md real provider semantics and physical verification gates
 docs/MACOS_XPC_CLI.md  transport, provisioning, and broker boundaries
 docs/SECURE_FILE_PROVISIONING.md host-only file checks and T3 wrapper limits
 docs/MACOS_MENU_APP.md metadata palette and lifecycle behavior
@@ -80,6 +82,7 @@ swift build --package-path macos/VaultApp --arch arm64 --product vault
 swift build --package-path macos/VaultApp --arch arm64 --product VaultMCP
 swift build --package-path macos/VaultApp --arch arm64 --product OpenPass
 swift build --package-path macos/VaultApp --arch arm64 --product VaultProvisioning
+swift build --package-path macos/VaultApp --arch arm64 --product VaultSecureEnclave
 ```
 
 The fixture echo transport and `op_core_test_*` symbols use a separate Cargo target directory. Set the absolute archive path only for the two isolated Swift test commands:

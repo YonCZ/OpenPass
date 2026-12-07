@@ -83,6 +83,7 @@
 		000000000000000000000092 = {isa = XCSwiftPackageProductDependency; package = 000000000000000000000080; productName = VaultProtocol; };
 		000000000000000000000093 = {isa = XCSwiftPackageProductDependency; package = 000000000000000000000080; productName = VaultProtocol; };
 		000000000000000000000094 = {isa = XCSwiftPackageProductDependency; package = 000000000000000000000080; productName = VaultProtocol; };
+		000000000000000000000095 = {isa = XCSwiftPackageProductDependency; package = 000000000000000000000080; productName = VaultSecureEnclave; };
 
 		000000000000000000000100 = {
 			isa = PBXNativeTarget;
@@ -91,7 +92,7 @@
 			buildRules = ();
 			dependencies = ();
 			name = OpenPass;
-			packageProductDependencies = (000000000000000000000090, 000000000000000000000091, 000000000000000000000092);
+			packageProductDependencies = (000000000000000000000090, 000000000000000000000091, 000000000000000000000092, 000000000000000000000095);
 			productName = OpenPass;
 			productReference = 000000000000000000000051;
 			productType = "com.apple.product-type.application";

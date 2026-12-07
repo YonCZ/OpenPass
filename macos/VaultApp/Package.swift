@@ -8,6 +8,7 @@ let package = Package(
         .library(name: "VaultProtocol", targets: ["VaultProtocol"]),
         .library(name: "VaultProvisioning", targets: ["VaultProvisioning"]),
         .library(name: "VaultBrokerCore", targets: ["VaultBrokerCore"]),
+        .library(name: "VaultSecureEnclave", targets: ["VaultSecureEnclave"]),
         .executable(name: "vault", targets: ["VaultCLI"]),
         .executable(name: "VaultMCP", targets: ["VaultMCP"]),
         .executable(name: "OpenPass", targets: ["OpenPass"])
@@ -28,6 +29,13 @@ let package = Package(
                 .product(name: "VaultCoreFFI", package: "VaultCoreFFI")
             ]
         ),
+        .target(
+            name: "VaultSecureEnclave",
+            dependencies: [
+                "VaultBrokerCore",
+                .product(name: "VaultCoreFFI", package: "VaultCoreFFI")
+            ]
+        ),
         .executableTarget(
             name: "VaultCLI",
             dependencies: ["VaultProtocol"]
@@ -41,6 +49,7 @@ let package = Package(
             dependencies: [
                 "VaultProtocol",
                 "VaultBrokerCore",
+                "VaultSecureEnclave",
                 .product(name: "VaultCoreFFI", package: "VaultCoreFFI")
             ],
             resources: [.process("Resources")]
@@ -64,6 +73,10 @@ let package = Package(
         .testTarget(
             name: "VaultMCPTests",
             dependencies: ["VaultMCP", "VaultProtocol"]
+        ),
+        .testTarget(
+            name: "VaultSecureEnclaveTests",
+            dependencies: ["VaultSecureEnclave", "VaultCoreFFI"]
         ),
         .testTarget(
             name: "OpenPassTests",

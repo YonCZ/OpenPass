@@ -1,21 +1,32 @@
 import Foundation
 
-indirect enum MCPJSON: Equatable {
-    case object([(String, MCPJSON)])
+struct MCPJSONField {
+    let name: String
+    let value: MCPJSON
+}
+
+enum MCPJSON {
+    case fields([MCPJSONField])
     case array([MCPJSON])
     case string(String)
     case number(String)
     case bool(Bool)
     case null
 
+    static func object(_ fields: [(String, MCPJSON)]) -> MCPJSON {
+        .fields(fields.map { MCPJSONField(name: $0.0, value: $0.1) })
+    }
+
     static func == (left: MCPJSON, right: MCPJSON) -> Bool {
         switch (left, right) {
-        case (.object(let left), .object(let right)):
+        case (.fields(let left), .fields(let right)):
             return left.count == right.count && zip(left, right).allSatisfy {
-                $0.0 == $1.0 && $0.1 == $1.1
+                $0.name == $1.name && $0.value == $1.value
             }
         case (.array(let left), .array(let right)):
-            return left == right
+            return left.count == right.count && zip(left, right).allSatisfy {
+                $0 == $1
+            }
         case (.string(let left), .string(let right)):
             return left == right
         case (.number(let left), .number(let right)):
@@ -30,8 +41,8 @@ indirect enum MCPJSON: Equatable {
     }
 
     var object: [(String, MCPJSON)]? {
-        guard case .object(let fields) = self else { return nil }
-        return fields
+        guard case .fields(let fields) = self else { return nil }
+        return fields.map { ($0.name, $0.value) }
     }
 
     var string: String? {
@@ -81,13 +92,13 @@ indirect enum MCPJSON: Equatable {
 
     private func appendJSON(_ value: MCPJSON, to output: inout Data) {
         switch value {
-        case .object(let fields):
+        case .fields(let fields):
             output.append(0x7b)
             for (index, field) in fields.enumerated() {
                 if index != 0 { output.append(0x2c) }
-                appendString(field.0, to: &output)
+                appendString(field.name, to: &output)
                 output.append(0x3a)
-                appendJSON(field.1, to: &output)
+                appendJSON(field.value, to: &output)
             }
             output.append(0x7d)
         case .array(let items):
@@ -131,6 +142,8 @@ indirect enum MCPJSON: Equatable {
         output.append(0x22)
     }
 }
+
+extension MCPJSON: Equatable {}
 
 struct MCPJSONParseFailure: Error {}
 
