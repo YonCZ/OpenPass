@@ -43,6 +43,7 @@ public enum SecureEnclaveProviderError: Error, Equatable, Sendable {
     case provisioningRequired
     case alreadyProvisioned
     case incompleteProvisioning
+    case rollbackCleanupFailure
     case noAccess
     case authenticationFailed
     case invalidConfiguration
@@ -346,6 +347,8 @@ public final class SecureEnclaveHybridProvider: ProductionVaultKeyProvider,
             throw provisioning
                 ? SecureEnclaveProviderError.provisionFailed
                 : SecureEnclaveProviderError.providerUnavailable
+        } catch SecureEnclaveKeyStoreError.rollbackCleanupFailure {
+            throw SecureEnclaveProviderError.rollbackCleanupFailure
         } catch SecureEnclaveKeyStoreError.security(let status) {
             switch status {
             case errSecMissingEntitlement, errSecAuthFailed, errSecInteractionNotAllowed,

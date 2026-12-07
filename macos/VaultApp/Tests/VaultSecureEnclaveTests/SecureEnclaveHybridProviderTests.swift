@@ -9,6 +9,7 @@ import Testing
 private enum StoreOperation: Equatable {
     case add
     case copy
+    case delete
 }
 
 private struct StoreCall {
@@ -20,8 +21,13 @@ private final class StoreBackend: SecureEnclaveSecurityBackend, @unchecked Senda
     private let lock = NSLock()
     private var values: [String: Data] = [:]
     private var recordedCalls: [StoreCall] = []
-    private var nextAddStatus: OSStatus?
+    private var plannedAddStatuses: [OSStatus?] = []
     private var nextCopyStatus: OSStatus?
+    private var nextDeleteStatus: OSStatus?
+    private var duplicateServiceOnAdd: String?
+    private var duplicateValueOnAdd: Data?
+    private var addGroup: DispatchGroup?
+    private var addGroupArrivals = 0
 
     var calls: [StoreCall] {
         locked { recordedCalls }
@@ -32,11 +38,38 @@ private final class StoreBackend: SecureEnclaveSecurityBackend, @unchecked Senda
     }
 
     func failNextAdd(_ status: OSStatus) {
-        locked { nextAddStatus = status }
+        locked { plannedAddStatuses.append(status) }
+    }
+
+    func failAddAfter(_ successes: Int, _ status: OSStatus) {
+        locked {
+            plannedAddStatuses.append(contentsOf: repeatElement(nil, count: successes))
+            plannedAddStatuses.append(status)
+        }
     }
 
     func failNextCopy(_ status: OSStatus) {
         locked { nextCopyStatus = status }
+    }
+
+    func failNextDelete(_ status: OSStatus) {
+        locked { nextDeleteStatus = status }
+    }
+
+    func duplicatePublicOnAdd(_ value: Data) {
+        locked {
+            duplicateServiceOnAdd = publicService
+            duplicateValueOnAdd = value
+        }
+    }
+
+    func armFirstAddBarrier() {
+        locked {
+            let group = DispatchGroup()
+            group.enter()
+            group.enter()
+            addGroup = group
+        }
     }
 
     func seed(_ data: Data, service: String, account: String, accessGroup: String) {
@@ -52,13 +85,26 @@ private final class StoreBackend: SecureEnclaveSecurityBackend, @unchecked Senda
     }
 
     func add(_ attributes: [String: Any]) -> OSStatus {
-        locked {
+        let group = locked { () -> DispatchGroup? in
+            guard addGroupArrivals < 2 else { return nil }
+            addGroupArrivals += 1
+            return addGroup
+        }
+        group?.leave()
+        group?.wait()
+        return locked {
             recordedCalls.append(StoreCall(operation: .add, query: attributes))
-            if let status = nextAddStatus {
-                nextAddStatus = nil
-                return status
+            if !plannedAddStatuses.isEmpty {
+                let status = plannedAddStatuses.removeFirst()
+                if let status { return status }
             }
             let itemKey = itemKey(attributes)
+            if attributes[kSecAttrService as String] as? String == duplicateServiceOnAdd {
+                values[itemKey] = duplicateValueOnAdd
+                duplicateServiceOnAdd = nil
+                duplicateValueOnAdd = nil
+                return errSecDuplicateItem
+            }
             guard values[itemKey] == nil else { return errSecDuplicateItem }
             guard let value = attributes[kSecValueData as String] as? Data else { return errSecParam }
             values[itemKey] = value
@@ -75,6 +121,18 @@ private final class StoreBackend: SecureEnclaveSecurityBackend, @unchecked Senda
             }
             guard let value = values[itemKey(query)] else { return (errSecItemNotFound, nil) }
             return (errSecSuccess, value)
+        }
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        locked {
+            recordedCalls.append(StoreCall(operation: .delete, query: query))
+            if let status = nextDeleteStatus {
+                nextDeleteStatus = nil
+                return status
+            }
+            guard values.removeValue(forKey: itemKey(query)) != nil else { return errSecItemNotFound }
+            return errSecSuccess
         }
     }
 
@@ -244,6 +302,21 @@ private let publicService = "com.openpass.secure-enclave.v1.identity.public"
 private let handlesService = "com.openpass.secure-enclave.v1.identity.handles"
 private let seedService = "com.openpass.secure-enclave.v1.writer-signing-seed"
 private let scopedAccount = "\(vaultID.uuidString)/\(deviceID.uuidString)/\(recipientID.uuidString)"
+
+private final class ConcurrentProvisionResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var identities: [SecureEnclavePublicIdentity] = []
+    private(set) var errors: [SecureEnclaveProviderError] = []
+
+    func record(_ result: Result<SecureEnclavePublicIdentity, SecureEnclaveProviderError>) {
+        lock.lock()
+        defer { lock.unlock() }
+        switch result {
+        case .success(let identity): identities.append(identity)
+        case .failure(let error): errors.append(error)
+        }
+    }
+}
 
 private final class ProviderFixture {
     let backend = StoreBackend()
@@ -628,4 +701,153 @@ func malformedAndInvalidStoredMaterialIsNotReplaced() throws {
             try invalid.provider.sign(writerDeviceID: deviceID, message: bytes)
         }
     }
+}
+
+private func storedValue(_ backend: StoreBackend, service: String) -> Data? {
+    backend.value(service: service, account: scopedAccount, accessGroup: accessGroup)
+}
+
+private func expectRollbackQuery(_ query: [String: Any], service: String) {
+    #expect(query[kSecAttrService as String] as? String == service)
+    expectProtectedGenericQuery(query)
+    #expect(query[kSecValueData as String] == nil)
+    #expect(query[kSecReturnData as String] == nil)
+    #expect(query[kSecMatchLimit as String] == nil)
+}
+
+@Test
+func firstProvisionWriteFailureAddsAndDeletesNothing() throws {
+    let fixture = ProviderFixture()
+    fixture.backend.failNextAdd(errSecParam)
+    #expect(throws: SecureEnclaveProviderError.provisionFailed) {
+        try fixture.provider.provision()
+    }
+    #expect(storedValue(fixture.backend, service: handlesService) == nil)
+    #expect(storedValue(fixture.backend, service: seedService) == nil)
+    #expect(storedValue(fixture.backend, service: publicService) == nil)
+    #expect(fixture.backend.calls.filter { $0.operation == .delete }.isEmpty)
+}
+
+@Test
+func secondProvisionWriteFailureRollsBackOnlyNewHandlesAndPreservesOriginalError() throws {
+    let fixture = ProviderFixture()
+    fixture.backend.failAddAfter(1, errSecParam)
+    #expect(throws: SecureEnclaveProviderError.provisionFailed) {
+        try fixture.provider.provision()
+    }
+    #expect(storedValue(fixture.backend, service: handlesService) == nil)
+    #expect(storedValue(fixture.backend, service: seedService) == nil)
+    #expect(storedValue(fixture.backend, service: publicService) == nil)
+    let deletions = fixture.backend.calls.filter { $0.operation == .delete }
+    #expect(deletions.count == 1)
+    for deletion in deletions {
+        expectRollbackQuery(deletion.query, service: handlesService)
+    }
+}
+
+@Test
+func thirdProvisionWriteFailureRollsBackBothProtectedItemsInReverseOrder() throws {
+    let fixture = ProviderFixture()
+    fixture.backend.failAddAfter(2, errSecParam)
+    #expect(throws: SecureEnclaveProviderError.provisionFailed) {
+        try fixture.provider.provision()
+    }
+    #expect(storedValue(fixture.backend, service: handlesService) == nil)
+    #expect(storedValue(fixture.backend, service: seedService) == nil)
+    #expect(storedValue(fixture.backend, service: publicService) == nil)
+    let deletions = fixture.backend.calls.filter { $0.operation == .delete }
+    #expect(deletions.count == 2)
+    #expect(deletions[0].query[kSecAttrService as String] as? String == seedService)
+    #expect(deletions[1].query[kSecAttrService as String] as? String == handlesService)
+    for deletion in deletions {
+        expectRollbackQuery(
+            deletion.query,
+            service: deletion.query[kSecAttrService as String] as? String ?? ""
+        )
+    }
+}
+
+@Test
+func duplicateOwnedPublicIdentitySurvivesRollbackOfCurrentItems() throws {
+    let fixture = ProviderFixture()
+    let existingPublic = Data(repeating: 11, count: 1184)
+        + Data([4] + Array(repeating: 22, count: 64))
+        + Data(repeating: 91, count: 32)
+    fixture.backend.duplicatePublicOnAdd(existingPublic)
+    #expect(throws: SecureEnclaveProviderError.alreadyProvisioned) {
+        try fixture.provider.provision()
+    }
+    #expect(storedValue(fixture.backend, service: handlesService) == nil)
+    #expect(storedValue(fixture.backend, service: seedService) == nil)
+    #expect(storedValue(fixture.backend, service: publicService) == existingPublic)
+    let deletions = fixture.backend.calls.filter { $0.operation == .delete }
+    #expect(deletions.count == 2)
+    #expect(deletions.allSatisfy {
+        $0.query[kSecAttrService as String] as? String != publicService
+    })
+    for deletion in deletions {
+        expectRollbackQuery(
+            deletion.query,
+            service: deletion.query[kSecAttrService as String] as? String ?? ""
+        )
+    }
+}
+
+@Test
+func rollbackDeletionFailureIsTerminalAndDistinct() throws {
+    let fixture = ProviderFixture()
+    fixture.backend.failAddAfter(1, errSecParam)
+    fixture.backend.failNextDelete(errSecAuthFailed)
+    #expect(throws: SecureEnclaveProviderError.rollbackCleanupFailure) {
+        try fixture.provider.provision()
+    }
+    #expect(storedValue(fixture.backend, service: handlesService) != nil)
+    #expect(storedValue(fixture.backend, service: seedService) == nil)
+    #expect(storedValue(fixture.backend, service: publicService) == nil)
+    #expect(throws: SecureEnclaveProviderError.incompleteProvisioning) {
+        try fixture.provider.provision()
+    }
+}
+
+@Test
+func concurrentDuplicateProvisionerCannotDeleteWinningIdentity() throws {
+    let backend = StoreBackend()
+    backend.armFirstAddBarrier()
+    let first = SecureEnclaveHybridProvider(
+        vaultID: vaultID,
+        deviceID: deviceID,
+        recipientID: recipientID,
+        accessGroup: accessGroup,
+        store: SecureEnclaveKeyStore(accessGroup: accessGroup, backend: backend),
+        engine: FakeSecureEnclaveEngine(),
+        makeContext: { FakeAuthenticationContext() }
+    )
+    let second = SecureEnclaveHybridProvider(
+        vaultID: vaultID,
+        deviceID: deviceID,
+        recipientID: recipientID,
+        accessGroup: accessGroup,
+        store: SecureEnclaveKeyStore(accessGroup: accessGroup, backend: backend),
+        engine: FakeSecureEnclaveEngine(),
+        makeContext: { FakeAuthenticationContext() }
+    )
+    let results = ConcurrentProvisionResults()
+    DispatchQueue.concurrentPerform(iterations: 2) { index in
+        let provider = index == 0 ? first : second
+        do {
+            results.record(.success(try provider.provision()))
+        } catch let error as SecureEnclaveProviderError {
+            results.record(.failure(error))
+        } catch {
+            fatalError("Unexpected provisioning error")
+        }
+    }
+    #expect(results.identities.count == 1)
+    #expect(results.errors == [.alreadyProvisioned])
+    let identity = try #require(results.identities.first)
+    #expect(storedValue(backend, service: publicService)
+        == identity.mlkemPublicKey + identity.p256PublicKey + identity.writerPublicKey)
+    #expect(storedValue(backend, service: handlesService) != nil)
+    #expect(storedValue(backend, service: seedService) != nil)
+    #expect(backend.calls.filter { $0.operation == .delete }.isEmpty)
 }

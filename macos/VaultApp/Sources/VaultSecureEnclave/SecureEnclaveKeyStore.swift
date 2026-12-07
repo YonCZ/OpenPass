@@ -21,12 +21,14 @@ enum SecureEnclaveProvisioningState: Equatable {
 enum SecureEnclaveKeyStoreError: Error, Equatable {
     case duplicate
     case malformed
+    case rollbackCleanupFailure
     case security(OSStatus)
 }
 
 protocol SecureEnclaveSecurityBackend: Sendable {
     func add(_ attributes: [String: Any]) -> OSStatus
     func copy(_ query: [String: Any]) -> (status: OSStatus, value: Any?)
+    func delete(_ query: [String: Any]) -> OSStatus
 }
 
 struct SystemSecureEnclaveSecurityBackend: SecureEnclaveSecurityBackend {
@@ -38,6 +40,10 @@ struct SystemSecureEnclaveSecurityBackend: SecureEnclaveSecurityBackend {
         var value: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &value)
         return (status, value)
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        SecItemDelete(query as CFDictionary)
     }
 }
 
@@ -184,13 +190,29 @@ final class SecureEnclaveKeyStore: SecureEnclaveKeyStoring, @unchecked Sendable 
                 recipientID: recipientID
             ) == .empty else { throw SecureEnclaveKeyStoreError.duplicate }
             let publicData = identity.mlkemPublicKey + identity.p256PublicKey + identity.writerPublicKey
-            try add(
-                service: Self.handlesService,
-                account: account,
-                data: encodeHandles(handles)
-            )
-            try add(service: Self.seedService, account: account, data: signingSeed)
-            try add(service: Self.publicService, account: account, data: publicData)
+            var inserted: [(service: String, account: String)] = []
+            do {
+                try add(
+                    service: Self.handlesService,
+                    account: account,
+                    data: encodeHandles(handles)
+                )
+                inserted.append((Self.handlesService, account))
+                try add(service: Self.seedService, account: account, data: signingSeed)
+                inserted.append((Self.seedService, account))
+                try add(service: Self.publicService, account: account, data: publicData)
+                inserted.append((Self.publicService, account))
+            } catch {
+                var cleanupFailed = false
+                for item in inserted.reversed() {
+                    let status = backend.delete(base(service: item.service, account: item.account))
+                    if status != errSecSuccess, status != errSecItemNotFound {
+                        cleanupFailed = true
+                    }
+                }
+                if cleanupFailed { throw SecureEnclaveKeyStoreError.rollbackCleanupFailure }
+                throw error
+            }
         }
     }
 
