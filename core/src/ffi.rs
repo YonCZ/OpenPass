@@ -72,6 +72,7 @@ pub enum OpStatus {
     AgentAuditFailure = 33,
     StorageFailure = 34,
     InvalidStorageConfig = 35,
+    AgentRecordMissing = 36,
 }
 
 impl OpStatus {
@@ -144,6 +145,7 @@ impl OpStatus {
             Self::AgentAuditFailure => b"agent audit failure\0",
             Self::StorageFailure => b"storage failure\0",
             Self::InvalidStorageConfig => b"invalid storage configuration\0",
+            Self::AgentRecordMissing => b"agent credential missing\0",
         }
     }
 }
@@ -268,6 +270,9 @@ pub struct OpAgentHeader {
 pub struct OpAgentResponse {
     pub status: u16,
     pub body: OpBuffer,
+    pub missing_project: OpBuffer,
+    pub missing_record: OpBuffer,
+    pub missing_kind: u32,
 }
 
 impl OpAgentResponse {
@@ -275,6 +280,9 @@ impl OpAgentResponse {
         Self {
             status: 0,
             body: OpBuffer::empty(),
+            missing_project: OpBuffer::empty(),
+            missing_record: OpBuffer::empty(),
+            missing_kind: u32::MAX,
         }
     }
 }
@@ -977,6 +985,7 @@ fn status_message(status: i32) -> &'static [u8] {
         33 => OpStatus::AgentAuditFailure.message(),
         34 => OpStatus::StorageFailure.message(),
         35 => OpStatus::InvalidStorageConfig.message(),
+        36 => OpStatus::AgentRecordMissing.message(),
         _ => b"unknown status\0",
     }
 }
@@ -1023,7 +1032,29 @@ fn agent_status(error: AgentError) -> OpStatus {
         AgentError::RedirectRefused(_) => OpStatus::AgentRedirectRefused,
         AgentError::InvalidResponse => OpStatus::AgentInvalidResponse,
         AgentError::AuditFailure => OpStatus::AgentAuditFailure,
+        AgentError::MissingRecord(_) => OpStatus::AgentRecordMissing,
     }
+}
+
+unsafe fn agent_failure(output: *mut OpAgentResponse, error: AgentError) -> OpStatus {
+    if let AgentError::MissingRecord(missing) = &error {
+        let kind = match missing.kind() {
+            crate::model::SecretKind::Env => 0,
+            crate::model::SecretKind::ApiKey => 1,
+            crate::model::SecretKind::Login => 2,
+            crate::model::SecretKind::Note => 3,
+        };
+        unsafe {
+            output.write(OpAgentResponse {
+                status: 0,
+                body: OpBuffer::empty(),
+                missing_project: OpBuffer::from_vec(missing.project().as_bytes().to_vec()),
+                missing_record: OpBuffer::from_vec(missing.record().as_bytes().to_vec()),
+                missing_kind: kind,
+            });
+        }
+    }
+    agent_status(error)
 }
 
 fn agent_audit_status(error: Error) -> OpStatus {
@@ -2173,23 +2204,181 @@ pub unsafe extern "C" fn op_core_agent_execute(
         } else {
             Some(unsafe { slice::from_raw_parts(body, body_length) })
         };
-        let response = registered
-            .gateway
-            .execute(
-                records,
-                &registered.service,
-                method,
-                path,
-                &typed_headers,
-                body,
-                &authorization,
-                now,
-            )
-            .map_err(agent_status)?;
+        let response = match registered.gateway.execute(
+            records,
+            &registered.service,
+            method,
+            path,
+            &typed_headers,
+            body,
+            &authorization,
+            now,
+        ) {
+            Ok(response) => response,
+            Err(error) => return Err(unsafe { agent_failure(output, error) }),
+        };
         unsafe {
             output.write(OpAgentResponse {
                 status: response.status(),
                 body: OpBuffer::from_vec(response.body().as_bytes().to_vec()),
+                ..OpAgentResponse::empty()
+            })
+        };
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_core_agent_injected_use_once(
+    core: *mut OpCore,
+    service: *const u8,
+    service_length: usize,
+    method: *const u8,
+    method_length: usize,
+    path: *const u8,
+    path_length: usize,
+    headers: *const OpAgentHeader,
+    header_count: usize,
+    body: *const u8,
+    body_length: usize,
+    expected_request_digest: *const u8,
+    project: *const u8,
+    project_length: usize,
+    record: *const u8,
+    record_length: usize,
+    secret: *const u8,
+    secret_length: usize,
+    output: *mut OpAgentResponse,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpAgentResponse::empty()) };
+    core_value(core, |core| {
+        if service_length > agent::MAX_SERVICE_NAME_BYTES
+            || method_length > 8
+            || path_length > agent::MAX_REQUEST_TARGET_BYTES
+            || header_count > agent::MAX_HEADERS
+            || body_length > agent::MAX_REQUEST_BODY_BYTES
+            || project_length > 256
+            || record_length > 256
+            || secret_length > crate::model::MAX_PAYLOAD_BYTES
+        {
+            return Err(OpStatus::LimitExceeded);
+        }
+        if header_count != 0 && headers.is_null() {
+            return Err(OpStatus::InvalidArgument);
+        }
+        let raw_headers = if header_count == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(headers, header_count) }
+        };
+        for header in raw_headers {
+            if header.name_length > agent::MAX_HEADER_NAME_BYTES
+                || header.value_length > agent::MAX_HEADER_VALUE_BYTES
+            {
+                return Err(OpStatus::LimitExceeded);
+            }
+            if (header.name.is_null() && header.name_length != 0)
+                || (header.value.is_null() && header.value_length != 0)
+            {
+                return Err(OpStatus::InvalidArgument);
+            }
+        }
+        if (body.is_null() && body_length != 0)
+            || (path.is_null() && path_length != 0)
+            || (secret.is_null() && secret_length != 0)
+        {
+            return Err(OpStatus::InvalidArgument);
+        }
+        let expected_request_digest = unsafe { read_array::<32>(expected_request_digest) }
+            .ok_or(OpStatus::InvalidArgument)?;
+        let service = agent_text(service, service_length, agent::MAX_SERVICE_NAME_BYTES)?;
+        let method = Method::parse(agent_text(method, method_length, 8)?).map_err(agent_status)?;
+        let path = agent_text(path, path_length, agent::MAX_REQUEST_TARGET_BYTES)?;
+        let project = agent_text(project, project_length, 256)?;
+        let record = agent_text(record, record_length, 256)?;
+        let mut typed_headers = TypedHeaders::new();
+        for header in raw_headers {
+            let name = agent_text(
+                header.name,
+                header.name_length,
+                agent::MAX_HEADER_NAME_BYTES,
+            )?;
+            let value = agent_text(
+                header.value,
+                header.value_length,
+                agent::MAX_HEADER_VALUE_BYTES,
+            )?;
+            if typed_headers
+                .insert(name.to_owned(), value.to_owned())
+                .is_some()
+            {
+                return Err(OpStatus::InvalidArgument);
+            }
+        }
+        let body = if body.is_null() {
+            None
+        } else {
+            Some(unsafe { slice::from_raw_parts(body, body_length) })
+        };
+        core.agent_activity = true;
+        if !core.agents.contains_key(service) {
+            let now = map_result(trusted_now(core.callbacks))?;
+            let rejection =
+                agent::reject_unknown_service(&mut core.audit, core.device_id, service, now);
+            return Err(agent_status(rejection));
+        }
+        let registered = core.agents.get_mut(service).ok_or(OpStatus::AgentDenied)?;
+        let plan =
+            agent::AgentRequestPlan::new(&registered.service, method, path, &typed_headers, body)
+                .map_err(agent_status)?;
+        if plan.request_digest() != &expected_request_digest {
+            return Err(OpStatus::AgentDenied);
+        }
+        let bindings = registered
+            .service
+            .bindings()
+            .iter()
+            .map(|binding| (binding.project(), binding.record()))
+            .collect::<BTreeSet<_>>();
+        if bindings.len() != 1 || !bindings.contains(&(project, record)) {
+            return Err(OpStatus::AgentDenied);
+        }
+        let secret = if secret_length == 0 {
+            Zeroizing::new(Vec::new())
+        } else {
+            Zeroizing::new(unsafe { slice::from_raw_parts(secret, secret_length) }.to_vec())
+        };
+        let records = core.records.as_ref().ok_or(OpStatus::InvalidState)?;
+        let now = map_result(trusted_now(core.callbacks))?;
+        let authorization = BrokerAuthorization {
+            callbacks: core.callbacks,
+        };
+        let response = match registered.gateway.execute_injected(
+            records,
+            &registered.service,
+            method,
+            path,
+            &typed_headers,
+            body,
+            project,
+            record,
+            secret,
+            &authorization,
+            now,
+        ) {
+            Ok(response) => response,
+            Err(error) => return Err(unsafe { agent_failure(output, error) }),
+        };
+        unsafe {
+            output.write(OpAgentResponse {
+                status: response.status(),
+                body: OpBuffer::from_vec(response.body().as_bytes().to_vec()),
+                ..OpAgentResponse::empty()
             })
         };
         Ok(OpStatus::Ok as i32)
@@ -2240,7 +2429,11 @@ pub unsafe extern "C" fn op_agent_response_free(response: *mut OpAgentResponse) 
             return;
         }
         let mut owned = unsafe { response.replace(OpAgentResponse::empty()) };
-        unsafe { op_buffer_free(&mut owned.body) };
+        unsafe {
+            op_buffer_free(&mut owned.body);
+            op_buffer_free(&mut owned.missing_project);
+            op_buffer_free(&mut owned.missing_record);
+        }
     }));
 }
 
@@ -2370,6 +2563,7 @@ mod tests {
         let mut response = OpAgentResponse {
             status: 200,
             body: excess_buffer("response"),
+            ..OpAgentResponse::empty()
         };
         unsafe { op_agent_response_free(&mut response) };
         assert_eq!(response.status, 0);

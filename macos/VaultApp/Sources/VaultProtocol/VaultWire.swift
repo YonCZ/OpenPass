@@ -514,21 +514,87 @@ public final class VaultAgentGrantReply: NSObject, NSSecureCoding, @unchecked Se
     public override var debugDescription: String { "VaultAgentGrantReply" }
 }
 
+@objc(VaultMissingSecret)
+public final class VaultMissingSecret: NSObject, NSSecureCoding, @unchecked Sendable {
+    public static var supportsSecureCoding: Bool { true }
+    public let project: String
+    public let recordName: String
+    public let kindRaw: Int32
+    public let missing = true
+
+    public var kind: VaultWireSecretKind? {
+        VaultWireSecretKind(rawValue: kindRaw)
+    }
+
+    public var nextActions: [String] { ["saveAndUse", "useOnce"] }
+
+    public init(project: String, recordName: String, kind: VaultWireSecretKind) {
+        self.project = project
+        self.recordName = recordName
+        kindRaw = kind.rawValue
+    }
+
+    public required init?(coder: NSCoder) {
+        guard let project = VaultKeyRequest.decodeText(coder, key: "project"),
+              let recordName = VaultKeyRequest.decodeText(coder, key: "recordName"),
+              coder.containsValue(forKey: "kind"),
+              coder.containsValue(forKey: "missing"),
+              let rawActions = coder.decodeObject(
+                  of: [NSArray.self, NSString.self],
+                  forKey: "nextActions"
+              ) as? NSArray,
+              !(rawActions is NSMutableArray),
+              let actions = rawActions as? [String]
+        else { return nil }
+        self.project = project
+        self.recordName = recordName
+        kindRaw = coder.decodeInt32(forKey: "kind")
+        guard coder.decodeBool(forKey: "missing"), actions == ["saveAndUse", "useOnce"] else {
+            return nil
+        }
+    }
+
+    public func encode(with coder: NSCoder) {
+        coder.encode(project as NSString, forKey: "project")
+        coder.encode(recordName as NSString, forKey: "recordName")
+        coder.encode(kindRaw, forKey: "kind")
+        coder.encode(missing, forKey: "missing")
+        coder.encode(nextActions as NSArray, forKey: "nextActions")
+    }
+
+    public func validationFailure() -> VaultWireStatus? {
+        if VaultKeyRequest.validateIdentifiers(project: project, key: recordName) != nil {
+            return .invalidRequest
+        }
+        return kind == nil ? .invalidRequest : nil
+    }
+
+    public override var description: String { "VaultMissingSecret" }
+    public override var debugDescription: String { "VaultMissingSecret" }
+}
+
 @objc(VaultAgentReply)
 public final class VaultAgentReply: NSObject, NSSecureCoding, @unchecked Sendable {
     public static var supportsSecureCoding: Bool { true }
     public let statusRaw: Int32
     public let httpStatus: UInt16
     public let body: String
+    public let missingSecret: VaultMissingSecret?
 
     public var status: VaultWireStatus? {
         VaultWireStatus(rawValue: statusRaw)
     }
 
-    public init(status: VaultWireStatus, httpStatus: UInt16 = 0, body: String = "") {
+    public init(
+        status: VaultWireStatus,
+        httpStatus: UInt16 = 0,
+        body: String = "",
+        missingSecret: VaultMissingSecret? = nil
+    ) {
         statusRaw = status.rawValue
         self.httpStatus = httpStatus
         self.body = body
+        self.missingSecret = missingSecret
     }
 
     public required init?(coder: NSCoder) {
@@ -544,21 +610,29 @@ public final class VaultAgentReply: NSObject, NSSecureCoding, @unchecked Sendabl
         else { return nil }
         httpStatus = UInt16(status)
         self.body = body
+        missingSecret = coder.decodeObject(of: VaultMissingSecret.self, forKey: "missingSecret")
+        if coder.containsValue(forKey: "missingSecret"), missingSecret == nil { return nil }
     }
 
     public func encode(with coder: NSCoder) {
         coder.encode(statusRaw, forKey: "status")
         coder.encode(Int32(httpStatus), forKey: "httpStatus")
         coder.encode(body as NSString, forKey: "body")
+        if let missingSecret { coder.encode(missingSecret, forKey: "missingSecret") }
     }
 
     public func validationFailure() -> VaultWireStatus? {
         guard let status else { return .invalidRequest }
         if body.utf8.count > VaultWireLimits.agentBodyBytes { return .limitExceeded }
+        if let failure = missingSecret?.validationFailure() { return failure }
         if status == .ok {
+            guard missingSecret == nil else { return .invalidRequest }
             return (100...599).contains(httpStatus) ? nil : .invalidRequest
         }
-        return httpStatus == 0 && body.isEmpty ? nil : .invalidRequest
+        if status == .notFound {
+            return httpStatus == 0 && body.isEmpty && missingSecret != nil ? nil : .invalidRequest
+        }
+        return httpStatus == 0 && body.isEmpty && missingSecret == nil ? nil : .invalidRequest
     }
 
     public override var description: String { "VaultAgentReply" }
@@ -705,7 +779,9 @@ public enum VaultWireInterface {
             ofReply: false
         )
         interface.setClasses(
-            wireClasses([VaultAgentReply.self, NSString.self]),
+            wireClasses([
+                VaultAgentReply.self, VaultMissingSecret.self, NSArray.self, NSString.self
+            ]),
             for: #selector(VaultMCPServiceProtocol.agent(_:approvalID:reply:)),
             argumentIndex: 0,
             ofReply: true

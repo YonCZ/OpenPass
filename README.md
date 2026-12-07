@@ -22,12 +22,13 @@ Implemented in `core`:
 - Record creation, update, tombstones, conflict resolution, and metadata reads. The C ABI has no plaintext record getter, DEK getter, CBOR getter, or signing-seed getter.
 - A SwiftPM wrapper for record operations and encrypted seal/open/merge round trips using fixture software callbacks.
 - Role-scoped Mach-XPC protocols, a serialized broker, a thin `vault` CLI with no-echo terminal provisioning, a stdio MCP server, and a locked metadata-only owner palette.
-- A separate host-only `VaultProvisioning` library that validates owner-only secret-request files, calls the existing granted mutation path once, and reports cleanup failures.
+- A separate host-only `VaultProvisioning` library that validates owner-only secret-request files, saves and uses a credential once, or injects it once without persistence. Both modes wipe staging buffers and report cleanup failures.
+- A missing-credential MCP result with project, record name, kind, and fixed `saveAndUse` or `useOnce` next actions only. Secret input stays outside agent requests.
 
 Not implemented:
 
 - Agent metadata search. It is the next V1 surface, not part of this change.
-- A T3 `request_secret` wrapper and verified production host identity for the file-provisioning adapter. The repository implements only the host-side file validation and mutation library.
+- A T3 `request_secret` wrapper that selects save-and-use or one-use, plus verified production host identity for the file-provisioning and ephemeral-injection adapter. The repository implements only the host-side file validation, mutation, scoped grant consumption, and Core resolver.
 - Secure Enclave, production ML-KEM or P-256 key agreement, Touch ID unlock, or a production daily-unlock provider.
 - A signed XPC application host, production grant UI, registered Mach services, or release helper identities.
 - Device pairing commands, sync transport, discovery, `vault.lock`, or automatic sync.
@@ -38,7 +39,7 @@ The software key providers in tests exercise portable traits only. They are not 
 
 ## V1 boundary
 
-[docs/V1_AGENT_SURFACES.md](docs/V1_AGENT_SURFACES.md) lists the exact remaining agent operations and post-V1 exclusions. In short, agents can use typed HTTP with sanitized responses. Local interactive provisioning and granted removal remain on the CLI. Piped secret input and secret-looking environment input are refused. The separate host provisioning library does not add a CLI command, query, or agent transport. No CLI command, MCP tool, C export, Swift wrapper, app action, or browser product exposes a record password.
+[docs/V1_AGENT_SURFACES.md](docs/V1_AGENT_SURFACES.md) lists the exact remaining agent operations and post-V1 exclusions. In short, agents can use typed HTTP with sanitized responses. Local interactive provisioning and granted removal remain on the CLI. Piped secret input and secret-looking environment input are refused. The host provisioning library adds no CLI command, metadata query, or agent-callable secret argument. No CLI command, MCP tool, C export, Swift wrapper, app action, or browser product exposes a stored record password.
 
 The owner app displays project, name, kind, URL, username, modification time, and revision only when its trusted host has loaded a vault. Locking clears that metadata and erases grants. The app has no copy action or pasteboard implementation.
 

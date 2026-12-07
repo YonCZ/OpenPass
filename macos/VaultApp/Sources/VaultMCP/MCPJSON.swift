@@ -1,6 +1,6 @@
 import Foundation
 
-indirect enum MCPJSON: Equatable {
+indirect enum MCPJSON: Equatable, @unchecked Sendable {
     case object([(String, MCPJSON)])
     case array([MCPJSON])
     case string(String)

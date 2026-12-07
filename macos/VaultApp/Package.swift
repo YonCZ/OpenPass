@@ -25,6 +25,7 @@ let package = Package(
             name: "VaultBrokerCore",
             dependencies: [
                 "VaultProtocol",
+                "VaultProvisioning",
                 .product(name: "VaultCoreFFI", package: "VaultCoreFFI")
             ]
         ),

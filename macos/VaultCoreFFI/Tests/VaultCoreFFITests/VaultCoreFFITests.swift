@@ -1115,6 +1115,93 @@ func agentPlanExportsCanonicalMetadataAndDigestsWithoutAuthorization() throws {
     #expect(host.authorization.calls.isEmpty)
 }
 
+@Test(.enabled(if: ffiFixtureIsolationEnabled))
+func injectedUseOnceBorrowsAndWipesSecretWithoutCreatingAStoredRecord() throws {
+    let host = try FixtureHost()
+    try host.createVault()
+    try host.core.configureGitHub(project: "acme", record: "TOKEN")
+    let headers = [
+        "accept": "application/vnd.github+json",
+        "authorization": "Bearer ${TOKEN}",
+        "user-agent": "openpass-agent",
+        "x-github-api-version": "2022-11-28",
+    ]
+    let path = "/repos/acme/vault/issues"
+    do {
+        _ = try host.core.agentRequest(
+            service: "github",
+            method: "GET",
+            path: path,
+            headers: headers,
+            body: nil
+        )
+        Issue.record("expected missing credential")
+    } catch VaultCoreError.agentMissingSecret(let missing) {
+        #expect(missing.project == "acme")
+        #expect(missing.record == "TOKEN")
+        #expect(missing.kind == .apiKey)
+    }
+    let plan = try host.core.agentPlan(
+        service: "github",
+        method: "GET",
+        path: path,
+        headers: headers,
+        body: nil
+    )
+    let canary = "OPENPASS-SWIFT-EPHEMERAL-CANARY-52f7"
+    let secret = NSMutableData(data: Data(canary.utf8))
+    host.authorization.clearCalls()
+    let response = try host.core.agentInjectedUseOnce(
+        plan: plan,
+        service: "github",
+        method: "GET",
+        path: path,
+        headers: headers,
+        body: nil,
+        project: "acme",
+        record: "TOKEN",
+        secretBytes: secret
+    )
+    #expect(response.status == 200)
+    #expect(response.body.contains("[REDACTED]"))
+    #expect(!response.body.contains(canary))
+    #expect(secret.length == 0)
+    #expect(try host.core.listRecords(project: "acme").isEmpty)
+    #expect(host.authorization.calls.map(\.name) == ["TOKEN"])
+
+    var changedDigest = Data(plan.requestDigest)
+    changedDigest[0] ^= 1
+    let changedPlan = VaultAgentRequestPlan(
+        service: plan.service,
+        operation: plan.operation,
+        origin: plan.origin,
+        target: plan.target,
+        method: plan.method,
+        records: plan.records,
+        headersDigest: plan.headersDigest,
+        bodyDigest: plan.bodyDigest,
+        requestDigest: changedDigest
+    )
+    let rejected = NSMutableData(data: Data(canary.utf8))
+    host.authorization.clearCalls()
+    host.expectStatus(OP_STATUS_AGENT_DENIED) {
+        _ = try host.core.agentInjectedUseOnce(
+            plan: changedPlan,
+            service: "github",
+            method: "GET",
+            path: path,
+            headers: headers,
+            body: nil,
+            project: "acme",
+            record: "TOKEN",
+            secretBytes: rejected
+        )
+    }
+    #expect(rejected.length == 0)
+    #expect(host.authorization.calls.isEmpty)
+    #expect(try host.core.listRecords(project: "acme").isEmpty)
+}
+
 @Test
 func p256X963PublicKeyMatchesFFIWidth() throws {
     let key = P256.KeyAgreement.PrivateKey()

@@ -1,6 +1,7 @@
 import Foundation
 import VaultCoreFFI
 import VaultProtocol
+import VaultProvisioning
 
 private struct DurableVaultFailure: Error {
     let underlying: any Error
@@ -186,6 +187,17 @@ public protocol VaultServing {
         path: String,
         headers: [String: String],
         body: String?
+    ) throws -> VaultAgentResponse
+    func agentInjectedUseOnce(
+        plan: VaultAgentRequestPlan,
+        service: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: String?,
+        project: String,
+        record: String,
+        secretBytes: NSMutableData
     ) throws -> VaultAgentResponse
     func close() throws
 }
@@ -432,6 +444,30 @@ public final class CoreVaultServing: VaultServing {
         )
     }
 
+    public func agentInjectedUseOnce(
+        plan: VaultAgentRequestPlan,
+        service: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: String?,
+        project: String,
+        record: String,
+        secretBytes: NSMutableData
+    ) throws -> VaultAgentResponse {
+        try core.agentInjectedUseOnce(
+            plan: plan,
+            service: service,
+            method: method,
+            path: path,
+            headers: headers,
+            body: body,
+            project: project,
+            record: record,
+            secretBytes: secretBytes
+        )
+    }
+
     public func close() throws {
         try core.close()
     }
@@ -442,6 +478,18 @@ public final class SerializedVault: @unchecked Sendable {
         case locked
         case ready
         case reloadRequired
+    }
+
+    struct PreparedInjection {
+        let request: VaultAgentRequest
+        let plan: VaultAgentRequestPlan
+        let records: Set<VaultAgentRecordBinding>
+        let epoch: UInt64
+    }
+
+    enum PrepareInjectionResult {
+        case prepared(PreparedInjection)
+        case failure(VaultWireStatus)
     }
 
     let executor = VaultCoreExecutor()
@@ -735,6 +783,96 @@ public final class SerializedVault: @unchecked Sendable {
                 )
                 guard session.isActive else { return VaultAgentReply(status: .denied) }
                 return VaultAgentReply(status: .ok, httpStatus: response.status, body: response.body)
+            } catch VaultCoreError.agentMissingSecret(let missing) {
+                return Self.missingAgentReply(missing)
+            } catch InputFailure.limit {
+                return VaultAgentReply(status: .limitExceeded)
+            } catch InputFailure.invalid {
+                return VaultAgentReply(status: .invalidRequest)
+            } catch {
+                return Self.agentReply(for: error)
+            }
+        }
+    }
+
+    func prepareInjectedUseOnce(
+        session: ConnectionSession,
+        request: VaultAgentRequest,
+        approvalID: UUID?,
+        project: String,
+        record: String
+    ) -> PrepareInjectionResult {
+        executor.sync { [self] in
+            guard usableCore(session) != nil else {
+                return .failure(stateReply().status ?? .denied)
+            }
+            let planned = agentPlan(request: request)
+            guard let plan = planned.plan else {
+                return .failure(planned.status)
+            }
+            switch operationGrants.consume(
+                id: approvalID,
+                session: session,
+                plan: plan,
+                epoch: epoch,
+                isActive: { session.isActive }
+            ) {
+            case .denied:
+                return .failure(.denied)
+            case .expired:
+                return .failure(.grantExpired)
+            case .approved(let operation):
+                guard operation.records.contains(
+                    VaultAgentRecordBinding(project: project, record: record)
+                ) else { return .failure(.denied) }
+                return .prepared(PreparedInjection(
+                    request: request,
+                    plan: plan,
+                    records: operation.records,
+                    epoch: epoch
+                ))
+            }
+        }
+    }
+
+    func injectedUseOnce(
+        session: ConnectionSession,
+        prepared: PreparedInjection,
+        project: String,
+        record: String,
+        secretBytes: NSMutableData
+    ) -> VaultAgentReply {
+        executor.sync { [self] in
+            defer {
+                secretBytes.resetBytes(in: NSRange(location: 0, length: secretBytes.length))
+                secretBytes.length = 0
+            }
+            guard epoch == prepared.epoch, let core = usableCore(session) else {
+                return VaultAgentReply(status: stateReply().status ?? .denied)
+            }
+            authorization.scopeToApprovedOperation(prepared.records)
+            defer { authorization.clearScope() }
+            do {
+                let request = prepared.request
+                let body = try request.body.map {
+                    guard let text = String(data: $0, encoding: .utf8) else { throw InputFailure.invalid }
+                    return text
+                }
+                let response = try core.agentInjectedUseOnce(
+                    plan: prepared.plan,
+                    service: request.service,
+                    method: request.method,
+                    path: request.path,
+                    headers: request.headers,
+                    body: body,
+                    project: project,
+                    record: record,
+                    secretBytes: secretBytes
+                )
+                guard session.isActive else { return VaultAgentReply(status: .denied) }
+                return VaultAgentReply(status: .ok, httpStatus: response.status, body: response.body)
+            } catch VaultCoreError.agentMissingSecret(let missing) {
+                return Self.missingAgentReply(missing)
             } catch InputFailure.limit {
                 return VaultAgentReply(status: .limitExceeded)
             } catch InputFailure.invalid {
@@ -885,6 +1023,24 @@ public final class SerializedVault: @unchecked Sendable {
         case .login: .login
         case .note: .note
         }
+    }
+
+    private static func missingAgentReply(_ missing: VaultAgentMissingSecret) -> VaultAgentReply {
+        let kind: VaultWireSecretKind? = switch missing.kind {
+        case .env: .env
+        case .apiKey: .apiKey
+        case .login: .login
+        case .note: .note
+        }
+        guard let kind else { return VaultAgentReply(status: .unavailable) }
+        return VaultAgentReply(
+            status: .notFound,
+            missingSecret: VaultMissingSecret(
+                project: missing.project,
+                recordName: missing.record,
+                kind: kind
+            )
+        )
     }
 
     private static func agentReply(for error: any Error) -> VaultAgentReply {

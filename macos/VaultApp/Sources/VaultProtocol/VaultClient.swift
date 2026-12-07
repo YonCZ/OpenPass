@@ -13,6 +13,19 @@ public protocol VaultRemote: AnyObject {
         headers: [String: String],
         body: String?
     ) -> VaultAgentReply
+    func agent(_ request: VaultAgentRequest) -> VaultAgentReply
+}
+
+public extension VaultRemote {
+    func agent(_ request: VaultAgentRequest) -> VaultAgentReply {
+        agent(
+            service: request.service,
+            method: request.method,
+            path: request.path,
+            headers: request.headers,
+            body: request.body.map { String(decoding: $0, as: UTF8.self) }
+        )
+    }
 }
 
 protocol VaultClientConnection: AnyObject {
@@ -126,13 +139,16 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
         headers: [String: String],
         body: String?
     ) -> VaultAgentReply {
-        let request = VaultAgentRequest(
+        agent(VaultAgentRequest(
             service: service,
             method: method,
             path: path,
             headers: headers,
             body: body.map { Data($0.utf8) }
-        )
+        ))
+    }
+
+    public func agent(_ request: VaultAgentRequest) -> VaultAgentReply {
         func execute(approvalID: UUID? = nil) -> VaultAgentReply {
             self.perform { proxy, complete in
                 (proxy as? any VaultMCPServiceProtocol)?.agent(

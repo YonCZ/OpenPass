@@ -5,6 +5,13 @@ import Testing
 @testable import VaultCoreFFI
 @testable import VaultBrokerCore
 
+private let ffiFixtureIsolationEnabled: Bool = {
+    guard let archive = ProcessInfo.processInfo.environment["OPENPASS_FFI_FIXTURE_ARCHIVE"] else {
+        return false
+    }
+    return (archive as NSString).isAbsolutePath
+}()
+
 private final class TestClock: VaultClock {
     var value: UInt64 = 100
 
@@ -149,14 +156,15 @@ private func servingCore(
     deviceID: UUID,
     recipientIDs: [UUID],
     signingKey: Curve25519.Signing.PrivateKey,
-    revisions: ServingRevisions = ServingRevisions()
+    revisions: ServingRevisions = ServingRevisions(),
+    authorization: (any VaultAuthorization)? = nil
 ) throws -> VaultCore {
     let providers: [(UUID, any HybridCryptography)] = recipientIDs.map { ($0, ServingHybrid()) }
     return try VaultCore(
         deviceID: deviceID,
         hybrid: HybridCryptographyRegistry(providers: providers),
         writers: ServingWriters(signingKey: signingKey),
-        authorization: ServingAuthorization(),
+        authorization: authorization ?? ServingAuthorization(),
         clock: TestClock(),
         signer: ServingSigner(signingKey: signingKey),
         revisions: revisions
@@ -184,6 +192,7 @@ private final class MockVault: VaultServing {
     private(set) var auditURL: URL?
     private(set) var commitCount = 0
     private(set) var agentCalls = 0
+    private(set) var agentInjectedCalls = 0
     private(set) var closed = false
     var failUpdate: (any Error)?
     var failCommit: (any Error)?
@@ -501,6 +510,45 @@ private final class MockVault: VaultServing {
             try require(project: binding.project, key: binding.records[0])
         }
         agentCalls += 1
+        if let failAgent { throw failAgent }
+        return VaultAgentResponse(status: 200, body: "sanitized")
+    }
+
+    func agentInjectedUseOnce(
+        plan: VaultAgentRequestPlan,
+        service: String,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: String?,
+        project: String,
+        record: String,
+        secretBytes: NSMutableData
+    ) throws -> VaultAgentResponse {
+        defer {
+            secretBytes.resetBytes(in: NSRange(location: 0, length: secretBytes.length))
+            secretBytes.length = 0
+        }
+        guard let binding = agentBindings[service],
+              plan == (try agentPlan(
+                  service: service,
+                  method: method,
+                  path: path,
+                  headers: headers,
+                  body: body
+              )),
+              plan.records.contains(VaultAgentRecordBinding(project: project, record: record)),
+              NSString(bytes: secretBytes.bytes, length: secretBytes.length, encoding: NSUTF8StringEncoding) != nil
+        else { throw VaultCoreError.operation(code: 29, message: "denied") }
+        if binding.records.count > 1 {
+            guard record == "SUPABASE_KEY" else {
+                throw VaultCoreError.operation(code: 29, message: "denied")
+            }
+            try require(project: binding.project, key: "SUPABASE_URL")
+        }
+        try require(project: project, key: record)
+        agentCalls += 1
+        agentInjectedCalls += 1
         if let failAgent { throw failAgent }
         return VaultAgentResponse(status: 200, body: "sanitized")
     }
@@ -1150,6 +1198,185 @@ func agentConsumesOneExactPlanAndRejectsDivergentRequestsWithoutTransport() thro
         #expect(fixture.broker.approvals.pendingRequest == nil)
     }
     #expect(fixture.core.agentCalls == 1)
+}
+
+@Test
+func injectedUseOnceConsumesApprovalClearsInputAndStopsReplayWithoutPersistence() throws {
+    let fixture = try BrokerFixture()
+    try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
+    let (service, session) = fixture.broker.makeConnection(role: .mcp)
+    let request = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: ["owner": "acme", "repo": "vault"]
+    )
+    let approvalID = try approveAgent(fixture, service, request: request)
+    let injected = fixture.broker.vitalAgentInjected(
+        session: session,
+        request: request,
+        approvalID: approvalID
+    )
+    let input = NSMutableData(data: Data("OPENPASS-BROKER-EPHEMERAL-CANARY-61c2".utf8))
+    let response = injected.injectedUseOnce(project: "acme", record: "TOKEN", secretBytes: input)
+    #expect(response.status == .ok)
+    #expect(response.httpStatus == 200)
+    #expect(input.length == 0)
+    #expect(fixture.core.agentInjectedCalls == 1)
+    #expect(fixture.core.agentCalls == 1)
+    #expect(fixture.core.commitCount == 0)
+
+    let replayInput = NSMutableData(data: Data("replacement".utf8))
+    #expect(injected.injectedUseOnce(
+        project: "acme",
+        record: "TOKEN",
+        secretBytes: replayInput
+    ).status == .denied)
+    #expect(replayInput.length == 0)
+    let approvalReplay = fixture.broker.vitalAgentInjected(
+        session: session,
+        request: request,
+        approvalID: approvalID
+    )
+    #expect(approvalReplay.injectedUseOnce(
+        project: "acme",
+        record: "TOKEN",
+        secretBytes: NSMutableData()
+    ).status == .denied)
+    #expect(fixture.core.agentInjectedCalls == 1)
+    #expect(fixture.core.agentCalls == 1)
+}
+
+@Test(.enabled(if: ffiFixtureIsolationEnabled))
+func directInjectedCallWithoutApprovedOperationScopeIsDenied() throws {
+    let scope = ScopedVaultAuthorization(grants: ConnectionGrantStore(clock: TestClock()))
+    let core = try servingCore(
+        deviceID: UUID(),
+        recipientIDs: [UUID()],
+        signingKey: Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 18, count: 32)),
+        authorization: scope
+    )
+    try core.createVault(id: UUID())
+    try core.configureGitHub(project: "acme", record: "TOKEN")
+    let headers = [
+        "accept": "application/vnd.github+json",
+        "authorization": "Bearer ${TOKEN}",
+        "user-agent": "openpass-agent",
+        "x-github-api-version": "2022-11-28",
+    ]
+    let path = "/repos/acme/vault/issues"
+    let plan = try core.agentPlan(
+        service: "github",
+        method: "GET",
+        path: path,
+        headers: headers,
+        body: nil
+    )
+    let serving = CoreVaultServing(core: core, recipientID: UUID()) { _ in }
+    let input = NSMutableData(data: Data("OPENPASS-UNSCOPED-CANARY-f5a3".utf8))
+    #expect(throws: VaultCoreError.operation(code: 29, message: "agent operation denied")) {
+        _ = try serving.agentInjectedUseOnce(
+            plan: plan,
+            service: "github",
+            method: "GET",
+            path: path,
+            headers: headers,
+            body: nil,
+            project: "acme",
+            record: "TOKEN",
+            secretBytes: input
+        )
+    }
+    #expect(input.length == 0)
+    #expect(try core.listRecords(project: "acme").isEmpty)
+}
+
+@Test
+func preparedInjectionCannotExecuteAfterLockOrReload() throws {
+    let fixture = try BrokerFixture()
+    try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
+    let (service, session) = fixture.broker.makeConnection(role: .mcp)
+    let request = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: ["owner": "acme", "repo": "vault"]
+    )
+    let firstApproval = try approveAgent(fixture, service, request: request)
+    let locked = fixture.broker.vitalAgentInjected(
+        session: session,
+        request: request,
+        approvalID: firstApproval
+    )
+    #expect(locked.prepareUseOnce(project: "acme", record: "TOKEN") == .ok)
+    _ = fixture.broker.lock()
+    let lockedInput = NSMutableData(data: Data("locked".utf8))
+    #expect(locked.injectedUseOnce(
+        project: "acme",
+        record: "TOKEN",
+        secretBytes: lockedInput
+    ).status == .locked)
+    #expect(lockedInput.length == 0)
+    #expect(fixture.core.agentInjectedCalls == 0)
+
+    try fixture.load()
+    try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
+    let secondApproval = try approveAgent(fixture, service, request: request)
+    let stale = fixture.broker.vitalAgentInjected(
+        session: session,
+        request: request,
+        approvalID: secondApproval
+    )
+    #expect(stale.prepareUseOnce(project: "acme", record: "TOKEN") == .ok)
+    try fixture.load()
+    let staleInput = NSMutableData(data: Data("stale".utf8))
+    #expect(stale.injectedUseOnce(
+        project: "acme",
+        record: "TOKEN",
+        secretBytes: staleInput
+    ).status != .ok)
+    #expect(staleInput.length == 0)
+    #expect(fixture.core.agentInjectedCalls == 0)
+    #expect(fixture.core.commitCount == 0)
+}
+
+@Test
+func injectedUseOnceRejectsWrongBindingAndRoleBeforeInvocation() throws {
+    let fixture = try BrokerFixture()
+    try fixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
+    let (service, session) = fixture.broker.makeConnection(role: .mcp)
+    let request = VaultAgentRequest(
+        service: "github",
+        operation: "issues.list",
+        arguments: ["owner": "acme", "repo": "vault"]
+    )
+    let approvalID = try approveAgent(fixture, service, request: request)
+    let wrong = fixture.broker.vitalAgentInjected(
+        session: session,
+        request: request,
+        approvalID: approvalID
+    )
+    let wrongInput = NSMutableData(data: Data("wrong".utf8))
+    #expect(wrong.injectedUseOnce(
+        project: "other",
+        record: "TOKEN",
+        secretBytes: wrongInput
+    ).status == .denied)
+    #expect(wrongInput.length == 0)
+    #expect(fixture.core.agentInjectedCalls == 0)
+
+    let roleApproval = try approveAgent(fixture, service, request: request)
+    let cli = fixture.broker.makeConnection(role: .cli).1
+    let wrongRole = fixture.broker.vitalAgentInjected(
+        session: cli,
+        request: request,
+        approvalID: roleApproval
+    )
+    #expect(wrongRole.injectedUseOnce(
+        project: "acme",
+        record: "TOKEN",
+        secretBytes: NSMutableData()
+    ).status == .denied)
+    #expect(fixture.core.agentInjectedCalls == 0)
+    #expect(fixture.core.commitCount == 0)
 }
 
 @Test

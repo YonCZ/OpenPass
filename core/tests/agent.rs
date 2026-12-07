@@ -5,6 +5,7 @@ use openpass_core::agent::{
     AgentError, AgentGateway, AgentRequest, AgentRequestPlan, BodyPolicy, FixedHeader, Method,
     PathTemplate, RouteSpec, SecretBinding, ServiceSpec, Transport, TransportError,
     TransportResponse, TypedHeaders, UreqTransport, github_service, reject_unknown_service,
+    rest_service,
 };
 use openpass_core::audit::{
     AuditEntry, AuditKind, AuditLog, AuditSink, MAX_EVENTS, PersistentAuditLog, SharedAudit,
@@ -14,6 +15,7 @@ use openpass_core::model::SecretKind;
 use openpass_core::policy::Policy;
 use openpass_core::records::{Authorization, VaultRecords};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const SECRET: &str = "secret-canary-7f3a";
 
@@ -895,6 +897,243 @@ fn rejects_duplicate_operations_targets_and_injection_collisions() {
     )
     .unwrap();
     assert!(ServiceSpec::new("test", "https://api.example.com", vec![colliding], binding).is_err());
+}
+
+#[test]
+fn missing_records_expose_only_binding_metadata_without_transport() {
+    let records = VaultRecords::new(Uuid::new_v4(), device());
+    let mut policy = Policy::new();
+    policy.grant("acme", "GITHUB_TOKEN", 60, 0).unwrap();
+    let mut gateway = make_gateway(FakeTransport::default());
+    let error = gateway
+        .execute(
+            &records,
+            &github_service("acme", "GITHUB_TOKEN").unwrap(),
+            Method::Get,
+            "/repos/openai/openpass/issues",
+            &github_headers("GITHUB_TOKEN"),
+            None,
+            &policy,
+            1,
+        )
+        .unwrap_err();
+    let AgentError::MissingRecord(missing) = error else {
+        panic!("expected missing credential metadata");
+    };
+    assert_eq!(missing.project(), "acme");
+    assert_eq!(missing.record(), "GITHUB_TOKEN");
+    assert_eq!(missing.kind(), SecretKind::ApiKey);
+    assert_eq!(gateway.transport().calls, 0);
+    assert!(!format!("{missing:?}").contains(SECRET));
+}
+
+#[test]
+fn injected_secret_executes_once_without_vault_record_resolution() {
+    let records = VaultRecords::new(Uuid::new_v4(), device());
+    let mut policy = Policy::new();
+    policy.grant("acme", "GITHUB_TOKEN", 60, 0).unwrap();
+    let authorization = CountingAuthorization {
+        policy: &policy,
+        calls: Cell::new(0),
+    };
+    let injected = "OPENPASS-EPHEMERAL-CANARY-8a31".to_owned();
+    let mut gateway = make_gateway(FakeTransport::responding(200, injected.clone()));
+    let response = gateway
+        .execute_injected(
+            &records,
+            &github_service("acme", "GITHUB_TOKEN").unwrap(),
+            Method::Get,
+            "/repos/openai/openpass/issues",
+            &github_headers("GITHUB_TOKEN"),
+            None,
+            "acme",
+            "GITHUB_TOKEN",
+            Zeroizing::new(injected.as_bytes().to_vec()),
+            &authorization,
+            1,
+        )
+        .unwrap();
+    assert_eq!(response.body(), "[REDACTED]");
+    assert_eq!(gateway.transport().calls, 1);
+    assert_eq!(authorization.calls.get(), 1);
+    assert_eq!(
+        gateway.audit().events().last().unwrap().detail(),
+        "service=github operation=issues.list method=GET outcome=consumed status=none"
+    );
+    assert_eq!(
+        gateway.transport().observations[0]
+            .headers
+            .last()
+            .unwrap()
+            .1,
+        format!("Bearer {injected}")
+    );
+}
+
+#[test]
+fn injected_secret_shared_headers_have_one_authorization_and_transport() {
+    let origin = "https://abcdefghijklmnopqrst.supabase.co";
+    let mut records = VaultRecords::new(Uuid::new_v4(), device());
+    let mut policy = Policy::new();
+    for name in ["SUPABASE_URL", "SUPABASE_KEY"] {
+        policy.grant("acme", name, 60, 0).unwrap();
+    }
+    let endpoint = records
+        .create(
+            "acme",
+            "SUPABASE_URL",
+            SecretKind::Env,
+            origin.to_owned(),
+            &policy,
+            0,
+        )
+        .unwrap();
+    let authorization = CountingAuthorization {
+        policy: &policy,
+        calls: Cell::new(0),
+    };
+    let injected = "OPENPASS-SHARED-EPHEMERAL-CANARY-a95c".to_owned();
+    let mut gateway = make_gateway(FakeTransport::responding(200, "ok"));
+    let response = gateway
+        .execute_injected(
+            &records,
+            &rest_service("supabase.acme", origin, "acme").unwrap(),
+            Method::Get,
+            "/rest/v1/people?limit=1",
+            &headers(&[
+                ("apikey", "${SUPABASE_KEY}"),
+                ("authorization", "Bearer ${SUPABASE_KEY}"),
+            ]),
+            None,
+            "acme",
+            "SUPABASE_KEY",
+            Zeroizing::new(injected.as_bytes().to_vec()),
+            &authorization,
+            1,
+        )
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(gateway.transport().calls, 1);
+    assert_eq!(authorization.calls.get(), 2);
+    assert_eq!(gateway.transport().observations[0].headers[0].1, injected);
+
+    records
+        .update(
+            endpoint,
+            1,
+            "https://tsrqponmlkjihgfedcba.supabase.co".to_owned(),
+            &policy,
+            1,
+        )
+        .unwrap();
+    authorization.calls.set(0);
+    let mut denied = make_gateway(FakeTransport::default());
+    assert_eq!(
+        denied.execute_injected(
+            &records,
+            &rest_service("supabase.acme", origin, "acme").unwrap(),
+            Method::Get,
+            "/rest/v1/people?limit=1",
+            &headers(&[
+                ("apikey", "${SUPABASE_KEY}"),
+                ("authorization", "Bearer ${SUPABASE_KEY}"),
+            ]),
+            None,
+            "acme",
+            "SUPABASE_KEY",
+            Zeroizing::new(injected.as_bytes().to_vec()),
+            &authorization,
+            2,
+        ),
+        Err(AgentError::Denied)
+    );
+    assert_eq!(denied.transport().calls, 0);
+    assert_eq!(authorization.calls.get(), 1);
+}
+
+#[test]
+fn injected_rejects_invalid_secret_binding_and_origin_without_retries() {
+    let records = VaultRecords::new(Uuid::new_v4(), device());
+    let mut policy = Policy::new();
+    policy.grant("acme", "GITHUB_TOKEN", 60, 0).unwrap();
+    let service = github_service("acme", "GITHUB_TOKEN").unwrap();
+    for (project, record, secret, expected_authorizations) in [
+        ("other", "GITHUB_TOKEN", SECRET.as_bytes(), 0),
+        ("acme", "OTHER", SECRET.as_bytes(), 0),
+        ("acme", "GITHUB_TOKEN", &[0xc3, 0x28], 0),
+        ("acme", "GITHUB_TOKEN", b"bad\nheader", 1),
+    ] {
+        let authorization = CountingAuthorization {
+            policy: &policy,
+            calls: Cell::new(0),
+        };
+        let mut gateway = make_gateway(FakeTransport::default());
+        assert_eq!(
+            gateway.execute_injected(
+                &records,
+                &service,
+                Method::Get,
+                "/repos/openai/openpass/issues",
+                &github_headers("GITHUB_TOKEN"),
+                None,
+                project,
+                record,
+                Zeroizing::new(secret.to_vec()),
+                &authorization,
+                1,
+            ),
+            Err(AgentError::Denied)
+        );
+        assert_eq!(gateway.transport().calls, 0);
+        assert_eq!(authorization.calls.get(), expected_authorizations);
+    }
+}
+
+#[test]
+fn injected_audit_failures_happen_before_authorization_and_transport() {
+    let records = VaultRecords::new(Uuid::new_v4(), device());
+    let mut policy = Policy::new();
+    policy.grant("acme", "GITHUB_TOKEN", 60, 0).unwrap();
+    let authorization = CountingAuthorization {
+        policy: &policy,
+        calls: Cell::new(0),
+    };
+    for sink in [0, 1] {
+        let secret = Zeroizing::new(SECRET.as_bytes().to_vec());
+        let result = if sink == 0 {
+            AgentGateway::with_audit_sink(FakeTransport::default(), actor(), UnavailableAudit)
+                .execute_injected(
+                    &records,
+                    &github_service("acme", "GITHUB_TOKEN").unwrap(),
+                    Method::Get,
+                    "/repos/openai/openpass/issues",
+                    &github_headers("GITHUB_TOKEN"),
+                    None,
+                    "acme",
+                    "GITHUB_TOKEN",
+                    secret,
+                    &authorization,
+                    1,
+                )
+        } else {
+            AgentGateway::with_audit_sink(FakeTransport::default(), actor(), LateFailureAudit)
+                .execute_injected(
+                    &records,
+                    &github_service("acme", "GITHUB_TOKEN").unwrap(),
+                    Method::Get,
+                    "/repos/openai/openpass/issues",
+                    &github_headers("GITHUB_TOKEN"),
+                    None,
+                    "acme",
+                    "GITHUB_TOKEN",
+                    secret,
+                    &authorization,
+                    1,
+                )
+        };
+        assert_eq!(result, Err(AgentError::AuditFailure));
+    }
+    assert_eq!(authorization.calls.get(), 0);
 }
 
 #[test]
