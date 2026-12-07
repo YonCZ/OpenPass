@@ -16,7 +16,13 @@ openpass init
 
 Add a stdio MCP server in your agent with command `openpass` and argument `mcp`. The agent can then save tokens with `openpass_save_from_file` and use them with `openpass_http` or `openpass_run`.
 
-The release binary is built for Apple Silicon. On an Intel Mac, build from source with the steps below.
+The release binary is built for Apple Silicon and is not notarized. If macOS blocks the first run, clear the quarantine flag:
+
+```sh
+xattr -d com.apple.quarantine ~/.local/bin/openpass
+```
+
+On an Intel Mac, build from source with the steps below.
 
 ## How it works
 
