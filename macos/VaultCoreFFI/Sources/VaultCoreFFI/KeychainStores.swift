@@ -54,7 +54,7 @@ struct SystemSecurityBackend: SecurityBackend {
     }
 }
 
-private enum KeychainQuery {
+enum KeychainQuery {
     static let writerService = "com.openpass.writer-trust"
     static let revisionService = "com.openpass.vault-revision"
     static let writerRevisionService = "com.openpass.writer-revision"

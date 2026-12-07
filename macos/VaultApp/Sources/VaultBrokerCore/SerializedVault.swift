@@ -496,6 +496,7 @@ public final class SerializedVault: @unchecked Sendable {
     private let grants: ConnectionGrantStore
     private let metadataGrants: ConnectionMetadataGrantStore
     private let operationGrants: OperationGrantStore
+    private let workspaceProfiles: WorkspaceProfileAuthorizationStore
     private let authorization: ScopedVaultAuthorization
     private var core: (any VaultServing)?
     private var state = State.locked
@@ -506,18 +507,21 @@ public final class SerializedVault: @unchecked Sendable {
         self.init(
             grants: grants,
             metadataGrants: ConnectionMetadataGrantStore(clock: clock),
-            operationGrants: OperationGrantStore()
+            operationGrants: OperationGrantStore(),
+            workspaceProfiles: WorkspaceProfileAuthorizationStore()
         )
     }
 
     init(
         grants: ConnectionGrantStore,
         metadataGrants: ConnectionMetadataGrantStore,
-        operationGrants: OperationGrantStore
+        operationGrants: OperationGrantStore,
+        workspaceProfiles: WorkspaceProfileAuthorizationStore
     ) {
         self.grants = grants
         self.metadataGrants = metadataGrants
         self.operationGrants = operationGrants
+        self.workspaceProfiles = workspaceProfiles
         authorization = ScopedVaultAuthorization(grants: grants)
     }
 
@@ -754,6 +758,7 @@ public final class SerializedVault: @unchecked Sendable {
             guard let plan = planned.plan else {
                 return VaultAgentReply(status: planned.status)
             }
+            let operation: OperationGrantStore.ApprovedOperation?
             switch operationGrants.consume(
                 id: approvalID,
                 session: session,
@@ -762,12 +767,15 @@ public final class SerializedVault: @unchecked Sendable {
                 isActive: { session.isActive }
             ) {
             case .denied:
-                return VaultAgentReply(status: .denied)
+                operation = approvalID == nil ? workspaceProfiles.authorize(session: session, plan: plan) : nil
+                if operation == nil { return VaultAgentReply(status: .denied) }
             case .expired:
                 return VaultAgentReply(status: .grantExpired)
-            case .approved(let operation):
-                authorization.scopeToApprovedOperation(operation.records)
+            case .approved(let approved):
+                operation = approved
             }
+            guard let operation else { return VaultAgentReply(status: .denied) }
+            authorization.scopeToApprovedOperation(operation.records)
             defer { authorization.clearScope() }
             do {
                 let body = try request.body.map {

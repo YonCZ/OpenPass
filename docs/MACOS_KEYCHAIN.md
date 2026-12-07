@@ -66,6 +66,10 @@ Stored revisions must contain exactly eight bytes. The writer index must contain
 
 `VaultSecureEnclave` has separate versioned generic-password services for each recipient's public identity, two Secure Enclave handles, and raw writer signing seed. Its accounts are `<vaultUUID>/<deviceUUID>/<recipientUUID>` under the same exact Data Protection and access-group rules. Adds are provisioning-only; no update or delete path replaces an existing identity. See [MACOS_SECURE_ENCLAVE.md](MACOS_SECURE_ENCLAVE.md) for operation and recovery semantics.
 
+## Workspace profile storage
+
+`KeychainWorkspaceProfileStore` uses `com.openpass.workspace-profile` and a bounded `com.openpass.workspace-profile-index`. A profile account is `<vaultUUID>/<sha256-of-canonical-workspace-and-complete-signing-identity>`. Its versioned value contains approved read-plan metadata and an active, paused, or revoked state; it contains no secret values. The index holds at most 128 fixed lowercase-hex account keys. Updates require an existing item, additions enforce the bound, and deletion removes only the selected profile plus its index entry. Broker revocation preserves a tombstone rather than deleting authorization history. Every query has the same exact Data Protection, nonsynchronizable, unlocked-this-device-only, service, account, and access-group attributes described above. Malformed or unavailable storage is not treated as no approval. [MACOS_WORKSPACE_PROFILES.md](MACOS_WORKSPACE_PROFILES.md) specifies matching and lifecycle behavior.
+
 ## Tests
 
 Run these commands from the repository root:

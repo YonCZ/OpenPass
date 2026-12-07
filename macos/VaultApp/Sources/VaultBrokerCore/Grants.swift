@@ -10,14 +10,28 @@ public struct SystemVaultClock: VaultClock {
     }
 }
 
+struct ConnectionWorkspaceScope {
+    let identity: VaultAdmittedIdentity
+    let workspace: VaultWorkspaceLaunchAttestation
+}
+
 final class ConnectionSession: @unchecked Sendable {
     let id = UUID()
     let role: VaultConnectionRole
+    let signingIdentity: VaultAdmittedIdentity?
+    private let identityRevalidator: () -> Bool
     private let lock = NSLock()
     private var active = true
+    private var attachedWorkspace: VaultWorkspaceLaunchAttestation?
 
-    init(role: VaultConnectionRole = .cli) {
+    init(
+        role: VaultConnectionRole = .cli,
+        signingIdentity: VaultAdmittedIdentity? = nil,
+        identityRevalidator: @escaping () -> Bool = { false }
+    ) {
         self.role = role
+        self.signingIdentity = signingIdentity
+        self.identityRevalidator = identityRevalidator
     }
 
     var isActive: Bool {
@@ -26,9 +40,40 @@ final class ConnectionSession: @unchecked Sendable {
         return active
     }
 
+    var workspaceScope: ConnectionWorkspaceScope? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active, let identity = signingIdentity, let attachedWorkspace else { return nil }
+        return ConnectionWorkspaceScope(identity: identity, workspace: attachedWorkspace)
+    }
+
+    func attachWorkspace(_ workspace: VaultWorkspaceLaunchAttestation) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active, role == .mcp, signingIdentity?.role == .mcp,
+              attachedWorkspace == nil,
+              workspace.validationFailure() == nil,
+              VaultWorkspaceLaunch.isCurrent(workspace)
+        else { return false }
+        attachedWorkspace = workspace
+        return true
+    }
+
+    func revalidatePersistentAuthorization() -> Bool {
+        lock.lock()
+        let active = active
+        let workspace = attachedWorkspace
+        lock.unlock()
+        guard active, let workspace, VaultWorkspaceLaunch.isCurrent(workspace), identityRevalidator() else {
+            return false
+        }
+        return isActive
+    }
+
     func invalidate() {
         lock.lock()
         active = false
+        attachedWorkspace = nil
         lock.unlock()
     }
 }

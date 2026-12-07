@@ -97,6 +97,12 @@ public final class XPCVaultClient: VaultRemote, @unchecked Sendable {
         } ?? VaultReply(status: .unavailable)
     }
 
+    public func bootstrapWorkspace(_ attestation: VaultWorkspaceLaunchAttestation) -> VaultReply {
+        perform { proxy, complete in
+            (proxy as? any VaultMCPServiceProtocol)?.bootstrapWorkspace(attestation, reply: complete)
+        } ?? VaultReply(status: .unavailable)
+    }
+
     public func set(project: String, key: String, value: Data) -> VaultReply {
         let grantRequest = VaultKeyRequest(project: project, key: key)
         let request = VaultSetRequest(project: project, key: key, kind: .apiKey, value: value)

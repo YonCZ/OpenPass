@@ -661,6 +661,10 @@ public protocol VaultCLIServiceProtocol {
 public protocol VaultMCPServiceProtocol {
     func status(reply: @escaping (VaultReply) -> Void)
     func lock(reply: @escaping (VaultReply) -> Void)
+    func bootstrapWorkspace(
+        _ attestation: VaultWorkspaceLaunchAttestation,
+        reply: @escaping (VaultReply) -> Void
+    )
     func search(_ request: VaultSearchRequest, reply: @escaping (VaultSearchReply) -> Void)
     func requestMetadataGrant(_ project: String, reply: @escaping (VaultReply) -> Void)
     func requestAgentGrant(_ request: VaultAgentRequest, reply: @escaping (VaultAgentGrantReply) -> Void)
@@ -725,10 +729,17 @@ public enum VaultWireInterface {
         let interface = NSXPCInterface(with: VaultMCPServiceProtocol.self)
         for selector in [
             #selector(VaultMCPServiceProtocol.status(reply:)),
-            #selector(VaultMCPServiceProtocol.lock(reply:))
+            #selector(VaultMCPServiceProtocol.lock(reply:)),
+            #selector(VaultMCPServiceProtocol.bootstrapWorkspace(_:reply:))
         ] {
             interface.setClasses(vaultReplyClasses(), for: selector, argumentIndex: 0, ofReply: true)
         }
+        interface.setClasses(
+            wireClasses([VaultWorkspaceLaunchAttestation.self, NSString.self]),
+            for: #selector(VaultMCPServiceProtocol.bootstrapWorkspace(_:reply:)),
+            argumentIndex: 0,
+            ofReply: false
+        )
         interface.setClasses(
             wireClasses([VaultSearchRequest.self, NSString.self]),
             for: #selector(VaultMCPServiceProtocol.search(_:reply:)),

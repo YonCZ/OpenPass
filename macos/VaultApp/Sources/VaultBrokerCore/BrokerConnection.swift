@@ -4,6 +4,8 @@ import VaultProtocol
 import VaultProvisioning
 
 public struct XPCClientIdentity: Sendable {
+    public let teamID: String
+    public let bundleID: String
     public let role: VaultConnectionRole
     public let requirement: String
 
@@ -15,6 +17,8 @@ public struct XPCClientIdentity: Sendable {
                   })
             else { throw IdentityFailure.invalid }
         }
+        self.teamID = teamID
+        self.bundleID = bundleID
         self.role = role
         requirement = "anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\" and " +
             "identifier \"\(bundleID)\""
@@ -41,6 +45,8 @@ public final class VaultBroker: @unchecked Sendable {
     let grants: ConnectionGrantStore
     let metadataGrants: ConnectionMetadataGrantStore
     let operationGrants: OperationGrantStore
+    let workspaceProfiles: WorkspaceProfileAuthorizationStore
+    public let workspaceProfileAuthority: VaultWorkspaceProfileAuthority
     public let vault: SerializedVault
     public let approvals: GrantCoordinator
     private let clock: any VaultClock
@@ -51,21 +57,47 @@ public final class VaultBroker: @unchecked Sendable {
         self.init(clock: clock, approvals: GrantCoordinator())
     }
 
-    init(clock: any VaultClock, approvals: GrantCoordinator) {
+    init(
+        clock: any VaultClock,
+        approvals: GrantCoordinator = GrantCoordinator(),
+        workspaceProfileStorage: (any WorkspaceProfileDataStoring)? = nil,
+        freshAuthenticator: FreshAuthenticator = FreshAuthenticator()
+    ) {
         self.clock = clock
         self.approvals = approvals
         grants = ConnectionGrantStore(clock: clock)
         metadataGrants = ConnectionMetadataGrantStore(clock: clock)
-        operationGrants = OperationGrantStore(clock: clock)
+        let operationGrants = OperationGrantStore(clock: clock)
+        self.operationGrants = operationGrants
+        workspaceProfiles = WorkspaceProfileAuthorizationStore(
+            storage: workspaceProfileStorage,
+            revokeEphemeralAuthorizations: {
+                operationGrants.eraseAll()
+                approvals.invalidateAll()
+            }
+        )
+        workspaceProfileAuthority = VaultWorkspaceProfileAuthority(
+            store: workspaceProfiles,
+            authenticator: freshAuthenticator
+        )
         vault = SerializedVault(
             grants: grants,
             metadataGrants: metadataGrants,
-            operationGrants: operationGrants
+            operationGrants: operationGrants,
+            workspaceProfiles: workspaceProfiles
         )
     }
 
-    func makeConnection(role: VaultConnectionRole = .cli) -> (VaultConnection, ConnectionSession) {
-        let session = ConnectionSession(role: role)
+    func makeConnection(
+        role: VaultConnectionRole = .cli,
+        signingIdentity: VaultAdmittedIdentity? = nil,
+        identityRevalidator: @escaping () -> Bool = { false }
+    ) -> (VaultConnection, ConnectionSession) {
+        let session = ConnectionSession(
+            role: role,
+            signingIdentity: signingIdentity,
+            identityRevalidator: identityRevalidator
+        )
         sessionLock.lock()
         sessions[session.id] = session
         sessionLock.unlock()
@@ -85,6 +117,7 @@ public final class VaultBroker: @unchecked Sendable {
 
     public func lock() -> VaultReply {
         approvals.invalidateAll()
+        workspaceProfiles.suspend()
         let reply = vault.lock()
         invalidateAuthorization()
         return reply
@@ -92,8 +125,10 @@ public final class VaultBroker: @unchecked Sendable {
 
     public func load(_ makeCore: @escaping (any VaultAuthorization) throws -> any VaultServing) throws {
         approvals.invalidateAll()
+        workspaceProfiles.suspend()
         invalidateAuthorization()
         try vault.load(makeCore)
+        workspaceProfiles.resume()
     }
 
     public func approveGrant(id: UUID, duration: VaultGrantDuration) -> VaultWireStatus {
@@ -406,6 +441,19 @@ final class VaultConnection: NSObject, VaultCLIServiceProtocol, VaultMCPServiceP
         reply(broker.vault.remove(session: session, project: request.project, key: request.key))
     }
 
+    func bootstrapWorkspace(
+        _ attestation: VaultWorkspaceLaunchAttestation,
+        reply: @escaping (VaultReply) -> Void
+    ) {
+        guard allows([.mcp]), attestation.validationFailure() == nil,
+              session.attachWorkspace(attestation)
+        else {
+            reply(VaultReply(status: .denied))
+            return
+        }
+        reply(VaultReply(status: .ok))
+    }
+
     func search(_ request: VaultSearchRequest, reply: @escaping (VaultSearchReply) -> Void) {
         guard allows([.mcp]) else {
             reply(VaultSearchReply(status: .denied))
@@ -491,9 +539,13 @@ final class ConnectionAdmission {
 
     @discardableResult
     func accept(_ connection: any XPCConnectionManaging) -> ConnectionSession? {
-        guard peerValidator.validate(connection, requirement: identity.requirement) else { return nil }
+        guard let admitted = peerValidator.admit(connection, identity: identity) else { return nil }
         connection.setCodeSigningRequirement(identity.requirement)
-        let (service, session) = broker.makeConnection(role: identity.role)
+        let (service, session) = broker.makeConnection(
+            role: identity.role,
+            signingIdentity: admitted,
+            identityRevalidator: { [peerValidator] in peerValidator.revalidate(admitted) }
+        )
         connection.exportedInterface = VaultWireInterface.make(role: identity.role)
         connection.exportedObject = service
         connection.interruptionHandler = { [broker, session] in

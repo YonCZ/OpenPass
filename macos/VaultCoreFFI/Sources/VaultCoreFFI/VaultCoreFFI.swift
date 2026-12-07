@@ -201,6 +201,28 @@ public struct VaultAgentRequestPlan: Equatable, Sendable {
     public let bodyDigest: Data
     public let requestDigest: Data
 
+    public init(
+        service: String,
+        operation: String,
+        origin: String,
+        target: String,
+        method: String,
+        records: [VaultAgentRecordBinding],
+        headersDigest: Data,
+        bodyDigest: Data,
+        requestDigest: Data
+    ) {
+        self.service = service
+        self.operation = operation
+        self.origin = origin
+        self.target = target
+        self.method = method
+        self.records = records
+        self.headersDigest = headersDigest
+        self.bodyDigest = bodyDigest
+        self.requestDigest = requestDigest
+    }
+
     public var project: String {
         Set(records.map(\.project)).sorted().joined(separator: ", ")
     }

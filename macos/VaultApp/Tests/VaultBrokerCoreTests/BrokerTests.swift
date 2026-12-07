@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import LocalAuthentication
 import Testing
 @testable import VaultProtocol
 @testable import VaultCoreFFI
@@ -586,8 +587,8 @@ private final class BrokerFixture {
     private(set) var core: MockVault!
     private(set) var loads = 0
 
-    init() throws {
-        broker = VaultBroker(clock: clock)
+    init(workspaceProfileStorage: (any WorkspaceProfileDataStoring)? = nil) throws {
+        broker = VaultBroker(clock: clock, workspaceProfileStorage: workspaceProfileStorage)
         try load()
     }
 
@@ -2148,7 +2149,19 @@ func ownerPaletteReadsOnlyMetadataWithoutClientGrants() throws {
 }
 
 private struct AcceptedTestPeer: PeerValidating {
-    func validate(_ connection: any XPCConnectionManaging, requirement: String) -> Bool {
+    func admit(
+        _ connection: any XPCConnectionManaging,
+        identity: XPCClientIdentity
+    ) -> VaultAdmittedIdentity? {
+        try? VaultAdmittedIdentity(
+            teamID: identity.teamID,
+            bundleID: identity.bundleID,
+            role: identity.role,
+            cdHashes: [Data(repeating: 0x42, count: 20)]
+        )
+    }
+
+    func revalidate(_ identity: VaultAdmittedIdentity) -> Bool {
         true
     }
 }
@@ -2516,4 +2529,347 @@ private extension VaultAgentRequest {
             body: body
         )
     }
+}
+
+private final class MemoryWorkspaceProfileStorage: WorkspaceProfileDataStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Data] = [:]
+    var unavailable = false
+    var corruptedAccount: String?
+
+    func loadProfile(account: String) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        if unavailable { throw WorkspaceProfileStoreError.security(errSecNotAvailable) }
+        if corruptedAccount == account { return Data("not a profile".utf8) }
+        return values[account]
+    }
+
+    func saveProfile(account: String, value: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if unavailable { throw WorkspaceProfileStoreError.security(errSecNotAvailable) }
+        values[account] = value
+    }
+
+    func deleteProfile(account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        values.removeValue(forKey: account)
+    }
+
+    func profileAccounts() throws -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        if unavailable { throw WorkspaceProfileStoreError.security(errSecNotAvailable) }
+        return values.keys.sorted()
+    }
+}
+
+private final class WorkspaceIdentityBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var valid = true
+
+    func invalidate() {
+        lock.lock()
+        valid = false
+        lock.unlock()
+    }
+
+    func validate() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return valid
+    }
+}
+
+private final class PersistentWorkspaceFixture {
+    let storage = MemoryWorkspaceProfileStorage()
+    let brokerFixture: BrokerFixture
+    let workspace = try! VaultWorkspaceLaunch.captureCurrentDirectory()
+    let identityBox = WorkspaceIdentityBox()
+    let identity: VaultAdmittedIdentity
+    let request = VaultAgentRequest(
+        service: "github",
+        method: "GET",
+        path: "/repos/acme/vault/issues",
+        headers: [
+            "accept": "application/vnd.github+json",
+            "authorization": "Bearer ${TOKEN}",
+            "user-agent": "openpass-agent",
+            "x-github-api-version": "2022-11-28",
+        ]
+    )
+    let plan: VaultAgentRequestPlan
+    let configured: VaultWorkspaceConfiguredPlan
+
+    init() throws {
+        brokerFixture = try BrokerFixture(workspaceProfileStorage: storage)
+        try brokerFixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
+        identity = try VaultAdmittedIdentity(
+            teamID: "ABCDE12345",
+            bundleID: "com.openpass.mcp",
+            role: .mcp,
+            cdHashes: [Data(repeating: 0x43, count: 20)]
+        )
+        plan = try #require(brokerFixture.broker.vault.agentPlan(request: request).plan)
+        configured = VaultWorkspaceConfiguredPlan(
+            workspace: workspace,
+            identity: identity,
+            operations: [plan]
+        )
+        #expect(brokerFixture.broker.workspaceProfiles.hostApprove(configured) == .ok)
+    }
+
+    func connection(identity customIdentity: VaultAdmittedIdentity? = nil) -> (VaultConnection, ConnectionSession) {
+        let (service, session) = brokerFixture.broker.makeConnection(
+            role: .mcp,
+            signingIdentity: customIdentity ?? identity,
+            identityRevalidator: identityBox.validate
+        )
+        #expect(response { service.bootstrapWorkspace(workspace, reply: $0) }.status == .ok)
+        #expect(response { service.bootstrapWorkspace(workspace, reply: $0) }.status == .denied)
+        return (service, session)
+    }
+}
+
+@Test
+func matchingWorkspaceProfileSkipsPromptAndAdmitsOnlyExactOperationIdentityAndRole() throws {
+    let fixture = try PersistentWorkspaceFixture()
+    let (service, _) = fixture.connection()
+    #expect(executeAgent(service, fixture.request).status == .ok)
+    #expect(fixture.brokerFixture.core.agentCalls == 1)
+    #expect(fixture.brokerFixture.broker.approvals.pendingRequest == nil)
+
+    let wrongCredential = VaultAgentRequest(
+        service: fixture.request.service,
+        method: fixture.request.method,
+        path: fixture.request.path,
+        headers: fixture.request.headers.merging(["authorization": "Bearer ${OTHER_TOKEN}"]) { _, rhs in rhs }
+    )
+    #expect(executeAgent(service, wrongCredential).status == .denied)
+    let wrongBody = VaultAgentRequest(
+        service: fixture.request.service,
+        method: fixture.request.method,
+        path: fixture.request.path,
+        headers: fixture.request.headers,
+        body: Data("{}".utf8)
+    )
+    #expect(executeAgent(service, wrongBody).status == .denied)
+    let wrongMethod = VaultAgentRequest(
+        service: fixture.request.service,
+        method: "POST",
+        path: fixture.request.path,
+        headers: fixture.request.headers
+    )
+    #expect(executeAgent(service, wrongMethod).status == .denied)
+    let otherPath = VaultAgentRequest(
+        service: fixture.request.service,
+        method: fixture.request.method,
+        path: "/repos/acme/vault/pulls",
+        headers: fixture.request.headers
+    )
+    #expect(executeAgent(service, otherPath).status == .denied)
+    let otherService = VaultAgentRequest(
+        service: "other",
+        method: fixture.request.method,
+        path: fixture.request.path,
+        headers: fixture.request.headers
+    )
+    #expect(executeAgent(service, otherService).status == .denied)
+    #expect(fixture.brokerFixture.core.agentCalls == 1)
+    #expect(fixture.brokerFixture.broker.approvals.pendingRequest == nil)
+
+    let changedIdentity = try VaultAdmittedIdentity(
+        teamID: fixture.identity.teamID,
+        bundleID: fixture.identity.bundleID,
+        role: fixture.identity.role,
+        cdHashes: [Data(repeating: 0x44, count: 20)]
+    )
+    let (changedBuild, _) = fixture.connection(identity: changedIdentity)
+    #expect(executeAgent(changedBuild, fixture.request).status == .denied)
+    let wrongRole = try VaultAdmittedIdentity(
+        teamID: fixture.identity.teamID,
+        bundleID: fixture.identity.bundleID,
+        role: .cli,
+        cdHashes: fixture.identity.cdHashes
+    )
+    let (wrongRoleService, _) = fixture.brokerFixture.broker.makeConnection(
+        role: .mcp,
+        signingIdentity: wrongRole,
+        identityRevalidator: { true }
+    )
+    #expect(response { wrongRoleService.bootstrapWorkspace(fixture.workspace, reply: $0) }.status == .denied)
+    #expect(executeAgent(wrongRoleService, fixture.request).status == .denied)
+    let (unboundService, _) = fixture.brokerFixture.broker.makeConnection(role: .mcp)
+    #expect(executeAgent(unboundService, fixture.request).status == .denied)
+    #expect(fixture.brokerFixture.core.agentCalls == 1)
+}
+
+@Test
+func workspaceProfilesSuspendRevalidatePauseResumeAndRevokeAcrossReconnect() throws {
+    let fixture = try PersistentWorkspaceFixture()
+    let (service, _) = fixture.connection()
+    #expect(executeAgent(service, fixture.request).status == .ok)
+    #expect(fixture.brokerFixture.broker.lock().status == .ok)
+    #expect(executeAgent(service, fixture.request).status == .locked)
+    try fixture.brokerFixture.load()
+    try fixture.brokerFixture.broker.vault.configureGitHub(project: "acme", record: "TOKEN")
+    #expect(executeAgent(service, fixture.request).status == .ok)
+
+    #expect(fixture.brokerFixture.broker.workspaceProfiles.hostPause(fixture.configured) == .ok)
+    #expect(executeAgent(service, fixture.request).status == .denied)
+    #expect(fixture.brokerFixture.broker.workspaceProfiles.hostResume(fixture.configured) == .ok)
+    #expect(executeAgent(service, fixture.request).status == .ok)
+    fixture.identityBox.invalidate()
+    #expect(executeAgent(service, fixture.request).status == .denied)
+    let oldApproval = try approveAgent(fixture.brokerFixture, service, request: fixture.request)
+
+    #expect(fixture.brokerFixture.broker.workspaceProfiles.hostRevoke(fixture.configured) == .ok)
+    #expect(executeAgent(service, fixture.request, approvalID: oldApproval).status == .denied)
+    let revokedConnection = ConnectionSession(
+        role: .mcp,
+        signingIdentity: fixture.identity,
+        identityRevalidator: { true }
+    )
+    #expect(revokedConnection.attachWorkspace(fixture.workspace))
+    #expect(fixture.brokerFixture.broker.workspaceProfiles.authorize(
+        session: revokedConnection,
+        plan: fixture.plan
+    ) == nil)
+    #expect(fixture.brokerFixture.broker.workspaceProfiles.hostRevoke(fixture.configured) == .denied)
+    fixture.storage.unavailable = true
+    #expect(fixture.brokerFixture.broker.workspaceProfiles.authorize(
+        session: revokedConnection,
+        plan: fixture.plan
+    ) == nil)
+}
+
+@Test
+func emptyMalformedAndWrongStoredScopesNeverApprove() throws {
+    let fixture = try PersistentWorkspaceFixture()
+    let (service, session) = fixture.connection()
+    let account = try #require(fixture.configured.requested.keyAccount)
+    #expect(WorkspaceProfileCodec.decode(Data(), account: account) == nil)
+    let storedResult = try? fixture.storage.loadProfile(account: account)
+    let stored = try #require(storedResult)
+    var root = try #require(JSONSerialization.jsonObject(with: stored) as? [String: Any])
+    var identity = try #require(root["identity"] as? [String: Any])
+    identity["unexpected"] = "invalid"
+    root["identity"] = identity
+    let unknownField = try JSONSerialization.data(withJSONObject: root)
+    #expect(WorkspaceProfileCodec.decode(unknownField, account: account) == nil)
+    fixture.storage.corruptedAccount = fixture.configured.requested.keyAccount
+    #expect(fixture.brokerFixture.broker.workspaceProfiles.authorize(session: session, plan: fixture.plan) == nil)
+    #expect(executeAgent(service, fixture.request).status == .denied)
+    let empty = VaultWorkspaceConfiguredPlan(
+        workspace: fixture.workspace,
+        identity: fixture.identity,
+        operations: []
+    )
+    #expect(fixture.brokerFixture.broker.workspaceProfiles.hostApprove(empty) == .unavailable)
+}
+
+private final class WorkspaceFreshAuthContext: FreshAuthenticationContext, @unchecked Sendable {
+    var touchIDAuthenticationAllowableReuseDuration: TimeInterval = .infinity
+    var result = true
+    private(set) var evaluations = 0
+    private(set) var invalidations = 0
+
+    func evaluatePolicy(
+        _ policy: LAPolicy,
+        localizedReason: String,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        evaluations += 1
+        completion(result)
+    }
+
+    func invalidate() {
+        invalidations += 1
+    }
+}
+
+private final class WorkspaceStatusBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: VaultWireStatus?
+
+    func set(_ value: VaultWireStatus) {
+        lock.lock()
+        stored = value
+        lock.unlock()
+    }
+
+    func get() -> VaultWireStatus? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
+
+private func workspaceStatusResponse(
+    _ operation: (@escaping @Sendable (VaultWireStatus) -> Void) -> Void
+) -> VaultWireStatus? {
+    let box = WorkspaceStatusBox()
+    operation { box.set($0) }
+    return box.get()
+}
+
+@Test
+func hostProfileAuthorityRequiresFreshAuthenticationForEveryMutation() throws {
+    let fixture = try PersistentWorkspaceFixture()
+    let context = WorkspaceFreshAuthContext()
+    let authenticator = FreshAuthenticator(makeContext: { context })
+    let authority = VaultWorkspaceProfileAuthority(
+        store: fixture.brokerFixture.broker.workspaceProfiles,
+        authenticator: authenticator
+    )
+    context.result = false
+    #expect(workspaceStatusResponse { authority.pause(fixture.configured, completion: $0) } == .denied)
+    #expect(context.touchIDAuthenticationAllowableReuseDuration == 0)
+    let (service, _) = fixture.connection()
+    #expect(executeAgent(service, fixture.request).status == .ok)
+    context.result = true
+    #expect(workspaceStatusResponse { authority.pause(fixture.configured, completion: $0) } == .ok)
+    #expect(executeAgent(service, fixture.request).status == .denied)
+    #expect(workspaceStatusResponse { authority.resume(fixture.configured, completion: $0) } == .ok)
+    #expect(executeAgent(service, fixture.request).status == .ok)
+    #expect(workspaceStatusResponse { authority.revoke(fixture.configured, completion: $0) } == .ok)
+    #expect(executeAgent(service, fixture.request).status == .denied)
+    #expect(context.evaluations == 4)
+    #expect(context.invalidations == 4)
+    #expect(authority.status.map(\.state) == [.revoked])
+}
+
+@Test
+func persistentMatchRevocationAndLifecycleAreAtomic() throws {
+    let fixture = try PersistentWorkspaceFixture()
+    let store = fixture.brokerFixture.broker.workspaceProfiles
+    let session = ConnectionSession(
+        role: .mcp,
+        signingIdentity: fixture.identity,
+        identityRevalidator: { true }
+    )
+    #expect(session.attachWorkspace(fixture.workspace))
+    let plan = fixture.plan
+    let configured = fixture.configured
+    DispatchQueue.concurrentPerform(iterations: 64) { iteration in
+        switch iteration % 4 {
+        case 0: _ = store.authorize(session: session, plan: plan)
+        case 1: store.suspend()
+        case 2: store.resume()
+        default: _ = store.hostRevoke(configured)
+        }
+    }
+    let finalRevoke = store.hostRevoke(configured)
+    #expect(finalRevoke == .ok || finalRevoke == .denied)
+    store.resume()
+    #expect(store.authorize(session: session, plan: fixture.plan) == nil)
+    let replay = ConnectionSession(
+        role: .mcp,
+        signingIdentity: fixture.identity,
+        identityRevalidator: { true }
+    )
+    #expect(replay.attachWorkspace(fixture.workspace))
+    #expect(store.authorize(session: replay, plan: fixture.plan) == nil)
 }

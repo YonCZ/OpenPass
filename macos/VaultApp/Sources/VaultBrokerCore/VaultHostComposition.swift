@@ -12,6 +12,7 @@ public struct VaultHostConfiguration {
     public let openingRecipientID: UUID
     public let retainedRecipientIDs: [UUID]
     public let teamID: String
+    public let keychainAccessGroup: String?
     public let cliBundleID: String
     public let mcpBundleID: String
 
@@ -21,6 +22,7 @@ public struct VaultHostConfiguration {
         openingRecipientID: UUID,
         retainedRecipientIDs: [UUID],
         teamID: String,
+        keychainAccessGroup: String? = nil,
         cliBundleID: String = "com.openpass.vault",
         mcpBundleID: String = "com.openpass.mcp"
     ) {
@@ -29,6 +31,7 @@ public struct VaultHostConfiguration {
         self.openingRecipientID = openingRecipientID
         self.retainedRecipientIDs = retainedRecipientIDs
         self.teamID = teamID
+        self.keychainAccessGroup = keychainAccessGroup
         self.cliBundleID = cliBundleID
         self.mcpBundleID = mcpBundleID
     }
@@ -117,7 +120,10 @@ public final class VaultHostComposition {
         guard let keyProvider, let trustStore else {
             throw VaultHostCompositionError.providerUnavailable
         }
-        let broker = VaultBroker(clock: clock)
+        let profileStorage = configuration.keychainAccessGroup.map {
+            KeychainWorkspaceProfileStore(vaultID: configuration.vaultID, accessGroup: $0)
+        }
+        let broker = VaultBroker(clock: clock, workspaceProfileStorage: profileStorage)
         let configuration = self.configuration
         let store = self.store
         let clock = self.clock

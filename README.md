@@ -22,6 +22,7 @@ Implemented in `core`:
 - Record creation, update, tombstones, conflict resolution, and metadata reads. The C ABI has no plaintext record getter, DEK getter, CBOR getter, or signing-seed getter.
 - A SwiftPM wrapper for record operations and encrypted seal/open/merge round trips using fixture software callbacks.
 - Role-scoped Mach-XPC protocols, a serialized broker, a thin `vault` CLI with no-echo terminal provisioning, a stdio MCP server, and a locked metadata-only owner palette.
+- Fresh-auth workspace profiles for exact repeat read plans, bound to canonical helper launch evidence and full all-architecture signing identity, with Data Protection persistence, lock suspension, revocation, and no credential-write grants.
 - A separate host-only `VaultProvisioning` library that validates owner-only secret-request files, saves and uses a credential once, or injects it once without persistence. Both modes wipe staging buffers and report cleanup failures.
 - A compiled `VaultSecureEnclave` provider using Secure Enclave ML-KEM-768 and P-256 key agreement, scoped Data Protection persistence, and private Ed25519 writer signing. It has no software ML-KEM fallback.
 - A missing-credential MCP result with project, record name, kind, and fixed `saveAndUse` or `useOnce` next actions only. Secret input stays outside agent requests.
@@ -31,6 +32,7 @@ Not implemented:
 - A T3 `request_secret` wrapper that selects save-and-use or one-use, plus verified production host identity for the file-provisioning and ephemeral-injection adapter. The repository implements only the host-side file validation, mutation, scoped grant consumption, and Core resolver.
 - Physical one-prompt Secure Enclave verification, signed-host Touch ID validation, and a configured production daily-unlock flow.
 - A signed XPC application host, production grant UI, registered Mach services, or release helper identities.
+- Live project-scoped T3 launch configuration and hardware-verified workspace-profile approval and lifecycle behavior.
 - Device pairing commands, sync transport, discovery, `vault.lock`, or automatic sync.
 - Signed-host verification of Data Protection Keychain access groups and rollback storage.
 - Browser login products, palette copying, and environment execution. These are post-V1 goals.

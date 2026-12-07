@@ -1,13 +1,22 @@
 import Foundation
 import Security
 import Testing
+import VaultProtocol
 @testable import VaultBrokerCore
 
 private struct ClosurePeerValidator: PeerValidating {
-    let validation: (any XPCConnectionManaging, String) -> Bool
+    let admission: (any XPCConnectionManaging, XPCClientIdentity) -> VaultAdmittedIdentity?
+    var revalidation: (VaultAdmittedIdentity) -> Bool = { _ in false }
 
-    func validate(_ connection: any XPCConnectionManaging, requirement: String) -> Bool {
-        validation(connection, requirement)
+    func admit(
+        _ connection: any XPCConnectionManaging,
+        identity: XPCClientIdentity
+    ) -> VaultAdmittedIdentity? {
+        admission(connection, identity)
+    }
+
+    func revalidate(_ identity: VaultAdmittedIdentity) -> Bool {
+        revalidation(identity)
     }
 }
 
@@ -46,9 +55,22 @@ private final class MalformedAuditConnection: PeerConnection {
 
 private func identity(
     teamID: String = "ABCDE12345",
-    bundleID: String = "com.openpass.vault"
+    bundleID: String = "com.openpass.vault",
+    role: VaultConnectionRole = .cli
 ) throws -> XPCClientIdentity {
-    try XPCClientIdentity(teamID: teamID, bundleID: bundleID, role: .cli)
+    try XPCClientIdentity(teamID: teamID, bundleID: bundleID, role: role)
+}
+
+private func admitted(
+    _ expected: XPCClientIdentity,
+    hashes: [Data] = [Data(repeating: 0x42, count: 20)]
+) throws -> VaultAdmittedIdentity {
+    try VaultAdmittedIdentity(
+        teamID: expected.teamID,
+        bundleID: expected.bundleID,
+        role: expected.role,
+        cdHashes: hashes
+    )
 }
 
 private func validToken() -> Data {
@@ -77,12 +99,13 @@ private func expectRejected(
 }
 
 @Test
-func auditValidationPrecedesRequirementExportSessionUseAndActivation() throws {
+func admissionPreservesValidatedIdentityBeforeSessionUseAndActivation() throws {
     let expectedIdentity = try identity()
+    let admittedIdentity = try admitted(expectedIdentity)
     let connection = PeerConnection()
     let validator = ClosurePeerValidator { _, requirement in
         connection.events.append("validate")
-        return requirement == expectedIdentity.requirement
+        return requirement.requirement == expectedIdentity.requirement ? admittedIdentity : nil
     }
     let session = try #require(ConnectionAdmission(
         identity: expectedIdentity,
@@ -95,147 +118,117 @@ func auditValidationPrecedesRequirementExportSessionUseAndActivation() throws {
     ])
     #expect(connection.requirement == expectedIdentity.requirement)
     #expect(session.role == .cli)
+    #expect(session.signingIdentity == admittedIdentity)
+    #expect(session.signingIdentity?.cdHashes == admittedIdentity.cdHashes)
     #expect(session.isActive)
     connection.interruptionHandler?()
     #expect(!session.isActive)
 }
 
 @Test
-func connectionWithoutAuditSelectorFailsBeforeDynamicEvaluationOrActivation() throws {
+func auditSelectorAndTokenFailuresPreventIdentityEvaluation() throws {
     var evaluatorCalled = false
-    let validator = SecurityPeerValidator(evaluator: { _, _ in
+    let evaluator: (Data, XPCClientIdentity) -> VaultAdmittedIdentity? = { _, _ in
         evaluatorCalled = true
-        return true
-    })
-    expectRejected(identity: try identity(), validator: validator)
+        return nil
+    }
+    expectRejected(identity: try identity(), validator: SecurityPeerValidator(evaluator: evaluator))
     #expect(!evaluatorCalled)
-}
-
-@Test
-func malformedAuditValueFromSelectorFailsBeforeExtractionOrEvaluation() throws {
-    var evaluatorCalled = false
-    let validator = SecurityPeerValidator(evaluator: { _, _ in
-        evaluatorCalled = true
-        return true
-    })
     expectRejected(
         identity: try identity(),
-        validator: validator,
+        validator: SecurityPeerValidator(evaluator: evaluator),
         connection: MalformedAuditConnection()
     )
     #expect(!evaluatorCalled)
-}
-
-@Test
-func absentAuditTokenFailsClosed() throws {
-    var evaluatorCalled = false
-    let validator = SecurityPeerValidator(
-        auditTokenProvider: { _ in nil },
-        evaluator: { _, _ in
-            evaluatorCalled = true
-            return true
-        }
+    expectRejected(
+        identity: try identity(),
+        validator: SecurityPeerValidator(auditTokenProvider: { _ in nil }, evaluator: evaluator)
     )
-    expectRejected(identity: try identity(), validator: validator)
+    #expect(!evaluatorCalled)
+    expectRejected(
+        identity: try identity(),
+        validator: SecurityPeerValidator(
+            auditTokenProvider: { _ in Data(repeating: 1, count: 8) },
+            evaluator: evaluator
+        )
+    )
     #expect(!evaluatorCalled)
 }
 
 @Test
-func malformedAuditTokenFailsBeforeDynamicEvaluation() throws {
-    var evaluatorCalled = false
-    let validator = SecurityPeerValidator(
-        auditTokenProvider: { _ in Data(repeating: 1, count: 8) },
-        evaluator: { _, _ in
-            evaluatorCalled = true
-            return true
-        }
-    )
-    expectRejected(identity: try identity(), validator: validator)
-    #expect(!evaluatorCalled)
-}
-
-@Test
-func wrongTeamCannotSatisfyImmutableIdentityRequirement() throws {
+func wrongTeamBundleAndDynamicFailureRejectWithoutExport() throws {
     let trustedIdentity = try identity()
-    let candidateIdentity = try identity(teamID: "OTHER12345")
-    var evaluatedRequirement: String?
-    let validator = SecurityPeerValidator(
-        auditTokenProvider: { _ in validToken() },
-        evaluator: { _, requirement in
-            evaluatedRequirement = requirement
-            return requirement == trustedIdentity.requirement
-        }
-    )
-    expectRejected(identity: candidateIdentity, validator: validator)
-    #expect(evaluatedRequirement == candidateIdentity.requirement)
+    for candidateIdentity in [
+        try identity(teamID: "OTHER12345"),
+        try identity(bundleID: "com.openpass.other"),
+        trustedIdentity,
+    ] {
+        var evaluatedRequirement: String?
+        let validator = SecurityPeerValidator(
+            auditTokenProvider: { _ in validToken() },
+            evaluator: { _, expected in
+                evaluatedRequirement = expected.requirement
+                return nil
+            }
+        )
+        expectRejected(identity: candidateIdentity, validator: validator)
+        #expect(evaluatedRequirement == candidateIdentity.requirement)
+    }
 }
 
 @Test
-func sameTeamWrongBundleCannotSatisfyImmutableIdentityRequirement() throws {
-    let trustedIdentity = try identity()
-    let candidateIdentity = try identity(bundleID: "com.openpass.other")
-    var evaluatedRequirement: String?
-    let validator = SecurityPeerValidator(
-        auditTokenProvider: { _ in validToken() },
-        evaluator: { _, requirement in
-            evaluatedRequirement = requirement
-            return requirement == trustedIdentity.requirement
-        }
-    )
-    expectRejected(identity: candidateIdentity, validator: validator)
-    #expect(evaluatedRequirement == candidateIdentity.requirement)
-}
-
-@Test
-func nonSuccessDynamicValidityResultRejectsPeer() throws {
+func validAdmittedIdentityActivatesAndRevalidationRequiresSameBuild() throws {
     let expectedIdentity = try identity()
-    var evaluatorCalled = false
+    let admittedIdentity = try admitted(expectedIdentity)
+    var currentIdentity: VaultAdmittedIdentity? = admittedIdentity
     let validator = SecurityPeerValidator(
         auditTokenProvider: { _ in validToken() },
-        evaluator: { token, requirement in
-            evaluatorCalled = token == validToken() && requirement == expectedIdentity.requirement
-            return false
-        }
+        evaluator: { _, _ in currentIdentity }
     )
-    expectRejected(identity: expectedIdentity, validator: validator)
-    #expect(evaluatorCalled)
-}
-
-@Test
-func validAuditTokenAndExactIdentityActivateAndReturnSession() throws {
-    let expectedIdentity = try identity()
     let connection = PeerConnection()
-    var evaluatorCalled = false
-    let validator = SecurityPeerValidator(
-        auditTokenProvider: { _ in validToken() },
-        evaluator: { token, requirement in
-            evaluatorCalled = token == validToken() && requirement == expectedIdentity.requirement
-            return evaluatorCalled
-        }
-    )
     let session = try #require(ConnectionAdmission(
         identity: expectedIdentity,
         broker: VaultBroker(),
         peerValidator: validator
     ).accept(connection))
-    #expect(evaluatorCalled)
-    #expect(session.isActive)
-    #expect(connection.events.last == "activate")
+    #expect(session.signingIdentity == admittedIdentity)
+    #expect(validator.revalidate(admittedIdentity))
+    currentIdentity = try admitted(expectedIdentity, hashes: [Data(repeating: 0x43, count: 20)])
+    #expect(!validator.revalidate(admittedIdentity))
+    currentIdentity = nil
+    #expect(!validator.revalidate(admittedIdentity))
 }
 
 @Test
-func invalidRequirementSyntaxFailsClosed() {
-    #expect(!SecurityPeerValidator.evaluate(token: validToken(), requirement: "and ("))
+func allArchitectureHashesAreExactSortedBoundedAndUnique() throws {
+    let expected = try identity()
+    let first = Data(repeating: 0x02, count: 20)
+    let second = Data(repeating: 0x01, count: 20)
+    let value = try admitted(expected, hashes: [first, second])
+    #expect(value.cdHashes == [second, first])
+    #expect(throws: VaultPeerAdmissionError.invalidIdentity) {
+        _ = try admitted(expected, hashes: [])
+    }
+    #expect(throws: VaultPeerAdmissionError.invalidIdentity) {
+        _ = try admitted(expected, hashes: [first, first])
+    }
+    for length in [0, 19, 21, 32] {
+        #expect(throws: VaultPeerAdmissionError.invalidIdentity) {
+            _ = try admitted(expected, hashes: [Data(repeating: 1, count: length)])
+        }
+    }
+    #expect(throws: VaultPeerAdmissionError.invalidIdentity) {
+        _ = try admitted(expected, hashes: Array(repeating: first, count: 9).enumerated().map {
+            Data(repeating: UInt8($0.offset + 1), count: 20)
+        })
+    }
 }
 
 @Test
-func securityGuestLookupFailureFailsClosed() throws {
-    let expectedIdentity = try identity()
+func invalidRequirementAndGuestLookupFailClosed() throws {
+    #expect(SecurityPeerValidator.validatedGuest(token: validToken(), requirement: "and (") == nil)
     let missingGuestToken = Data(repeating: 0, count: MemoryLayout<audit_token_t>.size)
-    #expect(!SecurityPeerValidator.evaluate(
-        token: missingGuestToken,
-        requirement: expectedIdentity.requirement
-    ))
+    #expect(SecurityPeerValidator.evaluate(token: missingGuestToken, identity: try identity()) == nil)
 }
 
 @Test
@@ -243,7 +236,7 @@ func listenerReturnsFalseForRejectedPeer() throws {
     let delegate = VaultListenerDelegate(
         broker: VaultBroker(),
         identity: try identity(),
-        peerValidator: ClosurePeerValidator { _, _ in false }
+        peerValidator: ClosurePeerValidator { _, _ in nil }
     )
     let listener = NSXPCListener.anonymous()
     let connection = NSXPCConnection(listenerEndpoint: listener.endpoint)

@@ -1,6 +1,6 @@
 # Implemented Vault Format
 
-This document describes the format implemented by `openpass-core` at the current development commit. It is not a production format promise. Anything not implemented here, including the macOS Secure Enclave provider, is out of scope for this slice.
+This document describes the format implemented by `openpass-core` at the current development commit. It is not a production format promise. The separate macOS `VaultSecureEnclave` adapter implements this format's hybrid provider interface; its hardware deployment and signed-host verification are out of scope for this document.
 
 ## Envelope `LVLT` v1
 

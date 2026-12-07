@@ -14,6 +14,13 @@ private final class PersistentProxy: NSObject, VaultCLIServiceProtocol, VaultMCP
         reply(VaultReply(status: .ok))
     }
 
+    func bootstrapWorkspace(
+        _ attestation: VaultWorkspaceLaunchAttestation,
+        reply: @escaping (VaultReply) -> Void
+    ) {
+        reply(VaultReply(status: .ok))
+    }
+
     func requestGrant(_ request: VaultKeyRequest, reply: @escaping (VaultReply) -> Void) {
         reply(VaultReply(status: .denied))
     }
@@ -169,6 +176,13 @@ private final class ApprovingMCPProxy: NSObject, VaultMCPServiceProtocol {
 
     func status(reply: @escaping (VaultReply) -> Void) { reply(VaultReply(status: .ok)) }
     func lock(reply: @escaping (VaultReply) -> Void) { reply(VaultReply(status: .ok)) }
+
+    func bootstrapWorkspace(
+        _ attestation: VaultWorkspaceLaunchAttestation,
+        reply: @escaping (VaultReply) -> Void
+    ) {
+        reply(VaultReply(status: .ok))
+    }
 
     func search(_ request: VaultSearchRequest, reply: @escaping (VaultSearchReply) -> Void) {
         searchCalls += 1
