@@ -42,6 +42,10 @@ extern "C" {
 #define OP_STATUS_AGENT_REDIRECT_REFUSED 31
 #define OP_STATUS_AGENT_INVALID_RESPONSE 32
 #define OP_STATUS_AGENT_AUDIT_FAILURE 33
+#define OP_STATUS_STORAGE_FAILURE 34
+#define OP_STATUS_INVALID_STORAGE_CONFIG 35
+
+#define OP_VAULT_STORAGE_PATH_MAX_BYTES 4096
 
 #define OP_SECRET_KIND_ENV 0
 #define OP_SECRET_KIND_API_KEY 1
@@ -227,6 +231,23 @@ typedef struct OpCallbacks {
 } OpCallbacks;
 
 const char *op_status_message(OpStatus status);
+
+OpStatus op_vault_storage_save(
+    const uint8_t *sync_dir,
+    size_t sync_dir_length,
+    const uint8_t *backup_dir,
+    size_t backup_dir_length,
+    const uint8_t *encoded,
+    size_t encoded_length);
+
+OpStatus op_vault_storage_load_maybe(
+    const uint8_t *sync_dir,
+    size_t sync_dir_length,
+    const uint8_t *backup_dir,
+    size_t backup_dir_length,
+    OpBuffer *output);
+
+size_t op_vault_storage_backup_count(void);
 
 OpStatus op_core_create(
     const uint8_t *device_id,

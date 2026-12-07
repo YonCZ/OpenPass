@@ -7,6 +7,9 @@ This slice contains a development C ABI in `core/include/openpass_core.h` and a 
 | Function | Result and ownership |
 | :--- | :--- |
 | `op_status_message(status)` | Returns a static, NUL-terminated status string. The caller must not free it. Unknown values return `"unknown status"`. |
+| `op_vault_storage_save(sync_dir, sync_length, backup_dir, backup_length, encoded, encoded_length)` | Saves only encrypted envelope bytes through `AtomicVaultStore`. Absolute sync and backup paths are borrowed separately and limited to 4,096 bytes. No temp path, I/O text or backup bytes cross the ABI. |
+| `op_vault_storage_load_maybe(sync_dir, sync_length, backup_dir, backup_length, output)` | Returns the current encrypted `vault.bin`, or a null empty buffer when absent. The caller owns a returned nonempty buffer and frees it exactly once with `op_buffer_free`. |
+| `op_vault_storage_backup_count()` | Returns the fixed backup-retention count, currently 10. It has no path or data argument. |
 | `op_core_create(device_id, callbacks, output)` | Creates an opaque `OpCore` with the broker's fixed 16-byte device UUID. The ordinary callbacks, `preflight_revision`, and `commit_revision` are required. Merge also requires `preflight_merge` and `commit_merge`. On success, the caller owns `*output`. On failure, `*output` is null. |
 | `op_core_destroy(core)` | Frees a live handle and its records. Null is a no-op. A raw non-null handle must be destroyed exactly once on its creating thread. |
 | `op_core_create_vault(core, vault_id)` | Creates empty records with the supplied vault UUID and fixed device identity. It returns `OP_STATUS_INVALID_STATE` if this handle already has new or opened state. |
@@ -149,12 +152,16 @@ Rust combines the two host-produced shared secrets with `crypto::combine_hybrid_
 | 31 | `OP_STATUS_AGENT_REDIRECT_REFUSED` | The gateway refused a 3xx status and returned no redirect data |
 | 32 | `OP_STATUS_AGENT_INVALID_RESPONSE` | The upstream status or response body violated gateway limits |
 | 33 | `OP_STATUS_AGENT_AUDIT_FAILURE` | The gateway could not append its audit event |
+| 34 | `OP_STATUS_STORAGE_FAILURE` | Atomic vault storage failed without exposing path or operating-system error text |
+| 35 | `OP_STATUS_INVALID_STORAGE_CONFIG` | Vault paths, file types, ownership or permissions violate storage requirements |
 
 Status text comes only from fixed Rust strings. Callback errors and secret values never enter status messages.
 
 ## Swift package
 
 `VaultCore` owns one `OpCore`. Its initializer takes the fixed device UUID and implementations of `HybridCryptography`, `WriterTrustStore`, `VaultAuthorization`, `VaultClock`, `VaultWriterSigner` and `VaultRevisionStore`. `HybridCryptographyRegistry` holds providers keyed by recipient UUID. `KeychainVaultRevisionStore` implements separate local and merge preflight and commit methods. Preflights perform reads only. Commits repeat validation and write under one store lock. Each writer callback receives the authenticated writer UUID. [MACOS_KEYCHAIN.md](MACOS_KEYCHAIN.md) defines the local and per-writer items, capacity, revocation, and cross-instance limits. Grant ownership stays in host objects, not in record call arguments.
+
+`VaultFileStore` wraps only the encrypted current-file save/load calls and fixed backup count. It constructs backup paths without exporting their contents. Sync and backup locations are separate file URLs. Current and backup files use mode `0600`; their directories use `0700`. Existing unsafe configurations fail closed. `CoreVaultServing.load` opens an existing encrypted envelope and never provisions an empty replacement. [MACOS_HOST_PACKAGING.md](MACOS_HOST_PACKAGING.md) records the host and packaging gates.
 
 `seal(recipientIDs:)` and `open(_:expectedVaultID:recipientIDs:)` wrap the list variants. `merge(_:expectedVaultID:openingRecipientID:retainedRecipientIDs:)` returns encrypted merged bytes and leaves the merge pending. `commitPending()` performs the later Keychain commit and merge adoption; `discardPending()` drops the pending operation. Existing single-recipient methods retain their sealing and opening behavior. `CoreVaultServing` tracks the broker-provisioned local opener separately from the retained recipient list. Its commit and merge both write before committing. A merge disk failure discards staged records, and `SerializedVault` uses its dedicated worker for Core calls, writes, discards, commits, close, and reload.
 

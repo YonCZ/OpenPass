@@ -1,6 +1,6 @@
 # macOS menu app foundation
 
-`macos/VaultApp` builds an `OpenPass` executable with SwiftPM. It uses `MenuBarExtra(.window)`, the keyway and two-tone wordmark, and the Ink, Bone, and Brass colors. The executable starts with a locked `VaultBroker`. It has no production key provider and does not register a Mach service, so it cannot unlock a vault or serve the CLI or MCP without a trusted host composition root.
+`macos/VaultApp` builds an `OpenPass` executable with SwiftPM. It uses `MenuBarExtra(.window)`, the keyway and two-tone wordmark, and the Ink, Bone, and Brass colors. The desktop entry attempts `OpenPassProductionHost.start(injection: nil)`, receives the typed `providerUnavailable`, and remains locked. It has no production key provider, durable identity configuration or injected production host, so it cannot unlock a vault or register the Mach services.
 
 Build and test it with the other package products:
 
@@ -38,8 +38,8 @@ V1 has no copy button, plaintext record callback, clipboard controller, or paste
 
 ## Required signed-host verification
 
-A production release still needs an Xcode app target with an app icon and asset catalog, `LSUIElement`, a bundle identifier, hardened runtime, entitlements, and a Developer ID signature. The two SwiftPM SVG resources are source assets for that target, not a completed asset catalog.
+`macos/OpenPassHost/OpenPassHost.xcodeproj` supplies app, CLI and MCP targets with bundle IDs, `LSUIElement`, hardened runtime, local Swift package references, Mach-service declarations, and placeholder-based matching keychain groups. `plutil` validates the source files here. No Xcode build, signature, package-resolution result or app execution is claimed. The two SVG resources are copied app resources, not a completed asset catalog and app icon.
 
-The signed host must compose a real `CoreVaultServing`, a production unlock provider, persistent encrypted storage, and the CLI and MCP listener delegates. It must register those Mach services with exact Team ID and helper bundle requirements. Helpers need matching signatures and installation. Login-item registration and service lifecycle require explicit testing.
+`VaultHostComposition` loads an existing encrypted envelope through `VaultFileStore` and `CoreVaultServing` before starting exact-identity CLI and MCP delegates. A real production provider, trust store, identity configuration, Team ID and provisioning assets are still absent. Startup does not create an empty vault or substitute a software provider. [MACOS_HOST_PACKAGING.md](MACOS_HOST_PACKAGING.md) lists the full provider, provisioning, release-archive, helper-installation and signed negative-client work.
 
-The global palette hotkey is not implemented or verified. Sleep, display sleep, screen lock, session resignation, and actual `CGEventSource` input accounting need verification on signed macOS installations. Unit tests cover state transitions through doubles; they do not establish those hardware or operating-system results.
+The global palette hotkey is not implemented or verified. Sleep, display sleep, screen lock, session resignation, actual `CGEventSource` input accounting, Mach-service registration and login-item lifecycle need verification on signed macOS installations. Unit tests cover state transitions through doubles; they do not establish those hardware or operating-system results.

@@ -745,7 +745,7 @@ func metadataGrantsClearOnLockReloadAndDisconnect() throws {
         role: .mcp
     )
     let connection = FakeConnection()
-    _ = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
+    let session = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
     let service = connection.exportedObject as! VaultConnection
     fixture.metadataGrant(session)
     #expect(search(service, query: "NONE").status == .ok)
@@ -878,7 +878,7 @@ func rolesExposeOnlyAssignedMethodsAndExactSigningRequirements() throws {
         #expect(!identity.requirement.contains("pid"))
         #expect(!identity.requirement.contains("path"))
         let connection = FakeConnection()
-        _ = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
+        let session = try acceptTestConnection(identity: identity, broker: fixture.broker, connection: connection)
         #expect(session.role == role)
         #expect(connection.events.first == "requirement")
         #expect(connection.events.last == "activate")
@@ -1454,6 +1454,270 @@ func nestedExecutorCallsRunInlineOnWorker() throws {
     #expect(result == 22)
     executor.shutdown()
     executor.shutdown()
+}
+
+private struct HostProvider: ProductionVaultKeyProvider {
+    let hybrid: any HybridCryptography
+    let signer: any VaultWriterSigner
+}
+
+private final class HostListenerDouble: VaultHostListening {
+    var delegate: NSXPCListenerDelegate?
+    private(set) var starts = 0
+    private(set) var invalidations = 0
+
+    func start() {
+        starts += 1
+    }
+
+    func invalidate() {
+        invalidations += 1
+    }
+}
+
+private final class HostIdleDouble: IdleActivityProviding {
+    func secondsSinceLastInput() -> TimeInterval { 0 }
+}
+
+private func hostConfiguration(vaultID: UUID, deviceID: UUID, recipientID: UUID) -> VaultHostConfiguration {
+    VaultHostConfiguration(
+        vaultID: vaultID,
+        deviceID: deviceID,
+        openingRecipientID: recipientID,
+        retainedRecipientIDs: [recipientID],
+        teamID: "ABCDE12345"
+    )
+}
+
+@Test
+func hostFailsClosedWithoutProviderOrExistingVaultAndStartsNoListeners() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try VaultFileStore(
+        syncDirectory: root.appendingPathComponent("sync", isDirectory: true),
+        backupDirectory: root.appendingPathComponent("backups", isDirectory: true)
+    )
+    let configuration = hostConfiguration(vaultID: UUID(), deviceID: UUID(), recipientID: UUID())
+    let revisions = ServingRevisions()
+    var listenerCalls = 0
+    let unavailable = VaultHostComposition(
+        configuration: configuration,
+        store: store,
+        keyProvider: nil,
+        trustStore: nil,
+        revisions: revisions,
+        clock: TestClock(),
+        idleActivity: HostIdleDouble(),
+        observeSystemNotifications: false
+    ) { _ in
+        listenerCalls += 1
+        return HostListenerDouble()
+    }
+    #expect(throws: VaultHostCompositionError.providerUnavailable) {
+        try unavailable.start()
+    }
+    #expect(listenerCalls == 0)
+    #expect(unavailable.broker == nil)
+    #expect(!FileManager.default.fileExists(atPath: store.vaultURL.path))
+
+    let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 15, count: 32))
+    let provider = HostProvider(hybrid: ServingHybrid(), signer: ServingSigner(signingKey: signingKey))
+    let missing = VaultHostComposition(
+        configuration: configuration,
+        store: store,
+        keyProvider: provider,
+        trustStore: ServingWriters(signingKey: signingKey),
+        revisions: revisions,
+        clock: TestClock(),
+        idleActivity: HostIdleDouble(),
+        observeSystemNotifications: false
+    ) { _ in
+        listenerCalls += 1
+        return HostListenerDouble()
+    }
+    #expect(throws: CoreVaultServingError.vaultNotFound) {
+        try missing.start()
+    }
+    #expect(listenerCalls == 0)
+    #expect(missing.broker == nil)
+    #expect(!FileManager.default.fileExists(atPath: store.vaultURL.path))
+}
+
+@Test
+func hostAuthenticatesVaultBeforeStartingCorrectlyScopedListeners() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try VaultFileStore(
+        syncDirectory: root.appendingPathComponent("sync", isDirectory: true),
+        backupDirectory: root.appendingPathComponent("backups", isDirectory: true)
+    )
+    let vaultID = UUID()
+    let deviceID = UUID()
+    let recipientID = UUID()
+    let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 16, count: 32))
+    let revisions = ServingRevisions()
+    let initial = try servingCore(
+        deviceID: deviceID,
+        recipientIDs: [recipientID],
+        signingKey: signingKey,
+        revisions: revisions
+    )
+    try initial.createVault(id: vaultID)
+    let initialServing = CoreVaultServing(core: initial, recipientID: recipientID, store: store)
+    _ = try initialServing.createRecord(project: "acme", name: "TOKEN", kind: .apiKey, value: "fixture")
+    try initialServing.commit()
+    try initialServing.close()
+    var names: [String] = []
+    var listeners: [HostListenerDouble] = []
+    let host = VaultHostComposition(
+        configuration: hostConfiguration(vaultID: vaultID, deviceID: deviceID, recipientID: recipientID),
+        store: store,
+        keyProvider: HostProvider(hybrid: ServingHybrid(), signer: ServingSigner(signingKey: signingKey)),
+        trustStore: ServingWriters(signingKey: signingKey),
+        revisions: revisions,
+        clock: TestClock(),
+        idleActivity: HostIdleDouble(),
+        observeSystemNotifications: false
+    ) {
+        let listener = HostListenerDouble()
+        names.append($0)
+        listeners.append(listener)
+        return listener
+    }
+    try host.start()
+    #expect(names == ["com.openpass.broker.cli", "com.openpass.broker.mcp"])
+    #expect(listeners.map(\.starts) == [1, 1])
+    #expect(listeners.allSatisfy { $0.delegate != nil })
+    #expect(host.broker?.vault.paletteMetadata().metadata.map(\.key) == ["TOKEN"])
+    host.stop()
+    #expect(listeners.map(\.invalidations) == [1, 1])
+    #expect(host.broker == nil)
+}
+
+@Test
+func coreServingPersistsAndLoadsOnlyEncryptedEnvelopesThroughFileStore() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try VaultFileStore(
+        syncDirectory: root.appendingPathComponent("sync", isDirectory: true),
+        backupDirectory: root.appendingPathComponent("backups", isDirectory: true)
+    )
+    let vaultID = UUID()
+    let deviceID = UUID()
+    let recipientID = UUID()
+    let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 13, count: 32))
+    let revisions = ServingRevisions()
+    let missingCore = try servingCore(
+        deviceID: deviceID,
+        recipientIDs: [recipientID],
+        signingKey: signingKey,
+        revisions: revisions
+    )
+    #expect(throws: CoreVaultServingError.vaultNotFound) {
+        _ = try CoreVaultServing.load(
+            core: missingCore,
+            store: store,
+            vaultID: vaultID,
+            openingRecipientID: recipientID,
+            retainedRecipientIDs: [recipientID]
+        )
+    }
+
+    let core = try servingCore(
+        deviceID: deviceID,
+        recipientIDs: [recipientID],
+        signingKey: signingKey,
+        revisions: revisions
+    )
+    try core.createVault(id: vaultID)
+    let serving = CoreVaultServing(core: core, recipientID: recipientID, store: store)
+    _ = try serving.createRecord(project: "acme", name: "FIRST", kind: .apiKey, value: "fixture one")
+    try serving.commit()
+    let first = try #require(try store.load())
+    #expect(first.starts(with: Data("LVLT".utf8)))
+    _ = try serving.createRecord(project: "acme", name: "SECOND", kind: .apiKey, value: "fixture two")
+    try serving.commit()
+    #expect(try Data(contentsOf: try #require(store.backupURL(index: 1))) == first)
+    try serving.close()
+
+    let reopenedCore = try servingCore(
+        deviceID: deviceID,
+        recipientIDs: [recipientID],
+        signingKey: signingKey,
+        revisions: revisions
+    )
+    let reopened = try CoreVaultServing.load(
+        core: reopenedCore,
+        store: store,
+        vaultID: vaultID,
+        openingRecipientID: recipientID,
+        retainedRecipientIDs: [recipientID]
+    )
+    #expect(Set(try reopened.listRecords(project: "acme").map(\.name)) == ["FIRST", "SECOND"])
+    #expect(revisions.values[vaultID] == 2)
+    try reopened.close()
+}
+
+@Test
+func fileStoreFailureDiscardsPendingAndRequiresReloadBeforeOldEnvelopeOpens() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try VaultFileStore(
+        syncDirectory: root.appendingPathComponent("sync", isDirectory: true),
+        backupDirectory: root.appendingPathComponent("backups", isDirectory: true)
+    )
+    let vaultID = UUID()
+    let deviceID = UUID()
+    let recipientID = UUID()
+    let signingKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 14, count: 32))
+    let revisions = ServingRevisions()
+    let broker = VaultBroker(clock: TestClock())
+    try broker.load { _ in
+        let core = try servingCore(
+            deviceID: deviceID,
+            recipientIDs: [recipientID],
+            signingKey: signingKey,
+            revisions: revisions
+        )
+        try core.createVault(id: vaultID)
+        return CoreVaultServing(core: core, recipientID: recipientID, store: store)
+    }
+    let (service, session) = broker.makeConnection()
+    broker.injectGrant(session: session, project: "acme", key: "TOKEN", expiresAt: 200)
+    #expect(set(service, "original").status == .ok)
+    let durable = try #require(try store.load())
+    try FileManager.default.createDirectory(
+        at: try #require(store.backupURL(index: 1)),
+        withIntermediateDirectories: false
+    )
+    #expect(set(service, "replacement").status == .reloadRequired)
+    #expect(revisions.values[vaultID] == 1)
+    #expect(try store.load() == durable)
+    #expect(!FileManager.default.fileExists(atPath: store.syncDirectory.appendingPathComponent("vault.bin.tmp").path))
+    try broker.vault.close()
+
+    let reopenedCore = try servingCore(
+        deviceID: deviceID,
+        recipientIDs: [recipientID],
+        signingKey: signingKey,
+        revisions: revisions
+    )
+    let reopened = try CoreVaultServing.load(
+        core: reopenedCore,
+        store: store,
+        vaultID: vaultID,
+        openingRecipientID: recipientID,
+        retainedRecipientIDs: [recipientID]
+    )
+    let records = try reopened.listRecords(project: "acme")
+    #expect(records.count == 1)
+    #expect(records[0].revision == 1)
+    #expect(revisions.values[vaultID] == 1)
+    try reopened.close()
 }
 
 private final class SerializedVaultReleaseBox: @unchecked Sendable {

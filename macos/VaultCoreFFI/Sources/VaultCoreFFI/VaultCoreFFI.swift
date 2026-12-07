@@ -739,7 +739,7 @@ public final class VaultCore {
         return handle
     }
 
-    fileprivate static func check(_ status: OpStatus) throws {
+    static func check(_ status: OpStatus) throws {
         guard status == OP_STATUS_OK else {
             let message = op_status_message(status).map { String(cString: $0) } ?? "unknown status"
             throw VaultCoreError.operation(code: status, message: message)

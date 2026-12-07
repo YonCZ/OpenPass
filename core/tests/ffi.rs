@@ -2638,7 +2638,7 @@ fn deterministic_ffi_envelope_matches_published_vector() {
 #[test]
 fn status_messages_never_contain_callback_canaries() {
     let canary = "OPENPASS-CANARY-9f42ad11";
-    for status in -1..=OpStatus::AgentAuditFailure as i32 {
+    for status in -1..=OpStatus::InvalidStorageConfig as i32 {
         let message = unsafe { CStr::from_ptr(op_status_message(status)) }
             .to_str()
             .unwrap();

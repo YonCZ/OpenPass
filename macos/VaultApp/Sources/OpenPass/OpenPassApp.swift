@@ -6,6 +6,13 @@ import VaultProtocol
 private let ink = Color(red: 11 / 255, green: 14 / 255, blue: 19 / 255)
 private let bone = Color(red: 241 / 255, green: 235 / 255, blue: 223 / 255)
 private let brass = Color(red: 224 / 255, green: 172 / 255, blue: 72 / 255)
+private let interfaceImageBundle: Bundle = {
+    #if SWIFT_PACKAGE
+    return .module
+    #else
+    return .main
+    #endif
+}()
 
 @main
 struct OpenPassApp: App {
@@ -22,7 +29,7 @@ struct OpenPassApp: App {
             OpenPassMenuView(model: model)
                 .onAppear { model.start() }
         } label: {
-            Image("OpenPassKeyway", bundle: .module)
+            Image("OpenPassKeyway", bundle: interfaceImageBundle)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .frame(width: 18, height: 18)
@@ -38,10 +45,10 @@ struct OpenPassMenuView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                Image("OpenPassKeyway", bundle: .module)
+                Image("OpenPassKeyway", bundle: interfaceImageBundle)
                     .resizable()
                     .frame(width: 28, height: 28)
-                Image("OpenPassWordmark", bundle: .module)
+                Image("OpenPassWordmark", bundle: interfaceImageBundle)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 110, height: 32)

@@ -211,9 +211,9 @@ Merge requires equal `vault_id`. Records are matched by `id`:
 
 ## Atomic storage
 
-`AtomicVaultStore` writes `vault.bin.tmp` in the configured sync directory with owner-only permissions on Unix, calls `fsync` on the file, rotates backups, renames the temp file over `vault.bin`, and `fsync`s the directory on Unix.
+`AtomicVaultStore` writes `vault.bin.tmp` in the configured sync directory with owner-only permissions and `O_NOFOLLOW` on Unix, calls `fsync` on the file, rotates backups, renames the temp file over `vault.bin`, and `fsync`s the sync and backup directories on Unix. A failed operation removes the temporary file without replacing the current envelope. Sync and backup directories use mode `0700`; current and backup files use mode `0600` and must be owned by the current user.
 
-Backups live in a separate configured directory and use `vault.bin.bak.1` through `vault.bin.bak.10`. The newest backup is `.bak.1`. The backup directory must not be inside the sync directory, checked lexically at construction and again through canonical paths before a save.
+Backups live in a separate configured directory and use `vault.bin.bak.1` through `vault.bin.bak.10`. The newest backup is `.bak.1`. The backup directory must not be inside the sync directory, checked lexically at construction and again through canonical paths before a save. Existing nonregular or symbolic-link layout entries fail rather than becoming rotation inputs. The narrow C persistence ABI wraps this implementation rather than duplicating it in Swift.
 
 ## Audit log
 

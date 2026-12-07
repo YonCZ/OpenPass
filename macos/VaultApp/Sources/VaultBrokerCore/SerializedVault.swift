@@ -190,12 +190,65 @@ public protocol VaultServing {
     func close() throws
 }
 
+public enum CoreVaultServingError: Error, Equatable {
+    case vaultNotFound
+}
+
 public final class CoreVaultServing: VaultServing {
     private let core: VaultCore
     private let openingRecipientID: UUID
     private let retainedRecipientIDs: [UUID]
     private let writeEnvelope: (Data) throws -> Void
     private var agentBindings: [String: VaultAgentBinding] = [:]
+
+    public static func load(
+        core: VaultCore,
+        store: VaultFileStore,
+        vaultID: UUID,
+        openingRecipientID: UUID,
+        retainedRecipientIDs: [UUID]
+    ) throws -> CoreVaultServing {
+        guard let envelope = try store.load() else { throw CoreVaultServingError.vaultNotFound }
+        if retainedRecipientIDs.count == 1 {
+            try core.open(envelope, expectedVaultID: vaultID, recipientID: retainedRecipientIDs[0])
+        } else {
+            try core.open(envelope, expectedVaultID: vaultID, recipientIDs: retainedRecipientIDs)
+        }
+        return CoreVaultServing(
+            core: core,
+            openingRecipientID: openingRecipientID,
+            retainedRecipientIDs: retainedRecipientIDs,
+            store: store
+        )
+    }
+
+    public convenience init(
+        core: VaultCore,
+        recipientID: UUID,
+        store: VaultFileStore
+    ) {
+        self.init(
+            core: core,
+            openingRecipientID: recipientID,
+            retainedRecipientIDs: [recipientID],
+            store: store
+        )
+    }
+
+    public convenience init(
+        core: VaultCore,
+        openingRecipientID: UUID,
+        retainedRecipientIDs: [UUID],
+        store: VaultFileStore
+    ) {
+        self.init(
+            core: core,
+            openingRecipientID: openingRecipientID,
+            retainedRecipientIDs: retainedRecipientIDs
+        ) {
+            try store.save($0)
+        }
+    }
 
     public convenience init(
         core: VaultCore,

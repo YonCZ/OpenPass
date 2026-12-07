@@ -26,6 +26,13 @@ impl AtomicVaultStore {
         if absolute_backup.starts_with(&absolute_sync) {
             return Err(Error::InvalidStorageConfig);
         }
+        if sync_dir.exists() && backup_dir.exists() {
+            let canonical_sync = fs::canonicalize(&sync_dir)?;
+            let canonical_backup = fs::canonicalize(&backup_dir)?;
+            if canonical_backup.starts_with(&canonical_sync) {
+                return Err(Error::InvalidStorageConfig);
+            }
+        }
         Ok(Self {
             sync_dir,
             backup_dir,
@@ -50,39 +57,63 @@ impl AtomicVaultStore {
     }
 
     pub fn save(&self, data: &[u8]) -> Result<()> {
-        fs::create_dir_all(&self.sync_dir)?;
-        fs::create_dir_all(&self.backup_dir)?;
+        create_private_directory(&self.sync_dir)?;
+        create_private_directory(&self.backup_dir)?;
         let canonical_sync = fs::canonicalize(&self.sync_dir)?;
         let canonical_backup = fs::canonicalize(&self.backup_dir)?;
         if canonical_backup.starts_with(&canonical_sync) {
             return Err(Error::InvalidStorageConfig);
         }
         let temporary = self.sync_dir.join(TEMP_FILE_NAME);
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let result = (|| {
+            let mut options = OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            let mut file = options.open(&temporary)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(data)?;
+            file.sync_all()?;
+            drop(file);
+            self.rotate_backups()?;
+            fs::rename(&temporary, self.vault_path())?;
+            sync_directory(&self.sync_dir)?;
+            sync_directory(&self.backup_dir)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
         }
-        let mut file = options.open(&temporary)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(data)?;
-        file.sync_all()?;
-        drop(file);
-        self.rotate_backups()?;
-        fs::rename(&temporary, self.vault_path())?;
-        sync_directory(&self.sync_dir)?;
-        Ok(())
+        result
     }
 
     pub fn load(&self) -> Result<Option<Vec<u8>>> {
-        match fs::read(self.vault_path()) {
-            Ok(data) => Ok(Some(data)),
+        let vault = self.vault_path();
+        match fs::symlink_metadata(&vault) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+                    return Err(Error::InvalidStorageConfig);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if metadata.uid() != unsafe { libc::getuid() }
+                        || metadata.permissions().mode() & 0o077 != 0
+                    {
+                        return Err(Error::InvalidStorageConfig);
+                    }
+                }
+                Ok(Some(fs::read(vault)?))
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(Error::Storage(error)),
         }
@@ -100,6 +131,26 @@ impl AtomicVaultStore {
         if !vault.exists() {
             return Ok(());
         }
+        let metadata = fs::symlink_metadata(&vault)?;
+        if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+            return Err(Error::InvalidStorageConfig);
+        }
+        for index in 1..=BACKUP_COUNT {
+            if let Ok(metadata) = fs::symlink_metadata(self.backup_path(index)) {
+                if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+                    return Err(Error::InvalidStorageConfig);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if metadata.uid() != unsafe { libc::getuid() }
+                        || metadata.permissions().mode() & 0o077 != 0
+                    {
+                        return Err(Error::InvalidStorageConfig);
+                    }
+                }
+            }
+        }
         let oldest = self.backup_path(BACKUP_COUNT);
         if oldest.exists() {
             fs::remove_file(&oldest)?;
@@ -111,10 +162,45 @@ impl AtomicVaultStore {
             }
         }
         let newest = self.backup_path(1);
+        if let Ok(metadata) = fs::symlink_metadata(&newest) {
+            if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+                return Err(Error::InvalidStorageConfig);
+            }
+        }
         fs::copy(&vault, &newest)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&newest, fs::Permissions::from_mode(0o600))?;
+        }
         File::open(&newest)?.sync_all()?;
         Ok(())
     }
+}
+
+fn create_private_directory(path: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut ancestor = path;
+    while !ancestor.exists() {
+        missing.push(ancestor.to_path_buf());
+        ancestor = ancestor.parent().ok_or(Error::InvalidStorageConfig)?;
+    }
+    fs::create_dir_all(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+        return Err(Error::InvalidStorageConfig);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != unsafe { libc::getuid() } {
+            return Err(Error::InvalidStorageConfig);
+        }
+        for directory in missing.into_iter().chain([path.to_path_buf()]) {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {

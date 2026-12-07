@@ -25,6 +25,8 @@ final class OpenPassModel: ObservableObject {
     let broker: VaultBroker
     private let idleActivity: any IdleActivityProviding
     private let observeSystemNotifications: Bool
+    private let host: VaultHostComposition?
+    private let startupMessage: String
     private lazy var lifecycle = VaultLifecycleController(
         idleActivity: idleActivity,
         observeSystemNotifications: observeSystemNotifications
@@ -38,27 +40,43 @@ final class OpenPassModel: ObservableObject {
     init(
         broker: VaultBroker,
         idleActivity: any IdleActivityProviding,
-        observeSystemNotifications: Bool = true
+        observeSystemNotifications: Bool = true,
+        host: VaultHostComposition? = nil,
+        startupMessage: String = ""
     ) {
         self.broker = broker
         self.idleActivity = idleActivity
         self.observeSystemNotifications = observeSystemNotifications
+        self.host = host
+        self.startupMessage = startupMessage
         broker.approvals.presentationHandler = { [weak self] request in
             self?.presentGrantFromBroker(request)
         }
     }
 
     convenience init() {
-        self.init(
-            broker: VaultBroker(),
-            idleActivity: CGEventIdleActivity()
-        )
+        do {
+            let host = try OpenPassProductionHost.start(injection: nil)
+            guard let broker = host.broker else { throw VaultHostCompositionError.providerUnavailable }
+            self.init(
+                broker: broker,
+                idleActivity: CGEventIdleActivity(),
+                observeSystemNotifications: false,
+                host: host
+            )
+        } catch {
+            self.init(
+                broker: VaultBroker(),
+                idleActivity: CGEventIdleActivity(),
+                startupMessage: "Production unlock provider unavailable"
+            )
+        }
     }
 
     func start() {
         guard !started else { return }
         started = true
-        lifecycle.start()
+        if host == nil { lifecycle.start() }
         refresh()
     }
 
@@ -66,7 +84,7 @@ final class OpenPassModel: ObservableObject {
         let nonce = UUID()
         refreshNonce = nonce
         phase = .loading
-        actionMessage = ""
+        actionMessage = startupMessage
         let broker = broker
         DispatchQueue.global().async { [weak self] in
             let reply = broker.vault.paletteMetadata()
@@ -83,8 +101,12 @@ final class OpenPassModel: ObservableObject {
     }
 
     func shutdown() {
-        lifecycle.stop()
-        lock()
+        if let host {
+            host.stop()
+        } else {
+            lifecycle.stop()
+            lock()
+        }
     }
 
     func approveGrant() {

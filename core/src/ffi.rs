@@ -70,6 +70,8 @@ pub enum OpStatus {
     AgentRedirectRefused = 31,
     AgentInvalidResponse = 32,
     AgentAuditFailure = 33,
+    StorageFailure = 34,
+    InvalidStorageConfig = 35,
 }
 
 impl OpStatus {
@@ -98,6 +100,8 @@ impl OpStatus {
             Error::RevisionRollback => Self::RevisionRollback,
             Error::ConflictNotFound => Self::ConflictNotFound,
             Error::InvalidResolution => Self::InvalidResolution,
+            Error::InvalidStorageConfig => Self::InvalidStorageConfig,
+            Error::Storage(_) => Self::StorageFailure,
             _ => Self::InternalError,
         }
     }
@@ -138,6 +142,8 @@ impl OpStatus {
             Self::AgentRedirectRefused => b"agent redirect refused\0",
             Self::AgentInvalidResponse => b"invalid agent response\0",
             Self::AgentAuditFailure => b"agent audit failure\0",
+            Self::StorageFailure => b"storage failure\0",
+            Self::InvalidStorageConfig => b"invalid storage configuration\0",
         }
     }
 }
@@ -969,6 +975,8 @@ fn status_message(status: i32) -> &'static [u8] {
         31 => OpStatus::AgentRedirectRefused.message(),
         32 => OpStatus::AgentInvalidResponse.message(),
         33 => OpStatus::AgentAuditFailure.message(),
+        34 => OpStatus::StorageFailure.message(),
+        35 => OpStatus::InvalidStorageConfig.message(),
         _ => b"unknown status\0",
     }
 }
@@ -1091,6 +1099,107 @@ fn provider_refs(providers: &[CallbackProvider]) -> Vec<&dyn KeyProvider> {
         .iter()
         .map(|provider| provider as &dyn KeyProvider)
         .collect()
+}
+
+pub const VAULT_STORAGE_PATH_MAX_BYTES: usize = 4096;
+
+unsafe fn storage_path(
+    pointer: *const u8,
+    length: usize,
+) -> std::result::Result<std::path::PathBuf, OpStatus> {
+    if length > VAULT_STORAGE_PATH_MAX_BYTES {
+        return Err(OpStatus::LimitExceeded);
+    }
+    if pointer.is_null() || length == 0 {
+        return Err(OpStatus::InvalidArgument);
+    }
+    let bytes = unsafe { slice::from_raw_parts(pointer, length) };
+    if bytes.contains(&0) {
+        return Err(OpStatus::InvalidStorageConfig);
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+    };
+    #[cfg(not(unix))]
+    let path = std::path::PathBuf::from(
+        std::str::from_utf8(bytes).map_err(|_| OpStatus::InvalidArgument)?,
+    );
+    if !path.is_absolute() {
+        return Err(OpStatus::InvalidStorageConfig);
+    }
+    Ok(path)
+}
+
+fn storage_store(
+    sync_dir: *const u8,
+    sync_dir_length: usize,
+    backup_dir: *const u8,
+    backup_dir_length: usize,
+) -> std::result::Result<crate::storage::AtomicVaultStore, OpStatus> {
+    let sync_dir = unsafe { storage_path(sync_dir, sync_dir_length)? };
+    let backup_dir = unsafe { storage_path(backup_dir, backup_dir_length)? };
+    map_result(crate::storage::AtomicVaultStore::new(sync_dir, backup_dir))
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_vault_storage_save(
+    sync_dir: *const u8,
+    sync_dir_length: usize,
+    backup_dir: *const u8,
+    backup_dir_length: usize,
+    encoded: *const u8,
+    encoded_length: usize,
+) -> i32 {
+    ffi_value(|| {
+        if encoded_length == 0 {
+            return Err(OpStatus::InvalidArgument);
+        }
+        let encoded = unsafe { input_slice(encoded, encoded_length) }.ok_or({
+            if encoded_length > MAX_ENVELOPE_BYTES {
+                OpStatus::LimitExceeded
+            } else {
+                OpStatus::InvalidArgument
+            }
+        })?;
+        let store = storage_store(sync_dir, sync_dir_length, backup_dir, backup_dir_length)?;
+        map_result(store.save(encoded))?;
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op_vault_storage_load_maybe(
+    sync_dir: *const u8,
+    sync_dir_length: usize,
+    backup_dir: *const u8,
+    backup_dir_length: usize,
+    output: *mut OpBuffer,
+) -> i32 {
+    if output.is_null() {
+        return OpStatus::InvalidArgument as i32;
+    }
+    unsafe { output.write(OpBuffer::empty()) };
+    ffi_value(|| {
+        let store = storage_store(sync_dir, sync_dir_length, backup_dir, backup_dir_length)?;
+        if let Some(encoded) = map_result(store.load())? {
+            if encoded.is_empty() {
+                return Err(OpStatus::Malformed);
+            }
+            unsafe { output.write(OpBuffer::from_vec(encoded)) };
+        }
+        Ok(OpStatus::Ok as i32)
+    })
+    .unwrap_or_else(|status| status as i32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn op_vault_storage_backup_count() -> usize {
+    usize::from(crate::storage::BACKUP_COUNT)
 }
 
 #[unsafe(no_mangle)]

@@ -39,6 +39,13 @@ private final class AuthenticationContextDouble: FreshAuthenticationContext, @un
 }
 
 @Test
+func desktopEntryFailsClosedWithoutExplicitProductionInjection() {
+    #expect(throws: VaultHostCompositionError.providerUnavailable) {
+        _ = try OpenPassProductionHost.start(injection: nil)
+    }
+}
+
+@Test
 func idleLocksAtBoundaryAndWakingActivityRearmsCheck() {
     let idle = IdleDouble()
     var locks = 0
