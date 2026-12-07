@@ -1,108 +1,171 @@
 # OpenPass
 
-OpenPass is a local secret vault and typed coding-agent gateway. The repository contains the portable Rust core and development-only SwiftPM packages for the C ABI, XPC transport, broker, CLI, MCP server, and metadata-only menu app.
+OpenPass is a local credential vault for coding agents. You save API tokens and passwords once, encrypted on your Mac. Your agent uses tokens to call APIs and CLIs at full access without ever seeing the value, and can show a saved password on your screen without receiving it.
 
-## Status
+It runs as one Rust binary with two jobs. `openpass` manages the vault from the terminal. `openpass mcp` exposes the vault to an agent over the Model Context Protocol, so the agent can list what is available, make HTTPS requests, and run allowlisted CLIs on your behalf.
 
-Development-only. This slice is not production-ready and must not hold real secrets. V1 is agent-only: agent-accessible interfaces cannot return record values or copy them to a pasteboard. Protected provisioning and secret use inside typed HTTP remain.
+## Quick start
 
-Implemented in `core`:
-
-- Deterministic CBOR records with UUID version vectors, tombstones, merge, and conflict copies.
-- Signed `LVLT` v1 envelopes with bounded parsing, recipient stanzas, trusted-writer checks, and signature verification before unwrap or decryption.
-- ChaCha20-Poly1305 encryption and the documented hybrid KEK combiner with published test vectors.
-- Atomic `vault.bin` storage with `fsync`, atomic rename, and ten rotating backups outside the sync directory.
-- Offline `LVRC` v1 recovery archives with Argon2id passphrase wrapping, authenticated manifests, bounded import, and atomic owner-only export.
-- Hash-chained in-memory or persistent audit events shared by every service gateway in a core.
-- Exact project/key/TTL CLI grants, one-use request-bound agent HTTP approvals, and secret scrubbing.
-- Typed outbound HTTPS with immutable routes, strict origin and header validation, bounded responses, no redirects, internal record injection, and sanitized results. C, Swift, role-scoped XPC, and stdio MCP retain this path.
-- `zeroize`-backed record values and redacted debug output.
-- Authenticated encrypted merge with retained-recipient sealing and two-revision validation.
-- Opaque C handles with trusted authorization, clock, signing, and revision callbacks.
-- Record creation, update, tombstones, conflict resolution, and metadata reads. The C ABI has no plaintext record getter, DEK getter, CBOR getter, or signing-seed getter.
-- A SwiftPM wrapper for record operations and encrypted seal/open/merge round trips using fixture software callbacks.
-- Role-scoped Mach-XPC protocols, a serialized broker, a thin `vault` CLI with no-echo terminal provisioning, a stdio MCP server, and a locked metadata-only owner palette.
-- Fresh-auth workspace profiles for exact repeat read plans, bound to canonical helper launch evidence and full all-architecture signing identity, with Data Protection persistence, lock suspension, revocation, and no credential-write grants.
-- A separate host-only `VaultProvisioning` library that validates owner-only secret-request files, saves and uses a credential once, or injects it once without persistence. Both modes wipe staging buffers and report cleanup failures.
-- A compiled `VaultSecureEnclave` provider using Secure Enclave ML-KEM-768 and P-256 key agreement, scoped Data Protection persistence, and private Ed25519 writer signing. It has no software ML-KEM fallback.
-- A missing-credential MCP result with project, record name, kind, and fixed `saveAndUse` or `useOnce` next actions only. Secret input stays outside agent requests.
-
-Not implemented:
-
-- A T3 `request_secret` wrapper that selects save-and-use or one-use, plus verified production host identity for the file-provisioning and ephemeral-injection adapter. The repository implements only the host-side file validation, mutation, scoped grant consumption, and Core resolver.
-- Physical one-prompt Secure Enclave verification, signed-host Touch ID validation, and a configured production daily-unlock flow.
-- A signed XPC application host, production grant UI, registered Mach services, or release helper identities.
-- Live project-scoped T3 launch configuration and hardware-verified workspace-profile approval and lifecycle behavior.
-- Device pairing commands, sync transport, discovery, `vault.lock`, or automatic sync.
-- Signed-host verification of Data Protection Keychain access groups and rollback storage.
-- Browser login products, palette copying, and environment execution. These are post-V1 goals.
-
-The software key providers in tests exercise portable traits only. They are not secure storage.
-
-## V1 boundary
-
-[docs/V1_AGENT_SURFACES.md](docs/V1_AGENT_SURFACES.md) lists the exact remaining agent operations and post-V1 exclusions. In short, agents can use typed HTTP with sanitized responses. Local interactive provisioning and granted removal remain on the CLI. Piped secret input and secret-looking environment input are refused. The host provisioning library adds no CLI command, metadata query, or agent-callable secret argument. No CLI command, MCP tool, C export, Swift wrapper, app action, or browser product exposes a stored record password.
-
-The owner app displays project, name, kind, URL, username, modification time, and revision only when its trusted host has loaded a vault. Locking clears that metadata and erases grants. The app has no copy action or pasteboard implementation.
-
-## Layout
-
-```text
-core/                  portable Rust crate
-core/src/              model, crypto, storage, merge, audit, policy, agent HTTP, C ABI
-core/include/          public C header
-core/test-vectors/     deterministic JSON vectors and expected hex
-core/tests/            integration tests
-macos/VaultCoreFFI/    SwiftPM wrapper and fixture tests
-macos/VaultApp/        XPC protocol, broker, CLI, MCP, menu app, and tests
-docs/BUILD_PLAN.md     project plan with V1 boundaries
-docs/V1_AGENT_SURFACES.md current agent and owner surfaces
-docs/FORMAT.md         implemented wire format
-docs/FFI.md            C ABI, callbacks, ownership, and builds
-docs/RECOVERY.md       offline recovery format and restore requirements
-docs/MACOS_KEYCHAIN.md Keychain adapters and signed-host limits
-docs/MACOS_SECURE_ENCLAVE.md real provider semantics and physical verification gates
-docs/MACOS_XPC_CLI.md  transport, provisioning, and broker boundaries
-docs/SECURE_FILE_PROVISIONING.md host-only file checks and T3 wrapper limits
-docs/MACOS_MENU_APP.md metadata palette and lifecycle behavior
-docs/AGENT_HTTP.md     typed HTTP validation, scrubbing, and adapter limits
-docs/THREAT_MODEL.md   guarantees and residual risks
-```
-
-## Build and test
-
-Run production tests and builds from the repository root with `OPENPASS_FFI_FIXTURE_ARCHIVE` unset:
+Download `openpass-v1.0.0-aarch64-apple-darwin.tar.gz` from [Releases](../../releases/latest), then:
 
 ```sh
-cargo fmt --all --check
-cargo test --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build -p openpass-core
-swift test --package-path macos/VaultCoreFFI --arch arm64
-swift test --package-path macos/VaultApp --arch arm64
-swift build --package-path macos/VaultApp --arch arm64 --product vault
-swift build --package-path macos/VaultApp --arch arm64 --product VaultMCP
-swift build --package-path macos/VaultApp --arch arm64 --product OpenPass
-swift build --package-path macos/VaultApp --arch arm64 --product VaultProvisioning
-swift build --package-path macos/VaultApp --arch arm64 --product VaultSecureEnclave
+tar -xzf openpass-v1.0.0-aarch64-apple-darwin.tar.gz
+install -m 755 openpass ~/.local/bin/openpass
+openpass init
 ```
 
-The fixture echo transport and `op_core_test_*` symbols use a separate Cargo target directory. Set the absolute archive path only for the two isolated Swift test commands:
+Add a stdio MCP server in your agent with command `openpass` and argument `mcp`. The agent can then save tokens with `openpass_save_from_file` and use them with `openpass_http` or `openpass_run`.
+
+The release binary is built for Apple Silicon. On an Intel Mac, build from source with the steps below.
+
+## How it works
+
+- **One binary.** `openpass` is a single executable. The vault lives at `~/.openpass/vault.enc`, or wherever `--home` or `$OPENPASS_HOME` points.
+- **Encrypted at rest.** The vault file is sealed with ChaCha20-Poly1305. Its master key sits in the macOS Keychain and never leaves it.
+- **Local only.** A background daemon listens on a private Unix socket inside the vault directory. Nothing is exposed over the network.
+- **Touch ID for changes and reveals.** Saving, editing, deleting, exporting, importing, or revealing a password triggers Touch ID or your macOS password. Using a saved credential needs no prompt, so an agent can work while you are away from the keyboard.
+- **Secrets stay inside.** Agents pass a credential name; OpenPass injects the real value into the request or the child process environment and scrubs it from every response, log, and error.
+- **Auto-start.** `openpass mcp` starts the daemon if it is down, so a fresh agent session never fails on a cold machine.
+
+## Build and install
+
+Requires macOS and Rust 1.85 or newer.
 
 ```sh
-CARGO_TARGET_DIR=target/ffi-fixtures cargo test -p openpass-core --all-targets --features ffi-test-fixtures
-CARGO_TARGET_DIR=target/ffi-fixtures cargo clippy -p openpass-core --all-targets --features ffi-test-fixtures -- -D warnings
-CARGO_TARGET_DIR=target/ffi-fixtures cargo build -p openpass-core --features ffi-test-fixtures
-OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a" swift test --package-path macos/VaultCoreFFI --arch arm64
-OPENPASS_FFI_FIXTURE_ARCHIVE="$PWD/target/ffi-fixtures/debug/libopenpass_core.a" swift test --package-path macos/VaultApp --arch arm64
+cargo build --release
+mkdir -p ~/.local/bin
+install -m 755 target/release/openpass ~/.local/bin/openpass
+openpass init
 ```
 
-Do not set the fixture variable for application builds. After isolated testing, repeat production builds with it unset. This check prints nothing and fails if a final product contains a fixture symbol:
+`init` creates the vault and its Keychain key without a prompt. Touch ID starts being asked for on the first save.
+
+Confirm the install:
 
 ```sh
-for product in vault VaultMCP OpenPass; do
-  if nm -gU "macos/VaultApp/.build/arm64-apple-macosx/debug/$product" | grep 'op_core_test_'; then
-    exit 1
-  fi
-done
+openpass status     # daemon is stopped until an agent connects
+openpass presets    # built-in service defaults
 ```
+
+### Register with T3 Code
+
+Add a stdio MCP server named `openpass`:
+
+- Command: `openpass`
+- Arguments: `mcp`
+
+The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openpass_run`, `openpass_save_from_file`, `openpass_update`, `openpass_reveal`, and `openpass_delete`.
+
+## CLI
+
+| Command | What it does |
+| --- | --- |
+| `openpass init` | Create the vault and Keychain master key. |
+| `openpass status` | Show daemon state, vault path, and credential count. |
+| `openpass stop` | Stop the background daemon. |
+| `openpass list [--tag <tag>] [--query <text>]` | List credential metadata. Never prints secrets. |
+| `openpass presets` | Show built-in service presets. |
+| `openpass add <name> -d <description> [options]` | Add or update a credential. Prompts for the secret with echo off. |
+| `openpass update <name> [--new-name <name>] [-d <text>] [-u <email>] [--tag <tag>]` | Rename a credential or edit its non-secret metadata without re-entering the secret. |
+| `openpass reveal <name>` | Show a saved password to you in a native macOS window. |
+| `openpass delete <name>` | Delete a credential. |
+| `openpass export-backup <path>` | Write a passphrase-encrypted portable backup. |
+| `openpass import-backup <path>` | Restore credentials from a backup. |
+
+`add` options:
+
+| Flag | Meaning |
+| --- | --- |
+| `-d, --description <text>` | What the credential is for. Shown to agents. |
+| `-u, --username <value>` | Username or login email. Non-secret metadata. |
+| `--url <url>` | Login website URL. Non-secret metadata. |
+| `-p, --preset <id>` | Start from a built-in preset. |
+| `--origin <url>` | Extra allowed HTTPS origin. Repeatable. |
+| `--tag <tag>` | Project or scope tag. Repeatable, defaults to `global`. |
+| `--env-var <name>` | Env var used when running a CLI. |
+| `--cli <binary>` | Allowlisted CLI for this credential. Repeatable. |
+| `--extra-env KEY=VALUE` | Non-secret companion value, such as an account ID. Repeatable. |
+
+```sh
+openpass add cloudflare-personal \
+  -d "Personal Cloudflare account" \
+  -p cloudflare \
+  --extra-env CLOUDFLARE_ACCOUNT_ID=abc123
+```
+
+A plain login password, such as a Google or bank account, lives in the same vault. Leave out the preset, origin, and CLI flags:
+
+```sh
+openpass add google-personal \
+  -d "Personal Google account" \
+  -u me@example.com \
+  --url https://accounts.google.com
+```
+
+With no origins and no allowed CLIs, an agent cannot use that entry through `openpass_http` or `openpass_run`. It can still find it and show it on your screen.
+
+`add` reads the secret from `/dev/tty` and refuses piped input, so a token cannot land in shell history by accident.
+
+## Showing a password
+
+```sh
+openpass reveal google-personal
+```
+
+An agent uses `openpass_reveal({"name": "google-personal"})` for the same thing. Either way OpenPass asks for Touch ID, then opens a floating macOS window on your screen:
+
+- a Show/Hide toggle for the password,
+- buttons to copy the username and the password,
+- Copy Password marks the value concealed and clears the clipboard after 30 seconds unless you copy something else first,
+- the window closes itself after 90 seconds.
+
+The password is never returned to the agent. No agent, log, or transcript sees it.
+
+## Presets
+
+A preset fills in the allowed origin, the auth header, the env var name, and the allowlisted CLIs. Every value can be overridden. `supabase-project` and `custom` need an explicit `--origin` or `origins` argument.
+
+| Preset | Covers | Origin | Env var | CLI |
+| --- | --- | --- | --- | --- |
+| `cloudflare` | Workers, Pages, DNS, R2, D1, KV | `https://api.cloudflare.com` | `CLOUDFLARE_API_TOKEN` | `wrangler` |
+| `supabase-project` | Project REST, Auth, Storage, Functions | your project URL | `SUPABASE_SERVICE_ROLE_KEY` | none |
+| `supabase-account` | Management API and CLI | `https://api.supabase.com` | `SUPABASE_ACCESS_TOKEN` | `supabase` |
+| `github` | REST and GraphQL API | `https://api.github.com` | `GH_TOKEN` | `gh` |
+| `vercel` | REST API | `https://api.vercel.com` | `VERCEL_TOKEN` | `vercel` |
+| `stripe` | Stripe API | `https://api.stripe.com` | `STRIPE_API_KEY` | `stripe` |
+| `openai` | OpenAI API | `https://api.openai.com` | `OPENAI_API_KEY` | none |
+| `anthropic` | Anthropic API | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` | none |
+| `linear` | GraphQL API | `https://api.linear.app` | `LINEAR_API_KEY` | none |
+| `resend` | Email API | `https://api.resend.com` | `RESEND_API_KEY` | none |
+| `fly` | Machines API | `https://api.machines.dev` | `FLY_API_TOKEN` | `flyctl`, `fly` |
+| `custom` | Any HTTPS API or CLI | required | none | optional |
+
+## Using it from T3 Code
+
+When a task needs a credential, the agent calls `openpass_list` first. If the credential is there, it calls `openpass_http` or `openpass_run` with the name and gets on with the work.
+
+If it is missing, or you ask the agent to save a token, the agent offers two choices:
+
+**Save to the vault.** The agent calls `request_secret` with `delivery: "file"`, a `label` and `reason` (both required), and fields for `name`, `description`, the optional `username`, and `secret`. Names can be human-readable, such as `Acme Gmail` or `Personal Google`. You type the values into a private T3 card. The agent then calls `openpass_save_from_file` with `name_file`, `description_file`, `secret_file`, and a preset. For a plain login password it omits the preset and passes `username_file`. OpenPass refuses to overwrite an existing credential unless `overwrite: true` is passed after you confirm Yes/No, and Touch ID clearly shows `REPLACE existing credential` when replacing one. OpenPass then encrypts the value and deletes the temp files. That credential is now reusable in every project and thread.
+
+**Use once.** The agent calls `request_secret` with `delivery: "file"` for the token only, then passes that path as `one_time_secret_file` to `openpass_http` or `openpass_run`. The file is deleted after the call. Nothing is stored.
+
+Either way, the token never passes through the chat transcript.
+
+To see a saved password, ask in plain words, for example "show my Google password". The agent searches with `openpass_list`, which matches name, description, username, URL, preset, tags, and origins. If several entries match, it lists them with their name, description, username, and URL, and asks which one to show. It then calls `openpass_reveal`, which asks for Touch ID and opens the window on your screen. The agent never receives the password.
+
+## Moving to another Mac or PC
+
+The master key is bound to this Mac's Keychain, so copy the credentials to another Mac, Linux, or Windows machine with a backup instead of the raw vault file:
+
+```sh
+openpass export-backup ~/Desktop/openpass-backup.enc
+```
+
+On the new machine, after building and running `openpass init`:
+
+```sh
+openpass import-backup ~/Desktop/openpass-backup.enc
+```
+
+The backup is encrypted with a passphrase you choose, at least 8 characters, and asks for Touch ID on both ends. Keep the passphrase somewhere other than the backup file.

@@ -1,0 +1,462 @@
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use zeroize::Zeroizing;
+
+use openpass::auth::{default_authenticator, default_home_dir, default_key_store};
+use openpass::broker::Broker;
+use openpass::daemon::{DaemonClient, RpcRequest, RpcResponse, run_daemon};
+use openpass::mcp::McpServer;
+use openpass::presets::builtin_presets;
+use openpass::vault::{SaveCredentialInput, VaultManager};
+
+#[derive(Parser)]
+#[command(
+    name = "openpass",
+    version,
+    about = "Local encrypted credential broker and MCP server for coding agents"
+)]
+struct Cli {
+    /// Override vault home directory (default: ~/.openpass or $OPENPASS_HOME)
+    #[arg(long, global = true)]
+    home: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize the encrypted vault and Keychain master key
+    Init,
+    /// Run the local Unix-socket broker daemon (normally auto-started by agents)
+    Daemon,
+    /// Run the stdio MCP server for T3 Code / coding agents (auto-starts daemon if down)
+    Mcp,
+    /// Show daemon status and vault summary
+    Status,
+    /// Stop the running background daemon
+    Stop,
+    /// List saved credentials (metadata only — never secrets)
+    List {
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Show built-in service presets
+    Presets,
+    /// Add or update a credential interactively (no-echo secret prompt + Touch ID)
+    Add {
+        /// Credential name (e.g. 'Acme Gmail' or 'cloudflare-personal')
+        name: String,
+        /// Human-readable description shown to coding agents
+        #[arg(short, long)]
+        description: String,
+        /// Optional username or login email (non-secret metadata)
+        #[arg(short, long)]
+        username: Option<String>,
+        /// Optional login website URL (non-secret metadata)
+        #[arg(long)]
+        url: Option<String>,
+        /// Service preset (cloudflare, supabase-project, supabase-account, github, vercel, stripe, custom, ...)
+        #[arg(short, long)]
+        preset: Option<String>,
+        /// Allowed HTTPS origin (repeatable, e.g. https://api.cloudflare.com)
+        #[arg(long = "origin")]
+        origins: Vec<String>,
+        /// Project/scope tag (repeatable; defaults to 'global')
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Environment variable name for CLI runner (e.g. CLOUDFLARE_API_TOKEN)
+        #[arg(long)]
+        env_var: Option<String>,
+        /// Allowlisted CLI binary name (repeatable, e.g. wrangler, supabase, gh)
+        #[arg(long = "cli")]
+        clis: Vec<String>,
+        /// Non-secret companion env var KEY=VALUE (repeatable, e.g. CLOUDFLARE_ACCOUNT_ID=...)
+        #[arg(long = "extra-env")]
+        extra_env: Vec<String>,
+        /// Replace an existing credential with the same name without prompting
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Reveal a saved password in a native macOS pop-up window (requires Touch ID)
+    Reveal { name: String },
+    /// Rename a credential or edit its metadata without re-entering the secret (requires Touch ID)
+    Update {
+        /// Current credential name
+        name: String,
+        /// New credential name
+        #[arg(long)]
+        new_name: Option<String>,
+        /// Updated description
+        #[arg(short, long)]
+        description: Option<String>,
+        /// Updated username or login email (pass empty string to clear)
+        #[arg(short, long)]
+        username: Option<String>,
+        /// Replacement project/scope tag (repeatable)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+    },
+    /// Internal helper process for displaying the native macOS reveal window
+    #[command(hide = true)]
+    RevealUi,
+    /// Delete a saved credential (requires Touch ID)
+    Delete { name: String },
+    /// Export a passphrase-encrypted portable backup to move to another PC
+    ExportBackup { path: PathBuf },
+    /// Import a passphrase-encrypted portable backup
+    ImportBackup { path: PathBuf },
+}
+
+fn main() -> ExitCode {
+    openpass::disable_core_dumps();
+    let cli = Cli::parse();
+
+    let home_dir = match cli.home {
+        Some(h) => h,
+        None => match default_home_dir() {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
+    match run(cli.command, home_dir) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn make_vault(home_dir: PathBuf) -> openpass::error::Result<VaultManager> {
+    let ks = default_key_store(&home_dir)?;
+    let auth = default_authenticator();
+    VaultManager::new(home_dir, ks, auth)
+}
+
+fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
+    match command {
+        Commands::Init => {
+            let vault = make_vault(home_dir)?;
+            vault.ensure_initialized()?;
+            println!("OpenPass initialized at {}", vault.vault_path().display());
+            Ok(())
+        }
+        Commands::Daemon => {
+            let vault = make_vault(home_dir.clone())?;
+            let broker = Arc::new(Broker::new(vault));
+            run_daemon(&home_dir, broker)
+        }
+        Commands::Mcp => {
+            let client = DaemonClient::new(home_dir);
+            let mut server = McpServer::new(client);
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            server
+                .serve_stdio(BufReader::new(stdin.lock()), stdout.lock())
+                .map_err(|e| openpass::error::OpenPassError::Daemon(e.to_string()))
+        }
+        Commands::Status => {
+            let client = DaemonClient::new(home_dir.clone());
+            match client.call_if_running(&RpcRequest::Status) {
+                Ok(RpcResponse::Status(s)) => {
+                    println!(
+                        "running (pid {}, vault: {}, credentials: {})",
+                        s.pid, s.vault_path, s.credential_count
+                    );
+                }
+                _ => {
+                    let vault = make_vault(home_dir)?;
+                    let exists = vault.vault_path().exists();
+                    println!(
+                        "daemon stopped (auto-starts when agents connect; vault {}: {})",
+                        if exists { "ready" } else { "not initialized" },
+                        vault.vault_path().display()
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Stop => {
+            let client = DaemonClient::new(home_dir);
+            match client.call_if_running(&RpcRequest::Shutdown) {
+                Ok(RpcResponse::Stopping) => println!("OpenPass daemon stopped."),
+                _ => println!("OpenPass daemon is not running."),
+            }
+            Ok(())
+        }
+        Commands::List { tag, query } => {
+            let client = DaemonClient::new(home_dir);
+            match client.call(&RpcRequest::List { tag, query })? {
+                RpcResponse::List(items) => {
+                    if items.is_empty() {
+                        println!("No credentials saved yet.");
+                    } else {
+                        for item in items {
+                            println!("- {} [{}]", item.name, item.tags.join(", "));
+                            println!("    {}", item.description);
+                            if let Some(ref u) = item.username {
+                                println!("    username: {u}");
+                            }
+                            if let Some(ref u) = item.url {
+                                println!("    url: {u}");
+                            }
+                            if !item.origins.is_empty() {
+                                println!("    origins: {}", item.origins.join(", "));
+                            }
+                            if !item.allowed_clis.is_empty() {
+                                println!(
+                                    "    clis: {} (env: {})",
+                                    item.allowed_clis.join(", "),
+                                    item.env_var.as_deref().unwrap_or("-")
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                RpcResponse::Error { message, .. } => {
+                    Err(openpass::error::OpenPassError::Daemon(message))
+                }
+                _ => Err(openpass::error::OpenPassError::Daemon(
+                    "unexpected response".into(),
+                )),
+            }
+        }
+        Commands::Presets => {
+            for p in builtin_presets() {
+                println!("{:<18} {}", p.id, p.description);
+                if !p.origins.is_empty() {
+                    println!("                   origins: {}", p.origins.join(", "));
+                } else if let Some(hint) = p.origin_hint {
+                    println!("                   origin:  {hint}");
+                }
+                if !p.allowed_clis.is_empty() {
+                    println!("                   clis:    {}", p.allowed_clis.join(", "));
+                }
+            }
+            Ok(())
+        }
+        Commands::Add {
+            name,
+            description,
+            username,
+            url,
+            preset,
+            origins,
+            tags,
+            env_var,
+            clis,
+            extra_env,
+            overwrite,
+        } => {
+            let mut parsed_extra = BTreeMap::new();
+            for pair in extra_env {
+                let Some((k, v)) = pair.split_once('=') else {
+                    return Err(openpass::error::OpenPassError::InvalidArgument(format!(
+                        "--extra-env must be KEY=VALUE, got '{pair}'"
+                    )));
+                };
+                parsed_extra.insert(k.to_string(), v.to_string());
+            }
+
+            let vault = make_vault(home_dir)?;
+            let normalized_name = openpass::presets::validate_credential_name(&name)?;
+            let existing = vault
+                .list(None, None)?
+                .into_iter()
+                .find(|c| c.name == normalized_name);
+            let confirmed_overwrite = if let Some(prev) = existing {
+                if overwrite {
+                    true
+                } else {
+                    let label = match prev.username.as_deref() {
+                        Some(u) if !u.is_empty() => format!("'{}' ({u})", prev.name),
+                        _ => format!("'{}'", prev.name),
+                    };
+                    eprint!(
+                        "Credential {label} already exists. Are you sure you want to replace its password? [y/N]: "
+                    );
+                    io::stderr().flush().ok();
+                    let mut answer = String::new();
+                    io::stdin().read_line(&mut answer).map_err(|e| {
+                        openpass::error::OpenPassError::InvalidArgument(format!(
+                            "failed to read confirmation: {e}"
+                        ))
+                    })?;
+                    let ans = answer.trim().to_ascii_lowercase();
+                    if ans != "y" && ans != "yes" {
+                        println!("Cancelled — existing credential was not changed.");
+                        return Ok(());
+                    }
+                    true
+                }
+            } else {
+                overwrite
+            };
+
+            let secret = read_secret_from_tty(&format!("Enter secret for '{normalized_name}': "))?;
+            let summary = vault.save_credential(SaveCredentialInput {
+                name: normalized_name,
+                description,
+                username,
+                url,
+                preset,
+                tags,
+                origins,
+                headers: None,
+                env_var,
+                extra_env: parsed_extra,
+                allowed_clis: if clis.is_empty() { None } else { Some(clis) },
+                secret,
+                overwrite: confirmed_overwrite,
+            })?;
+            println!("Saved '{}' to OpenPass vault.", summary.name);
+            Ok(())
+        }
+        Commands::Update {
+            name,
+            new_name,
+            description,
+            username,
+            tags,
+        } => {
+            let vault = make_vault(home_dir)?;
+            let summary = vault.update_credential(openpass::vault::UpdateCredentialInput {
+                name,
+                new_name,
+                description,
+                username,
+                tags: if tags.is_empty() { None } else { Some(tags) },
+                extra_env: None,
+            })?;
+            println!("Updated '{}' in OpenPass vault.", summary.name);
+            Ok(())
+        }
+        Commands::Reveal { name } => {
+            let client = DaemonClient::new(home_dir);
+            match client.call(&RpcRequest::Reveal { name })? {
+                RpcResponse::Revealed(out) => {
+                    println!("Opened OpenPass window for '{}'.", out.name);
+                    Ok(())
+                }
+                RpcResponse::Error { message, .. } => {
+                    Err(openpass::error::OpenPassError::Daemon(message))
+                }
+                _ => Err(openpass::error::OpenPassError::Daemon(
+                    "unexpected response".into(),
+                )),
+            }
+        }
+        Commands::RevealUi => openpass::reveal::run_reveal_ui_from_stdin(),
+        Commands::Delete { name } => {
+            let vault = make_vault(home_dir)?;
+            vault.delete_credential(&name)?;
+            println!("Deleted '{name}' from OpenPass vault.");
+            Ok(())
+        }
+        Commands::ExportBackup { path } => {
+            let pass = read_secret_from_tty("Backup passphrase (min 8 chars): ")?;
+            let confirm = read_secret_from_tty("Confirm backup passphrase: ")?;
+            if pass.as_str() != confirm.as_str() {
+                return Err(openpass::error::OpenPassError::InvalidArgument(
+                    "passphrases do not match".into(),
+                ));
+            }
+            let vault = make_vault(home_dir)?;
+            vault.export_backup(&path, &pass)?;
+            println!("Exported encrypted backup to {}", path.display());
+            Ok(())
+        }
+        Commands::ImportBackup { path } => {
+            let pass = read_secret_from_tty("Backup passphrase: ")?;
+            let vault = make_vault(home_dir)?;
+            let count = vault.import_backup(&path, &pass)?;
+            println!("Imported {count} credential(s) into OpenPass vault.");
+            Ok(())
+        }
+    }
+}
+
+/// Reads a secret interactively from `/dev/tty` with terminal echo disabled.
+/// Refuses non-interactive stdin so secrets are never accidentally piped in shell history.
+#[cfg(unix)]
+fn read_secret_from_tty(prompt: &str) -> openpass::error::Result<Zeroizing<String>> {
+    use std::fs::OpenOptions;
+    use std::os::unix::io::AsRawFd;
+
+    let tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| {
+            openpass::error::OpenPassError::InvalidArgument(
+                "interactive terminal (/dev/tty) required for secret input".into(),
+            )
+        })?;
+    let fd = tty.as_raw_fd();
+
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+        return Err(openpass::error::OpenPassError::InvalidArgument(
+            "failed to read terminal settings".into(),
+        ));
+    }
+
+    let mut no_echo = orig;
+    no_echo.c_lflag &= !libc::ECHO;
+
+    {
+        let mut stderr = io::stderr();
+        let _ = write!(stderr, "{prompt}");
+        let _ = stderr.flush();
+    }
+
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+        return Err(openpass::error::OpenPassError::InvalidArgument(
+            "failed to disable terminal echo".into(),
+        ));
+    }
+
+    let mut line = Zeroizing::new(String::new());
+    let read_res = BufReader::new(&tty).read_line(&mut line);
+
+    // Always restore terminal echo
+    unsafe {
+        libc::tcsetattr(fd, libc::TCSANOW, &orig);
+    }
+    let _ = writeln!(io::stderr());
+
+    read_res.map_err(|e| openpass::error::OpenPassError::InvalidArgument(e.to_string()))?;
+    let trimmed = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(&line)
+        .to_string();
+    Ok(Zeroizing::new(trimmed))
+}
+
+#[cfg(not(unix))]
+fn read_secret_from_tty(prompt: &str) -> openpass::error::Result<Zeroizing<String>> {
+    let mut stderr = io::stderr();
+    let _ = write!(stderr, "{prompt}");
+    let _ = stderr.flush();
+    let mut line = Zeroizing::new(String::new());
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| openpass::error::OpenPassError::InvalidArgument(e.to_string()))?;
+    Ok(Zeroizing::new(
+        line.trim_end_matches(&['\r', '\n'][..]).to_string(),
+    ))
+}

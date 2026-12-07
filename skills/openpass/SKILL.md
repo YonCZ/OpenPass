@@ -1,0 +1,252 @@
+---
+name: openpass
+description: Use the OpenPass MCP server whenever a task needs external service credentials or API keys (Cloudflare, Supabase, GitHub, Vercel, Stripe, Fly, OpenAI, Anthropic, Linear, Resend, any custom HTTPS API or CLI), when the user asks to save, store, or use a token or password, when the user asks to rename a credential or edit its metadata, or when the user asks to find or see one of their own passwords. Covers openpass_list, openpass_presets, openpass_http, openpass_run, openpass_save_from_file, openpass_update, openpass_reveal, and the request_secret save-vs-use-once flow.
+---
+
+# OpenPass
+
+OpenPass is the user's local encrypted vault and secret proxy. You get full use of a credential without ever seeing its value. Secrets are injected inside OpenPass and scrubbed from all output.
+
+## Hard rules
+
+- Never ask the user to paste a token into chat, a `.env` file, or a command line.
+- Call `openpass_list` before asking for any credential. It may already be saved.
+- Never open a secret temp file with `read_file`, `cat`, or any other reader. Only pass its path to an OpenPass tool.
+- Never print, echo, or log a secret, even when debugging.
+- Never include a "Sign-in page" or website URL field in a login `request_secret` card — only ask for Name, Description, Email/username, and Password.
+- Never overwrite or delete an existing credential without first asking the user a clear Yes/No confirmation question naming the exact entry (and email/username if present).
+- Use `openpass_http` for HTTPS and `openpass_run` for CLIs. Do not hand-roll requests or shells around a secret.
+- Never try to read a password yourself. Use `openpass_reveal`, which puts it on the user's screen only.
+
+## 1. Check what exists
+
+```
+openpass_list()
+```
+
+Optional filters: `tag` (project scope, `global` entries always included) and `query` (substring over name, description, username, url, preset, tags, origins).
+
+Each entry gives a `name`, `description`, `username`, `url`, `tags`, `origins`, `allowed_clis`, and `env_var`. No secret values are returned.
+
+Also useful before saving:
+
+```
+openpass_presets()
+```
+
+## 2. Use a saved credential
+
+### HTTPS API
+
+```
+openpass_http({
+  "credential": "cloudflare-personal",
+  "url_or_path": "/client/v4/zones",
+  "method": "GET"
+})
+```
+
+- `url_or_path` is a path relative to one of the credential's allowed origins, or a full `https://` URL on an allowed origin.
+- `method`: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `HEAD`. Defaults to `GET`.
+- `headers`: extra non-auth headers such as `Content-Type`.
+- `body`: UTF-8 request body.
+- Auth is added from the stored header template. Redirects are refused.
+
+### Allowlisted CLI
+
+```
+openpass_run({
+  "credential": "cloudflare-personal",
+  "binary": "wrangler",
+  "args": ["deploy"],
+  "cwd": "/Users/me/project",
+  "timeout_secs": 120
+})
+```
+
+- `binary` must be in that credential's `allowed_clis`. Otherwise the call fails with `cli_not_allowed`.
+- The secret arrives in the credential's `env_var`, plus any saved `extra_env` values.
+- `timeout_secs` is 1 to 300.
+- Shells and general-purpose interpreters are blocked from env injection, so `sh`, `bash`, `curl`, `cat`, `node`, and `python` cannot be used as `binary`.
+- Output is scrubbed. Report `exit_code` and quote stdout/stderr as needed.
+
+A login password has no origins and no allowed CLIs, so both calls fail for it. Use `openpass_reveal` instead.
+
+## 3. Find or show a password
+
+Always start with `openpass_list`, using a `query` when the user named the service or account:
+
+```
+openpass_list({"query": "google"})
+```
+
+If exactly one entry matches, reveal it:
+
+```
+openpass_reveal({"name": "google-personal"})
+```
+
+If several entries match, do not guess. List the candidates with their `name`, `description`, `username`, and `url`, then ask which one to show. Call `openpass_reveal` only after the user picks.
+
+`openpass_reveal` asks the user for Touch ID, then opens a floating macOS window on their screen with a Show/Hide toggle and copy buttons for the username and the password. A copied password is marked concealed and the clipboard clears after 30 seconds; the window closes itself after 90 seconds. The password never comes back to you. Never ask the user to read it out or paste it into chat.
+
+## 4. Missing credential, or the user asks to save a token or password
+
+Offer the two choices, plainly:
+
+1. **Save to the OpenPass vault.** Reusable in every project and thread.
+2. **Use once.** This task only, nothing stored.
+
+Do not pick for the user. Wait for the answer.
+
+### Choice 1: save to the vault
+
+Step one, collect the values in one private card:
+
+```
+request_secret({
+  "label": "Save Cloudflare token to OpenPass",
+  "reason": "Save Cloudflare API token to OpenPass",
+  "delivery": "file",
+  "fields": [
+    {"name": "name", "label": "Credential name", "placeholder": "Acme Cloudflare", "secret": false},
+    {"name": "description", "label": "Description", "placeholder": "Personal Cloudflare account - full Workers, Pages, DNS access", "secret": false},
+    {"name": "secret", "label": "API token", "secret": true}
+  ]
+})
+```
+
+`label` and `reason` are both required in every `request_secret` call.
+
+This returns `files` keyed by field name: `files.name`, `files.description`, `files.secret`. For a login password, add one non-secret field, `username`, so the entry is easy to find and identify later.
+
+Step two, save:
+
+```
+openpass_save_from_file({
+  "name_file": files.name,
+  "description_file": files.description,
+  "secret_file": files.secret,
+  "preset": "cloudflare"
+})
+```
+
+- Always pass a `preset` when one matches, so origins, auth headers, env var, and CLIs are correct. Check `openpass_presets`.
+- For `supabase-project` or `custom`, add `origins`, e.g. `["https://abcdefg.supabase.co"]`.
+- `username_file` carries the optional login metadata from the card. A plain `username` argument works the same way. A legacy `url` / `url_file` is still accepted for older entries.
+- Override with `headers`, `env_var`, `allowed_clis`, `tags`, or `extra_env` only when the preset does not fit.
+- `extra_env` holds non-secret companions such as `CLOUDFLARE_ACCOUNT_ID` or `SUPABASE_URL`.
+- The user confirms with Touch ID. OpenPass encrypts the secret and deletes every temp file, including on failure.
+- **Overwrite protection:** `openpass_save_from_file` refuses to replace an existing credential with the same name unless `"overwrite": true` is passed. Before replacing an existing entry, ALWAYS ask the user a clear Yes/No question naming the exact entry (and email/username if present): *"An entry named `'X'` (`user@example.com`) already exists. Are you sure you want to replace its password with a new one? (Yes / No)"*. Only pass `"overwrite": true` after the user explicitly replies Yes (Touch ID will also display `REPLACE existing credential`).
+
+For a plain login password, such as a Google or bank account, leave out `preset`, `origins`, `allowed_clis`, and `env_var`:
+
+```
+request_secret({
+  "label": "Save Google password to OpenPass",
+  "reason": "Store the personal Google account password",
+  "delivery": "file",
+  "fields": [
+    {"name": "name", "label": "Credential name", "placeholder": "Acme Gmail", "secret": false},
+    {"name": "description", "label": "Description", "placeholder": "Personal Google account", "secret": false},
+    {"name": "username", "label": "Email or username", "placeholder": "me@example.com", "secret": false},
+    {"name": "secret", "label": "Password", "secret": true}
+  ]
+})
+```
+
+```
+openpass_save_from_file({
+  "name_file": files.name,
+  "description_file": files.description,
+  "username_file": files.username,
+  "secret_file": files.secret
+})
+```
+
+Such an entry has no origins and no allowed CLIs, so `openpass_http` and `openpass_run` cannot use it. It exists for `openpass_reveal`. Login passwords and API tokens share one vault; there is no separate category.
+
+If `name`, `description`, or `username` are already known, pass them directly instead of the file paths. `secret_file` is always required.
+
+### Choice 2: use once
+
+```
+request_secret({
+  "label": "One-time Cloudflare API token",
+  "reason": "Cloudflare API token for this task only",
+  "delivery": "file",
+  "fields": [
+    {"name": "secret", "label": "API token", "secret": true}
+  ]
+})
+```
+
+Then pass `files.secret` as `one_time_secret_file`. The file is deleted immediately after the call.
+
+HTTPS, with a preset:
+
+```
+openpass_http({
+  "one_time_secret_file": files.secret,
+  "preset": "cloudflare",
+  "url_or_path": "/client/v4/zones"
+})
+```
+
+HTTPS, custom origin:
+
+```
+openpass_http({
+  "one_time_secret_file": files.secret,
+  "origin": "https://api.example.com",
+  "auth_headers": {"Authorization": "Bearer {{secret}}"},
+  "url_or_path": "/v1/things"
+})
+```
+
+CLI, with a preset:
+
+```
+openpass_run({
+  "one_time_secret_file": files.secret,
+  "preset": "cloudflare",
+  "extra_env": {"CLOUDFLARE_ACCOUNT_ID": "abc123"},
+  "binary": "wrangler",
+  "args": ["whoami"]
+})
+```
+
+One-time mode needs an `origin` or a preset that supplies one, and an `env_var` or a preset that supplies one. A one-time secret is consumed by the first call, so request a fresh one for each use.
+
+## 5. Rename or edit metadata
+
+`openpass_update` renames an entry or edits its non-secret metadata without re-entering or exposing the secret. It asks for Touch ID.
+
+```
+openpass_update({
+  "name": "Cloudlare Full Access Token",
+  "new_name": "Cloudflare Full Access Token",
+  "description": "Personal Cloudflare account - full access",
+  "username": "me@example.com",
+  "tags": ["personal", "infra"],
+  "extra_env": {"CLOUDFLARE_ACCOUNT_ID": "abc123"}
+})
+```
+
+- `name` is the current exact name. Pass at least one of `new_name`, `description`, `username`, `tags`, or `extra_env`.
+- `new_name` renames the entry and keeps its secret. It fails with `already_exists` rather than overwrite another entry.
+- `description`, `username`, `tags`, and `extra_env` replace the stored values. An empty `username` clears it. Empty `tags` fall back to `global`.
+- The secret, origins, headers, env var, and allowed CLIs are not editable here. To change those or the secret itself, save the credential again with `openpass_save_from_file`.
+- Use this to fix a typo in a name or update an email, description, or project tag. No secret file and no re-entry.
+
+## 6. Deleting
+
+```
+openpass_delete({"name": "cloudflare-personal"})
+```
+
+Always ask the user a clear Yes/No confirmation question naming the exact entry (and email/username if present) before calling `openpass_delete`. Never delete an existing entry just to add a different account. It prompts Touch ID.
+
+## Writing style for these flows
+
+Say what you are about to do in one short line, then call the tool. After a save, confirm the name and what it can reach. After a use, report the result, not the secret. After a reveal, say the window is open on the user's screen and leave the value alone.
