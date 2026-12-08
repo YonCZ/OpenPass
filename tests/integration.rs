@@ -626,7 +626,7 @@ fn plain_login_password_reveals_locally_without_agent_visibility_or_use() {
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": { "name": "openpass_list", "arguments": { "query": "gmail" } }
+                "params": { "name": "openpass_list", "arguments": { "query": "example" } }
             })
             .to_string(),
         )
