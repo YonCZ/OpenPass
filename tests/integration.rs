@@ -6,14 +6,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openpass::auth::{FileKeyStore, StaticAuthenticator};
-use openpass::broker::{Broker, CliProxyRequest, SaveFromFilesRequest};
+use openpass::broker::{Broker, CliProxyRequest, SaveFromFilesRequest, SshExecRequest};
 use openpass::daemon::{DaemonClient, RpcRequest, RpcResponse, run_daemon, socket_path};
+use openpass::error::OpenPassError;
 use openpass::http::resolve_and_check_url;
 use openpass::mcp::McpServer;
 use openpass::presets::{normalize_origin, validate_cli_name, validate_credential_name};
 use openpass::reveal::NoopRevealer;
 use openpass::scrub::scrub_text;
-use openpass::vault::{SaveCredentialInput, VaultManager};
+use openpass::ssh::{SshExecInput, execute_credential_ssh_with_bin};
+use openpass::vault::{CredentialEntry, SaveCredentialInput, SshConfig, VaultManager};
 use serde_json::json;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -50,6 +52,7 @@ fn vault_encrypts_at_rest_rotates_backups_and_detects_tampering() {
             env_var: None,
             extra_env: BTreeMap::from([("CLOUDFLARE_ACCOUNT_ID".into(), "acc_123".into())]),
             allowed_clis: None,
+            ssh: None,
             secret: Zeroizing::new(secret_val.into()),
             overwrite: false,
         })
@@ -83,6 +86,7 @@ fn vault_encrypts_at_rest_rotates_backups_and_detects_tampering() {
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
+            ssh: None,
             secret: Zeroizing::new("sbp_secret_key_xyz".into()),
             overwrite: false,
         })
@@ -121,6 +125,7 @@ fn portable_backup_roundtrip_and_wrong_passphrase_rejected() {
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
+            ssh: None,
             secret: Zeroizing::new("ghp_1234567890abcdef".into()),
             overwrite: false,
         })
@@ -166,6 +171,7 @@ fn owner_auth_gates_mutations_but_not_reads() {
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
+            ssh: None,
             secret: Zeroizing::new("cf_secret_value".into()),
             overwrite: false,
         })
@@ -190,6 +196,7 @@ fn owner_auth_gates_mutations_but_not_reads() {
                 env_var: None,
                 extra_env: BTreeMap::new(),
                 allowed_clis: None,
+                ssh: None,
                 secret: Zeroizing::new("tok_1234".into()),
                 overwrite: false,
             })
@@ -226,6 +233,7 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
+            ssh: None,
             overwrite: false,
         })
         .expect("save from files");
@@ -255,6 +263,7 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
         env_var: None,
         extra_env: BTreeMap::new(),
         allowed_clis: None,
+        ssh: None,
         overwrite: false,
     });
     assert!(err.is_err());
@@ -282,6 +291,7 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
         env_var: None,
         extra_env: BTreeMap::new(),
         allowed_clis: None,
+        ssh: None,
         overwrite: false,
     });
     assert!(err3.is_err());
@@ -376,6 +386,7 @@ fn mcp_server_full_lifecycle_never_exposes_secrets() {
     assert!(names.contains(&"openpass_list"));
     assert!(names.contains(&"openpass_http"));
     assert!(names.contains(&"openpass_run"));
+    assert!(names.contains(&"openpass_ssh"));
     assert!(names.contains(&"openpass_save_from_file"));
     assert!(!names.iter().any(|n| n.contains("get")));
 
@@ -496,7 +507,7 @@ fn unix_socket_daemon_roundtrip_and_cli_runner_works() {
     // Save a credential allowing harmless `uname` CLI and run it over Unix RPC
     let sf = write_secret_file(tmp.path(), "tok", "secret_for_uname_9999", 0o600);
     let resp = client
-        .call_if_running(&RpcRequest::SaveFromFiles(SaveFromFilesRequest {
+        .call_if_running(&RpcRequest::SaveFromFiles(Box::new(SaveFromFilesRequest {
             name: Some("test-cli".into()),
             name_file: None,
             description: Some("CLI test".into()),
@@ -513,8 +524,9 @@ fn unix_socket_daemon_roundtrip_and_cli_runner_works() {
             env_var: Some("TEST_TOKEN".into()),
             extra_env: BTreeMap::new(),
             allowed_clis: Some(vec!["uname".into()]),
+            ssh: None,
             overwrite: false,
-        }))
+        })))
         .unwrap();
     assert!(matches!(resp, RpcResponse::Saved(_)));
 
@@ -537,6 +549,20 @@ fn unix_socket_daemon_roundtrip_and_cli_runner_works() {
             assert!(!out.stdout.trim().is_empty());
         }
         other => panic!("unexpected response: {other:?}"),
+    }
+
+    // SSH execution is wired over RPC; a credential without an ssh config is
+    // refused with ssh_not_allowed before any ssh process starts.
+    let ssh_resp = client
+        .call_if_running(&RpcRequest::Ssh(SshExecRequest {
+            credential: "test-cli".into(),
+            command: "uptime".into(),
+            timeout_secs: Some(5),
+        }))
+        .unwrap();
+    match ssh_resp {
+        RpcResponse::Error { code, .. } => assert_eq!(code, "ssh_not_allowed"),
+        other => panic!("unexpected ssh response: {other:?}"),
     }
 
     // Verify Status, Presets, and List serialize cleanly over Unix RPC
@@ -1156,4 +1182,409 @@ fn update_renames_and_edits_metadata_without_exposing_secret() {
     }));
     assert!(!creds.iter().any(|c| c["name"] == "Renamed Without Auth"));
     assert!(!after_denial.to_string().contains(secret_str));
+}
+
+const TEST_SSH_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACDummyKeyBodyLineThatIsLongEnough1234567890abcdef\n-----END OPENSSH PRIVATE KEY-----\n";
+const TEST_SSH_BODY: &str =
+    "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW";
+
+fn ssh_save_input(name: &str, secret: &str, allowed_commands: Vec<String>) -> SaveCredentialInput {
+    SaveCredentialInput {
+        name: name.into(),
+        description: "VPS for deploys".into(),
+        username: None,
+        url: None,
+        preset: Some("ssh".into()),
+        tags: vec![],
+        origins: vec![],
+        headers: None,
+        env_var: None,
+        extra_env: BTreeMap::new(),
+        allowed_clis: None,
+        ssh: Some(SshConfig {
+            host: "185.32.162.110".into(),
+            port: 2222,
+            user: "deploy".into(),
+            known_hosts: None,
+            host_key: None,
+            allowed_commands,
+        }),
+        secret: Zeroizing::new(secret.to_string()),
+        overwrite: false,
+    }
+}
+
+fn write_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn mcp_call(
+    mcp: &mut McpServer<Broker>,
+    id: u64,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    mcp.handle_line(
+        &json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": arguments } }).to_string(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn ssh_private_key_saves_with_ssh_preset_and_rejects_malformed_secrets() {
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+
+    // CRLF OpenSSH key normalizes to LF + single trailing newline.
+    let summary = vault
+        .save_credential(ssh_save_input(
+            "vps",
+            &TEST_SSH_KEY.replace('\n', "\r\n"),
+            vec!["uptime".into(), "docker ps".into()],
+        ))
+        .unwrap();
+    let ssh = summary.ssh.unwrap();
+    assert_eq!(
+        (ssh.host.as_str(), ssh.port, ssh.user.as_str()),
+        ("185.32.162.110", 2222, "deploy")
+    );
+    assert_eq!(
+        vault.load().unwrap().credentials["vps"].secret.as_str(),
+        TEST_SSH_KEY
+    );
+
+    // Standard PKCS#8 `-----BEGIN PRIVATE KEY-----` and bracketed IPv6 hosts are accepted.
+    let pkcs8 = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----\n";
+    let mut v6 = ssh_save_input("v6", pkcs8, vec![]);
+    v6.ssh.as_mut().unwrap().host = "[2001:db8::1]".into();
+    assert_eq!(
+        vault.save_credential(v6).unwrap().ssh.unwrap().host,
+        "2001:db8::1"
+    );
+
+    // Malformed SSH secrets and multi-line non-SSH secrets are rejected.
+    for (i, bad) in [
+        "plain single line",
+        "two\nlines",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nbody\n",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nbody\u{1b}\n-----END OPENSSH PRIVATE KEY-----\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            vault
+                .save_credential(ssh_save_input(&format!("bad-{i}"), bad, vec![]))
+                .is_err()
+        );
+    }
+    let mut plain = ssh_save_input("plain-multiline", "a\nb", vec![]);
+    plain.ssh = None;
+    plain.preset = Some("custom".into());
+    assert!(vault.save_credential(plain).is_err());
+
+    // Invalid SSH configs are rejected.
+    for (host, port, user, cmds) in [
+        ("bad host", 22, "deploy", vec![]),
+        ("-oProxyCommand=evil", 22, "deploy", vec![]),
+        ("185.32.162.110", 0, "deploy", vec![]),
+        ("185.32.162.110", 22, "deploy@host", vec![]),
+        ("185.32.162.110", 22, "deploy", vec!["   ".into()]),
+    ] {
+        let mut inp = ssh_save_input("bad-cfg", TEST_SSH_KEY, cmds);
+        let cfg = inp.ssh.as_mut().unwrap();
+        cfg.host = host.into();
+        cfg.port = port;
+        cfg.user = user.into();
+        assert!(vault.save_credential(inp).is_err());
+    }
+
+    // Legacy vault JSON without an ssh field still deserializes.
+    let legacy: CredentialEntry = serde_json::from_value(json!({
+        "name": "legacy", "description": "legacy", "secret": "tok_1234", "created_at": 1, "updated_at": 2
+    }))
+    .unwrap();
+    assert!(legacy.ssh.is_none());
+}
+
+#[test]
+fn ssh_scp_and_rsync_stay_blocked_in_openpass_run() {
+    for blocked in ["ssh", "scp", "rsync"] {
+        assert!(validate_cli_name(blocked).is_err());
+    }
+}
+
+#[test]
+fn ssh_exec_enforces_hardened_args_temp_key_cleanup_and_scrubbing() {
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+    vault
+        .save_credential(ssh_save_input("vps", TEST_SSH_KEY, vec![]))
+        .unwrap();
+    let mut entry = vault.load().unwrap().credentials["vps"].clone();
+    entry.ssh.as_mut().unwrap().host_key =
+        Some("185.32.162.110 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into());
+
+    let out_dir = tmp.path().join("mock-out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let script = format!(
+        r#"OUT="{}"
+for a in "$@"; do printf '%s\n' "$a" >> "$OUT/args"; done
+prev=""; key=""
+for a in "$@"; do [ "$prev" = "-i" ] && key="$a"; prev="$a"; done
+printf '%s' "$key" > "$OUT/key_path"
+dirname "$key" > "$OUT/key_dir"
+{{ stat -f '%Lp' "$key" 2>/dev/null || stat -c '%a' "$key"; }} > "$OUT/key_mode"
+{{ stat -f '%Lp' "$(dirname "$key")" 2>/dev/null || stat -c '%a' "$(dirname "$key")"; }} > "$OUT/dir_mode"
+cat "$key" > "$OUT/key_copy"
+printf 'stdout leak: %s\n' "{}"
+printf 'stderr leak: %s\n' "{}" >&2
+"#,
+        out_dir.display(),
+        TEST_SSH_BODY,
+        TEST_SSH_BODY
+    );
+    let script_path = write_script(tmp.path(), "mock-ssh.sh", &script);
+
+    let input = SshExecInput {
+        command: "uptime -p".into(),
+        timeout_secs: Some(20),
+    };
+    let out = execute_credential_ssh_with_bin(script_path.to_str().unwrap(), &entry, &input, &[])
+        .unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert!(!out.stdout.contains(TEST_SSH_BODY) && out.stdout.contains("[REDACTED]"));
+    assert!(!out.stderr.contains(TEST_SSH_BODY) && out.stderr.contains("[REDACTED]"));
+
+    let args_raw = fs::read_to_string(out_dir.join("args")).unwrap();
+    let args: Vec<&str> = args_raw.lines().collect();
+    let key_path = fs::read_to_string(out_dir.join("key_path")).unwrap();
+    let key_dir = fs::read_to_string(out_dir.join("key_dir"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(
+        fs::read_to_string(out_dir.join("key_mode")).unwrap().trim(),
+        "600"
+    );
+    assert_eq!(
+        fs::read_to_string(out_dir.join("dir_mode")).unwrap().trim(),
+        "700"
+    );
+    assert_eq!(
+        fs::read_to_string(out_dir.join("key_copy")).unwrap(),
+        TEST_SSH_KEY
+    );
+    assert_eq!(
+        &args[args.len() - 3..],
+        &["--", "deploy@185.32.162.110", "uptime -p"]
+    );
+    for pair in [
+        ["-i", key_path.as_str()],
+        ["-p", "2222"],
+        ["-F", "/dev/null"],
+        ["-o", "IdentitiesOnly=yes"],
+        ["-o", "BatchMode=yes"],
+        ["-o", "StrictHostKeyChecking=yes"],
+        ["-o", "ConnectTimeout=15"],
+        ["-o", "ClearAllForwardings=yes"],
+        ["-o", "ForwardAgent=no"],
+        ["-o", "ForwardX11=no"],
+    ] {
+        assert!(
+            args.windows(2).any(|w| w == pair),
+            "missing arg pair {pair:?}"
+        );
+    }
+    let known_path = args
+        .iter()
+        .find_map(|a| a.strip_prefix("UserKnownHostsFile="))
+        .unwrap()
+        .trim_matches('"');
+    assert!(known_path.starts_with(&key_dir));
+    assert!(
+        !Path::new(known_path).exists()
+            && !Path::new(&key_path).exists()
+            && !Path::new(&key_dir).exists()
+    );
+}
+
+#[test]
+fn ssh_allowed_commands_and_host_key_failure_are_enforced() {
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+    vault
+        .save_credential(ssh_save_input(
+            "vps",
+            TEST_SSH_KEY,
+            vec!["uptime".into(), "docker ps".into()],
+        ))
+        .unwrap();
+    let entry = vault.load().unwrap().credentials["vps"].clone();
+    let ok = write_script(tmp.path(), "ok.sh", "exit 0\n");
+    let ok_path = ok.to_str().unwrap();
+
+    for cmd in ["uptime", "uptime -p", "docker ps --all"] {
+        assert!(
+            execute_credential_ssh_with_bin(
+                ok_path,
+                &entry,
+                &SshExecInput {
+                    command: cmd.into(),
+                    timeout_secs: Some(5)
+                },
+                &[]
+            )
+            .is_ok()
+        );
+    }
+    for bad in [
+        "rm -rf /",
+        "uptimex",
+        "docker psx",
+        "uptime; id",
+        "docker ps && whoami",
+        "uptime | cat",
+    ] {
+        let err = execute_credential_ssh_with_bin(
+            "/nonexistent",
+            &entry,
+            &SshExecInput {
+                command: bad.into(),
+                timeout_secs: Some(5),
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, OpenPassError::SshNotAllowed(_)),
+            "{bad:?} -> {err}"
+        );
+    }
+    for invalid in ["   ", "uptime\0x"] {
+        let err = execute_credential_ssh_with_bin(
+            ok_path,
+            &entry,
+            &SshExecInput {
+                command: invalid.into(),
+                timeout_secs: None,
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(err, OpenPassError::InvalidArgument(_)));
+    }
+    let mut no_ssh = entry.clone();
+    no_ssh.ssh = None;
+    assert!(matches!(
+        execute_credential_ssh_with_bin(
+            ok_path,
+            &no_ssh,
+            &SshExecInput {
+                command: "uptime".into(),
+                timeout_secs: Some(5)
+            },
+            &[]
+        )
+        .unwrap_err(),
+        OpenPassError::SshNotAllowed(_)
+    ));
+
+    for (name, msg) in [
+        ("hk1.sh", "Host key verification failed."),
+        ("hk2.sh", "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!"),
+    ] {
+        let s = write_script(tmp.path(), name, &format!("echo '{msg}' >&2\nexit 255\n"));
+        let err = execute_credential_ssh_with_bin(
+            s.to_str().unwrap(),
+            &entry,
+            &SshExecInput {
+                command: "uptime".into(),
+                timeout_secs: Some(5),
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(err, OpenPassError::HostKeyMismatch(_)));
+    }
+}
+
+#[test]
+fn mcp_openpass_ssh_discovery_save_and_error_handling() {
+    let tmp = TempDir::new().unwrap();
+    let files_dir = TempDir::new().unwrap();
+    let mut mcp = McpServer::new(Broker::new(make_vault(tmp.path(), true)));
+
+    let tools_resp = mcp
+        .handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
+        .unwrap();
+    assert!(
+        tools_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "openpass_ssh")
+    );
+
+    let sf = write_secret_file(files_dir.path(), "ssh-key", TEST_SSH_KEY, 0o600);
+    let saved = mcp_call(
+        &mut mcp,
+        2,
+        "openpass_save_from_file",
+        json!({
+            "name": "vps-deploy", "description": "VPS", "secret_file": sf.to_string_lossy(), "preset": "ssh",
+            "ssh": { "host": "185.32.162.110", "port": 2222, "user": "deploy", "allowed_commands": ["uptime"] }
+        }),
+    );
+    assert_eq!(saved["result"]["isError"], false);
+    assert!(!sf.exists() && !saved.to_string().contains(TEST_SSH_BODY));
+
+    let denied = mcp_call(
+        &mut mcp,
+        3,
+        "openpass_ssh",
+        json!({ "credential": "vps-deploy", "command": "rm -rf /" }),
+    );
+    assert_eq!(
+        denied["result"]["structuredContent"]["error"],
+        "ssh_not_allowed"
+    );
+
+    let missing = mcp_call(
+        &mut mcp,
+        4,
+        "openpass_ssh",
+        json!({ "credential": "vps-deploy" }),
+    );
+    assert_eq!(
+        missing["result"]["structuredContent"]["error"],
+        "invalid_params"
+    );
+
+    let unknown = mcp_call(
+        &mut mcp,
+        5,
+        "openpass_ssh",
+        json!({ "credential": "no-such", "command": "uptime" }),
+    );
+    assert_eq!(unknown["result"]["structuredContent"]["error"], "not_found");
+
+    let updated = mcp_call(
+        &mut mcp,
+        6,
+        "openpass_update",
+        json!({
+            "name": "vps-deploy", "ssh": { "host": "vps.example.com", "port": 22, "user": "root" }
+        }),
+    );
+    assert_eq!(updated["result"]["isError"], false);
+    assert_eq!(
+        updated["result"]["structuredContent"]["credential"]["ssh"]["host"],
+        "vps.example.com"
+    );
+    assert!(!updated.to_string().contains(TEST_SSH_BODY));
 }

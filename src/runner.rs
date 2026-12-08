@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -12,9 +12,81 @@ use crate::presets::{validate_cli_name, validate_env_var_name};
 use crate::scrub::scrub_text;
 use crate::vault::CredentialEntry;
 
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 300;
+
+pub(crate) struct ChildOutput {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub stdout: Zeroizing<Vec<u8>>,
+    pub stderr: Zeroizing<Vec<u8>>,
+}
+
+/// Drains stdout/stderr with a 1 MiB cap and waits for the child, killing it
+/// once `timeout` elapses.
+pub(crate) fn run_child_capped(mut child: Child, timeout: Duration) -> Result<ChildOutput> {
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| OpenPassError::Runner("missing stdout pipe".into()))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| OpenPassError::Runner("missing stderr pipe".into()))?;
+
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Zeroizing::new(Vec::new());
+        let _ = stdout_pipe
+            .by_ref()
+            .take(MAX_OUTPUT_BYTES as u64 + 1)
+            .read_to_end(&mut buf);
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Zeroizing::new(Vec::new());
+        let _ = stderr_pipe
+            .by_ref()
+            .take(MAX_OUTPUT_BYTES as u64 + 1)
+            .read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break -1;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(OpenPassError::Runner(format!("wait failed: {e}")));
+            }
+        }
+    };
+
+    let stdout = stdout_thread
+        .join()
+        .unwrap_or_else(|_| Zeroizing::new(Vec::new()));
+    let stderr = stderr_thread
+        .join()
+        .unwrap_or_else(|_| Zeroizing::new(Vec::new()));
+
+    Ok(ChildOutput {
+        exit_code,
+        timed_out,
+        stdout,
+        stderr,
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunCliInput {
@@ -141,63 +213,11 @@ fn execute_cli_inner(
         cmd.current_dir(p);
     }
 
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| OpenPassError::Runner(format!("failed to spawn '{bin}': {e}")))?;
 
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| OpenPassError::Runner("missing stdout pipe".into()))?;
-    let mut stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| OpenPassError::Runner("missing stderr pipe".into()))?;
-
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Zeroizing::new(Vec::new());
-        let _ = stdout_pipe
-            .by_ref()
-            .take(MAX_OUTPUT_BYTES as u64 + 1)
-            .read_to_end(&mut buf);
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Zeroizing::new(Vec::new());
-        let _ = stderr_pipe
-            .by_ref()
-            .take(MAX_OUTPUT_BYTES as u64 + 1)
-            .read_to_end(&mut buf);
-        buf
-    });
-
-    let start = Instant::now();
-    let mut timed_out = false;
-    let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(-1),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break -1;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(OpenPassError::Runner(format!("wait failed: {e}")));
-            }
-        }
-    };
-
-    let raw_stdout = stdout_thread
-        .join()
-        .unwrap_or_else(|_| Zeroizing::new(Vec::new()));
-    let raw_stderr = stderr_thread
-        .join()
-        .unwrap_or_else(|_| Zeroizing::new(Vec::new()));
+    let output = run_child_capped(child, timeout)?;
 
     let mut scrub_pool: Vec<&str> = Vec::with_capacity(extra_secrets_to_scrub.len() + 1);
     scrub_pool.push(secret);
@@ -205,13 +225,13 @@ fn execute_cli_inner(
         scrub_pool.push(s.as_str());
     }
 
-    let stdout = scrub_text(&raw_stdout, &scrub_pool, MAX_OUTPUT_BYTES);
-    let stderr = scrub_text(&raw_stderr, &scrub_pool, MAX_OUTPUT_BYTES);
+    let stdout = scrub_text(&output.stdout, &scrub_pool, MAX_OUTPUT_BYTES);
+    let stderr = scrub_text(&output.stderr, &scrub_pool, MAX_OUTPUT_BYTES);
 
     Ok(RunCliOutput {
-        exit_code,
+        exit_code: output.exit_code,
         stdout,
         stderr,
-        timed_out,
+        timed_out: output.timed_out,
     })
 }

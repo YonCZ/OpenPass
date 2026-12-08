@@ -9,6 +9,7 @@ pub mod reveal;
 pub mod runner;
 pub mod scrub;
 pub mod secret_file;
+pub mod ssh;
 pub mod vault;
 
 /// Best-effort disable OS core dumps so decrypted secrets are not written to crash files.

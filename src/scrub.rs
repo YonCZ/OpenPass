@@ -13,35 +13,15 @@ pub fn scrub_text(input: &[u8], secrets: &[&str], max_bytes: usize) -> String {
         if secret.len() < 4 {
             continue;
         }
-        needles.push(secret.as_bytes().to_vec());
+        push_secret_variants(secret, &mut needles);
 
-        // JSON-escaped form (e.g. if secret contains quotes/backslashes/slashes)
-        if let Ok(json_quoted) = serde_json::to_string(secret) {
-            let inner = &json_quoted[1..json_quoted.len() - 1];
-            if inner != secret {
-                needles.push(inner.as_bytes().to_vec());
-            }
-        }
-
-        // Percent-encoded form
-        let pct_upper = percent_encode_all_special(secret, true);
-        if pct_upper != secret {
-            needles.push(pct_upper.into_bytes());
-        }
-        let pct_lower = percent_encode_all_special(secret, false);
-        if pct_lower != secret {
-            needles.push(pct_lower.into_bytes());
-        }
-
-        // Base64 variants (catches Basic auth / base64 exfil / encoded echoes)
-        for encoded in [
-            STANDARD.encode(secret.as_bytes()),
-            STANDARD_NO_PAD.encode(secret.as_bytes()),
-            URL_SAFE.encode(secret.as_bytes()),
-            URL_SAFE_NO_PAD.encode(secret.as_bytes()),
-        ] {
-            if encoded.len() >= 6 {
-                needles.push(encoded.into_bytes());
+        if secret.contains('\n') {
+            for line in secret.lines() {
+                let line = line.trim();
+                if line.len() < 16 || line == secret || is_pem_boundary(line) {
+                    continue;
+                }
+                push_secret_variants(line, &mut needles);
             }
         }
     }
@@ -52,6 +32,44 @@ pub fn scrub_text(input: &[u8], secrets: &[&str], max_bytes: usize) -> String {
 
     let scrubbed = scrub_bytes(input, &needles, max_bytes);
     String::from_utf8_lossy(&scrubbed).into_owned()
+}
+
+fn push_secret_variants(secret: &str, needles: &mut Vec<Vec<u8>>) {
+    needles.push(secret.as_bytes().to_vec());
+
+    // JSON-escaped form (e.g. if secret contains quotes/backslashes/slashes)
+    if let Ok(json_quoted) = serde_json::to_string(secret) {
+        let inner = &json_quoted[1..json_quoted.len() - 1];
+        if inner != secret {
+            needles.push(inner.as_bytes().to_vec());
+        }
+    }
+
+    // Percent-encoded form
+    let pct_upper = percent_encode_all_special(secret, true);
+    if pct_upper != secret {
+        needles.push(pct_upper.into_bytes());
+    }
+    let pct_lower = percent_encode_all_special(secret, false);
+    if pct_lower != secret {
+        needles.push(pct_lower.into_bytes());
+    }
+
+    // Base64 variants (catches Basic auth / base64 exfil / encoded echoes)
+    for encoded in [
+        STANDARD.encode(secret.as_bytes()),
+        STANDARD_NO_PAD.encode(secret.as_bytes()),
+        URL_SAFE.encode(secret.as_bytes()),
+        URL_SAFE_NO_PAD.encode(secret.as_bytes()),
+    ] {
+        if encoded.len() >= 6 {
+            needles.push(encoded.into_bytes());
+        }
+    }
+}
+
+fn is_pem_boundary(line: &str) -> bool {
+    line.starts_with("-----BEGIN ") || line.starts_with("-----END ")
 }
 
 fn scrub_bytes(input: &[u8], needles: &[Vec<u8>], max_bytes: usize) -> Vec<u8> {
@@ -138,5 +156,45 @@ mod tests {
         let body = format!("echoed: {header}");
         let out = scrub_text(body.as_bytes(), &[secret, &header], 4096);
         assert_eq!(out, "echoed: [REDACTED]");
+    }
+
+    const SSH_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACDummyKeyBodyLineThatIsLongEnough1234567890abcdef
+-----END OPENSSH PRIVATE KEY-----
+";
+
+    #[test]
+    fn scrubs_individual_multiline_key_body_lines() {
+        let body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW";
+        let out = scrub_text(format!("leak: {body}").as_bytes(), &[SSH_KEY], 4096);
+        assert_eq!(out, "leak: [REDACTED]");
+    }
+
+    #[test]
+    fn scrubs_base64_and_percent_encodings_of_key_lines() {
+        let body = "QyNTUxOQAAACDummyKeyBodyLineThatIsLongEnough1234567890abcdef";
+        let b64 = STANDARD.encode(body.as_bytes());
+        let pct = percent_encode_all_special(body, true);
+        let text = format!("b64={b64} pct={pct}");
+        let out = scrub_text(text.as_bytes(), &[SSH_KEY], 8192);
+        assert!(!out.contains(&b64));
+        assert!(!out.contains(&pct));
+        assert!(out.contains("b64=[REDACTED]"));
+        assert!(out.contains("pct=[REDACTED]"));
+    }
+
+    #[test]
+    fn keeps_pem_boundaries_readable_when_body_is_absent() {
+        let text = "-----BEGIN OPENSSH PRIVATE KEY-----\n-----END OPENSSH PRIVATE KEY-----";
+        let out = scrub_text(text.as_bytes(), &[SSH_KEY], 4096);
+        assert_eq!(out, text);
+    }
+
+    #[test]
+    fn multiline_secret_still_scrubs_the_full_block() {
+        let out = scrub_text(format!("dump:\n{SSH_KEY}").as_bytes(), &[SSH_KEY], 8192);
+        assert!(!out.contains("b3BlbnNzaC1rZXktdjEAAAAA"));
+        assert_eq!(out, "dump:\n[REDACTED]");
     }
 }

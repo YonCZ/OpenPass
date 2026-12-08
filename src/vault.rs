@@ -39,6 +39,29 @@ fn deserialize_zeroizing<'de, D: Deserializer<'de>>(
     Ok(Zeroizing::new(raw))
 }
 
+/// SSH target and policy for `openpass_ssh` remote command execution.
+/// The private key itself lives in the credential secret, never here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SshConfig {
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub user: String,
+    /// Optional path to a known_hosts file used for host key verification.
+    #[serde(default)]
+    pub known_hosts: Option<String>,
+    /// Optional pinned known_hosts line, e.g. `185.32.162.110 ssh-ed25519 AAAA...`.
+    #[serde(default)]
+    pub host_key: Option<String>,
+    /// Optional command-prefix allowlist; empty allows any remote command.
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
 /// Full credential record stored inside the encrypted vault.
 /// Never returned directly to MCP clients or CLI stdout.
 #[derive(Clone, Serialize, Deserialize)]
@@ -63,6 +86,8 @@ pub struct CredentialEntry {
     pub extra_env: BTreeMap<String, String>,
     #[serde(default)]
     pub allowed_clis: Vec<String>,
+    #[serde(default)]
+    pub ssh: Option<SshConfig>,
     #[serde(
         serialize_with = "serialize_zeroizing",
         deserialize_with = "deserialize_zeroizing"
@@ -84,6 +109,7 @@ impl std::fmt::Debug for CredentialEntry {
             .field("origins", &self.origins)
             .field("env_var", &self.env_var)
             .field("allowed_clis", &self.allowed_clis)
+            .field("ssh", &self.ssh)
             .field("secret", &"<redacted>")
             .finish()
     }
@@ -104,6 +130,8 @@ pub struct CredentialSummary {
     pub env_var: Option<String>,
     pub extra_env: BTreeMap<String, String>,
     pub allowed_clis: Vec<String>,
+    #[serde(default)]
+    pub ssh: Option<SshConfig>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -122,6 +150,7 @@ impl From<&CredentialEntry> for CredentialSummary {
             env_var: entry.env_var.clone(),
             extra_env: entry.extra_env.clone(),
             allowed_clis: entry.allowed_clis.clone(),
+            ssh: entry.ssh.clone(),
             created_at: entry.created_at,
             updated_at: entry.updated_at,
         }
@@ -142,6 +171,7 @@ pub struct SaveCredentialInput {
     pub env_var: Option<String>,
     pub extra_env: BTreeMap<String, String>,
     pub allowed_clis: Option<Vec<String>>,
+    pub ssh: Option<SshConfig>,
     pub secret: Zeroizing<String>,
     pub overwrite: bool,
 }
@@ -156,6 +186,7 @@ pub struct UpdateCredentialInput {
     pub username: Option<String>,
     pub tags: Option<Vec<String>>,
     pub extra_env: Option<BTreeMap<String, String>>,
+    pub ssh: Option<SshConfig>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -515,6 +546,7 @@ impl VaultManager {
 
     /// Saves or updates a credential. Always requires owner authentication (Touch ID / password).
     pub fn save_credential(&self, input: SaveCredentialInput) -> Result<CredentialSummary> {
+        let mut input = input;
         let name = validate_credential_name(&input.name)?;
         let description = input.description.trim().to_string();
         if description.is_empty() || description.len() > 512 {
@@ -527,15 +559,6 @@ impl VaultManager {
                 "secret must be 1 byte to 256 KiB".into(),
             ));
         }
-        if input
-            .secret
-            .bytes()
-            .any(|b| b == 0 || b == b'\r' || b == b'\n')
-        {
-            return Err(OpenPassError::InvalidArgument(
-                "secret must be a single line with no NUL or newline characters".into(),
-            ));
-        }
 
         // Apply preset defaults if provided
         let preset_spec = match input.preset.as_deref() {
@@ -545,6 +568,26 @@ impl VaultManager {
                 ))
             })?),
             _ => None,
+        };
+
+        let is_ssh = input.ssh.is_some() || preset_spec.as_ref().is_some_and(|p| p.id == "ssh");
+        let secret = if is_ssh {
+            normalize_ssh_private_key(&input.secret)?
+        } else {
+            if input
+                .secret
+                .bytes()
+                .any(|b| b == 0 || b == b'\r' || b == b'\n')
+            {
+                return Err(OpenPassError::InvalidArgument(
+                    "secret must be a single line with no NUL or newline characters".into(),
+                ));
+            }
+            std::mem::take(&mut input.secret)
+        };
+        let ssh = match input.ssh.take() {
+            Some(cfg) => Some(validate_ssh_config(&cfg)?),
+            None => None,
         };
 
         let raw_origins = if !input.origins.is_empty() {
@@ -654,7 +697,9 @@ impl VaultManager {
         };
 
         // Build clear Touch ID reason showing exact name + targets so rogue edits can't hide
-        let target_desc = if !origins.is_empty() {
+        let target_desc = if let Some(ref s) = ssh {
+            format!("ssh: {}@{}:{}", s.user, s.host, s.port)
+        } else if !origins.is_empty() {
             origins.join(", ")
         } else if !allowed_clis.is_empty() {
             format!("CLI: {}", allowed_clis.join(", "))
@@ -691,7 +736,8 @@ impl VaultManager {
             env_var,
             extra_env,
             allowed_clis,
-            secret: input.secret,
+            ssh,
+            secret,
             created_at,
             updated_at: now,
         };
@@ -710,12 +756,18 @@ impl VaultManager {
             && input.username.is_none()
             && input.tags.is_none()
             && input.extra_env.is_none()
+            && input.ssh.is_none()
         {
             return Err(OpenPassError::InvalidArgument(
-                "provide at least one field to update (new_name, description, username, tags, or extra_env)"
+                "provide at least one field to update (new_name, description, username, tags, extra_env, or ssh)"
                     .into(),
             ));
         }
+
+        let new_ssh = match input.ssh {
+            Some(ref cfg) => Some(validate_ssh_config(cfg)?),
+            None => None,
+        };
 
         let target_name = match input.new_name {
             Some(ref n) => Some(validate_credential_name(n)?),
@@ -800,7 +852,19 @@ impl VaultManager {
 
         let reason = if is_rename {
             let new_n = target_name.as_deref().unwrap_or(&old_name);
-            format!("rename credential '{old_name}' to '{new_n}' in OpenPass")
+            if let Some(ref s) = new_ssh {
+                format!(
+                    "rename credential '{old_name}' to '{new_n}' (ssh: {}@{}:{}) in OpenPass",
+                    s.user, s.host, s.port
+                )
+            } else {
+                format!("rename credential '{old_name}' to '{new_n}' in OpenPass")
+            }
+        } else if let Some(ref s) = new_ssh {
+            format!(
+                "update SSH target ({}@{}:{}) for credential '{old_name}' in OpenPass",
+                s.user, s.host, s.port
+            )
         } else {
             format!("update metadata for credential '{old_name}' in OpenPass")
         };
@@ -825,6 +889,9 @@ impl VaultManager {
         }
         if let Some(extra) = new_extra_env {
             entry.extra_env = extra;
+        }
+        if let Some(ssh) = new_ssh {
+            entry.ssh = Some(ssh);
         }
         entry.updated_at = now_epoch();
 
@@ -914,6 +981,170 @@ impl VaultManager {
             .map_err(|e| OpenPassError::Storage(format!("backup read failed: {e}")))?;
         write_file_atomic_0600(&dir.join("vault.enc.bak.1"), &bytes)
     }
+}
+
+/// Normalizes and validates an SSH private key secret for storage.
+/// Accepts CRLF input, requires PEM framing, strips surrounding whitespace,
+/// and guarantees exactly one trailing newline.
+fn normalize_ssh_private_key(raw: &str) -> Result<Zeroizing<String>> {
+    let normalized = raw.replace("\r\n", "\n");
+    if normalized
+        .bytes()
+        .any(|b| b == 0 || (b < 0x20 && b != b'\n') || b == 0x7f)
+    {
+        return Err(OpenPassError::InvalidArgument(
+            "SSH private key must not contain NUL or control characters other than newlines".into(),
+        ));
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err(OpenPassError::InvalidArgument(
+            "SSH private key must not be empty".into(),
+        ));
+    }
+    if trimmed.lines().count() < 3 {
+        return Err(OpenPassError::InvalidArgument(
+            "SSH private key must be a PEM block with a header, body, and footer".into(),
+        ));
+    }
+    let header = trimmed.lines().next().unwrap_or("");
+    let footer = trimmed.lines().last().unwrap_or("");
+    let Some(expected_footer) = pem_private_key_footer(header) else {
+        return Err(OpenPassError::InvalidArgument(
+            "SSH private key must start with a PEM header such as '-----BEGIN OPENSSH PRIVATE KEY-----'"
+                .into(),
+        ));
+    };
+    if footer != expected_footer {
+        return Err(OpenPassError::InvalidArgument(format!(
+            "SSH private key footer must be '{expected_footer}'"
+        )));
+    }
+    if header == footer {
+        return Err(OpenPassError::InvalidArgument(
+            "SSH private key must contain a body between its PEM header and footer".into(),
+        ));
+    }
+    let mut out = trimmed.to_string();
+    out.push('\n');
+    Ok(Zeroizing::new(out))
+}
+
+fn pem_private_key_footer(header: &str) -> Option<String> {
+    if header == "-----BEGIN PRIVATE KEY-----" {
+        return Some("-----END PRIVATE KEY-----".to_string());
+    }
+    let rest = header.strip_prefix("-----BEGIN ")?;
+    let label = rest.strip_suffix(" PRIVATE KEY-----")?;
+    if label.is_empty() || label.contains("-----") {
+        return None;
+    }
+    Some(format!("-----END {label} PRIVATE KEY-----"))
+}
+
+/// Validates and normalizes a stored SSH target/policy block.
+pub fn validate_ssh_config(cfg: &SshConfig) -> Result<SshConfig> {
+    let host = normalize_ssh_host(&cfg.host)?;
+    let user = normalize_ssh_user(&cfg.user)?;
+    if cfg.port == 0 {
+        return Err(OpenPassError::InvalidArgument(
+            "ssh port must be between 1 and 65535".into(),
+        ));
+    }
+    let known_hosts = validate_opt_ssh_line(cfg.known_hosts.as_deref(), "known_hosts")?;
+    let host_key = validate_opt_ssh_line(cfg.host_key.as_deref(), "host_key")?;
+    let mut allowed_commands = Vec::new();
+    for cmd in &cfg.allowed_commands {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 8192
+            || trimmed.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(OpenPassError::InvalidArgument(
+                "ssh allowed_commands entries must be non-empty single-line prefixes up to 8192 chars"
+                    .into(),
+            ));
+        }
+        if !allowed_commands.iter().any(|c| c == trimmed) {
+            allowed_commands.push(trimmed.to_string());
+        }
+    }
+    Ok(SshConfig {
+        host,
+        port: cfg.port,
+        user,
+        known_hosts,
+        host_key,
+        allowed_commands,
+    })
+}
+
+fn validate_opt_ssh_line(raw: Option<&str>, field: &str) -> Result<Option<String>> {
+    match raw {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 4096
+                || trimmed.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(OpenPassError::InvalidArgument(format!(
+                    "ssh {field} must be a non-empty single line up to 4096 chars"
+                )));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        None => Ok(None),
+    }
+}
+
+fn normalize_ssh_host(raw: &str) -> Result<String> {
+    let mut trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(OpenPassError::InvalidArgument(
+            "ssh host must be 1-253 characters".into(),
+        ));
+    }
+    if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        let inner = trimmed
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .filter(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
+            .ok_or_else(|| {
+                OpenPassError::InvalidArgument(
+                    "bracketed ssh host must be a valid IPv6 address".into(),
+                )
+            })?;
+        trimmed = inner;
+    }
+    let is_ipv6 = trimmed.parse::<std::net::Ipv6Addr>().is_ok();
+    if trimmed.starts_with('-')
+        || (!is_ipv6
+            && !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+    {
+        return Err(OpenPassError::InvalidArgument(
+            "ssh host must be a valid hostname, IPv4, or IPv6 address".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_ssh_user(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | ':' | '\\'))
+    {
+        return Err(OpenPassError::InvalidArgument(
+            "ssh user must be 1-64 chars with no whitespace, control chars, leading '-', '/', '@', ':', or '\\'"
+                .into(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {

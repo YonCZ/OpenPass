@@ -2,19 +2,19 @@
 
 OpenPass is a local credential vault for coding agents. You save API tokens and passwords once, encrypted on your Mac. Your agent uses tokens to call APIs and CLIs at full access without ever seeing the value, and can show a saved password on your screen without receiving it.
 
-It runs as one Rust binary with two jobs. `openpass` manages the vault from the terminal. `openpass mcp` exposes the vault to an agent over the Model Context Protocol, so the agent can list what is available, make HTTPS requests, and run allowlisted CLIs on your behalf.
+It runs as one Rust binary with two jobs. `openpass` manages the vault from the terminal. `openpass mcp` exposes the vault to an agent over the Model Context Protocol, so the agent can list what is available, make HTTPS requests, run allowlisted CLIs, and run SSH commands with a stored private key on your behalf.
 
 ## Quick start
 
-Download `openpass-v1.0.0-aarch64-apple-darwin.tar.gz` from [Releases](../../releases/latest), then:
+Download `openpass-v1.1.0-aarch64-apple-darwin.tar.gz` from [Releases](../../releases/latest), then:
 
 ```sh
-tar -xzf openpass-v1.0.0-aarch64-apple-darwin.tar.gz
+tar -xzf openpass-v1.1.0-aarch64-apple-darwin.tar.gz
 install -m 755 openpass ~/.local/bin/openpass
 openpass init
 ```
 
-Add a stdio MCP server in your agent with command `openpass` and argument `mcp`. The agent can then save tokens with `openpass_save_from_file` and use them with `openpass_http` or `openpass_run`.
+Add a stdio MCP server in your agent with command `openpass` and argument `mcp`. The agent can then save tokens with `openpass_save_from_file` and use them with `openpass_http`, `openpass_run`, or `openpass_ssh`.
 
 The release binary is built for Apple Silicon and is not notarized. If macOS blocks the first run, clear the quarantine flag:
 
@@ -30,7 +30,7 @@ On an Intel Mac, build from source with the steps below.
 - **Encrypted at rest.** The vault file is sealed with ChaCha20-Poly1305. Its master key sits in the macOS Keychain and never leaves it.
 - **Local only.** A background daemon listens on a private Unix socket inside the vault directory. Nothing is exposed over the network.
 - **Touch ID for changes and reveals.** Saving, editing, deleting, exporting, importing, or revealing a password triggers Touch ID or your macOS password. Using a saved credential needs no prompt, so an agent can work while you are away from the keyboard.
-- **Secrets stay inside.** Agents pass a credential name; OpenPass injects the real value into the request or the child process environment and scrubs it from every response, log, and error.
+- **Secrets stay inside.** Agents pass a credential name; OpenPass injects the real value into the request or the child process environment and scrubs it from every response, log, and error. An SSH private key exists on disk only as a private temp file while a remote command runs, then OpenPass overwrites it and deletes the file.
 - **Auto-start.** `openpass mcp` starts the daemon if it is down, so a fresh agent session never fails on a cold machine.
 
 ## Build and install
@@ -60,7 +60,7 @@ Add a stdio MCP server named `openpass`:
 - Command: `openpass`
 - Arguments: `mcp`
 
-The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openpass_run`, `openpass_save_from_file`, `openpass_update`, `openpass_reveal`, and `openpass_delete`.
+The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openpass_run`, `openpass_ssh`, `openpass_save_from_file`, `openpass_update`, `openpass_reveal`, and `openpass_delete`.
 
 ## CLI
 
@@ -72,6 +72,7 @@ The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openp
 | `openpass list [--tag <tag>] [--query <text>]` | List credential metadata. Never prints secrets. |
 | `openpass presets` | Show built-in service presets. |
 | `openpass add <name> -d <description> [options]` | Add or update a credential. Prompts for the secret with echo off. |
+| `openpass ssh <credential> <command> [--timeout <secs>]` | Run a remote command with a saved SSH private key. |
 | `openpass update <name> [--new-name <name>] [-d <text>] [-u <email>] [--tag <tag>]` | Rename a credential or edit its non-secret metadata without re-entering the secret. |
 | `openpass reveal <name>` | Show a saved password to you in a native macOS window. |
 | `openpass delete <name>` | Delete a credential. |
@@ -91,6 +92,13 @@ The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openp
 | `--env-var <name>` | Env var used when running a CLI. |
 | `--cli <binary>` | Allowlisted CLI for this credential. Repeatable. |
 | `--extra-env KEY=VALUE` | Non-secret companion value, such as an account ID. Repeatable. |
+| `--secret-file <path>` | Read the secret or SSH private key from a file. The file is never modified or deleted. |
+| `--ssh-host <host>` | SSH host for `openpass_ssh`. Switches to the `ssh` preset. |
+| `--ssh-user <user>` | SSH username. Required with `--ssh-host`. |
+| `--ssh-port <port>` | SSH port. Defaults to 22. |
+| `--ssh-known-hosts <path>` | known_hosts file used to verify the host key. |
+| `--ssh-host-key <line>` | Pinned known_hosts line for the host. |
+| `--ssh-allowed-cmd <prefix>` | Allowed remote command prefix. Repeatable. Empty allows any command. |
 
 ```sh
 openpass add cloudflare-personal \
@@ -108,9 +116,33 @@ openpass add google-personal \
   --url https://accounts.google.com
 ```
 
-With no origins and no allowed CLIs, an agent cannot use that entry through `openpass_http` or `openpass_run`. It can still find it and show it on your screen.
+With no origins and no allowed CLIs, an agent cannot use that entry through `openpass_http`, `openpass_run`, or `openpass_ssh`. It can still find it and show it on your screen.
 
-`add` reads the secret from `/dev/tty` and refuses piped input, so a token cannot land in shell history by accident.
+`add` reads the secret from `/dev/tty` by default and refuses piped input, so a token cannot land in shell history by accident. Use `--secret-file` for a secret or private key that already lives in a file.
+
+## SSH commands
+
+Store a private key once, then let the agent run commands on that server:
+
+```sh
+openpass add vps-deploy \
+  -d "Deploy user on the Hetzner VPS" \
+  --ssh-host 185.32.162.110 \
+  --ssh-user deploy \
+  --ssh-port 22 \
+  --ssh-host-key "185.32.162.110 ssh-ed25519 AAAAC3Nza..." \
+  --ssh-allowed-cmd uptime \
+  --ssh-allowed-cmd "docker ps" \
+  --secret-file ~/.ssh/id_ed25519
+```
+
+`--secret-file` reads `~/.ssh/id_ed25519` without changing or deleting it. `add` requires the flag for a key add because the terminal prompt reads a single line and a PEM key has several.
+
+The agent calls `openpass_ssh({"credential": "vps-deploy", "command": "uptime"})`. From the terminal, run `openpass ssh vps-deploy uptime`.
+
+OpenPass writes the key to a private temp directory (mode 0700, key file 0600), runs one command, then overwrites the key, unlinks every temp file, and removes the directory. Host key checking is always strict. Pin one known_hosts line with `--ssh-host-key`, or pass your own file with `--ssh-known-hosts`, or add the host to `~/.ssh/known_hosts` first. Without a matching host key the call fails with `host_key_mismatch`.
+
+`ssh`, `scp`, and `rsync` stay blocked in `openpass_run`. Remote commands go through `openpass_ssh` only.
 
 ## Showing a password
 
@@ -129,7 +161,7 @@ The password is never returned to the agent. No agent, log, or transcript sees i
 
 ## Presets
 
-A preset fills in the allowed origin, the auth header, the env var name, and the allowlisted CLIs. Every value can be overridden. `supabase-project` and `custom` need an explicit `--origin` or `origins` argument.
+A preset fills in the allowed origin, the auth header, the env var name, and the allowlisted CLIs. Every value can be overridden. `supabase-project` and `custom` need an explicit `--origin` or `origins` argument. The `ssh` preset stores a private key for `openpass_ssh` and sets no origin, header, env var, or CLI.
 
 | Preset | Covers | Origin | Env var | CLI |
 | --- | --- | --- | --- | --- |
@@ -144,11 +176,12 @@ A preset fills in the allowed origin, the auth header, the env var name, and the
 | `linear` | GraphQL API | `https://api.linear.app` | `LINEAR_API_KEY` | none |
 | `resend` | Email API | `https://api.resend.com` | `RESEND_API_KEY` | none |
 | `fly` | Machines API | `https://api.machines.dev` | `FLY_API_TOKEN` | `flyctl`, `fly` |
+| `ssh` | Private key for `openpass_ssh` | none | none | none |
 | `custom` | Any HTTPS API or CLI | required | none | optional |
 
 ## Using it from T3 Code
 
-When a task needs a credential, the agent calls `openpass_list` first. If the credential is there, it calls `openpass_http` or `openpass_run` with the name and gets on with the work.
+When a task needs a credential, the agent calls `openpass_list` first. If the credential is there, it calls `openpass_http`, `openpass_run`, or `openpass_ssh` with the name and gets on with the work.
 
 If it is missing, or you ask the agent to save a token, the agent offers two choices:
 

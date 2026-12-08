@@ -143,6 +143,16 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
             origin_hint: None,
         },
         ServicePreset {
+            id: "ssh".into(),
+            label: "SSH Private Key".into(),
+            description: "SSH private key for remote command execution with `openpass_ssh` (save an ssh object with host and user; optional known_hosts, pinned host_key, and allowed_commands). Not usable with `openpass_run`.".into(),
+            origins: vec![],
+            headers: BTreeMap::new(),
+            env_var: None,
+            allowed_clis: vec![],
+            origin_hint: None,
+        },
+        ServicePreset {
             id: "custom".into(),
             label: "Custom HTTPS / CLI Service".into(),
             description: "Any custom HTTPS API origin, auth header template, and optional allowlisted CLI".into(),

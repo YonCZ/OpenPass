@@ -3,7 +3,8 @@ use std::io::{BufRead, Write};
 use serde_json::{Value, json};
 
 use crate::broker::{
-    Broker, CliProxyRequest, HttpProxyRequest, SaveFromFilesRequest, UpdateCredentialRequest,
+    Broker, CliProxyRequest, HttpProxyRequest, SaveFromFilesRequest, SshExecRequest,
+    UpdateCredentialRequest,
 };
 use crate::daemon::{DaemonClient, RpcRequest, RpcResponse};
 
@@ -12,7 +13,7 @@ OpenPass is the user's local encrypted credential vault and API/CLI proxy. \
 Agents NEVER see raw secrets — OpenPass injects them internally and scrubs all outputs.\n\
 Workflow:\n\
 1. Always call `openpass_list` first when a task needs external credentials or when the user asks to find/show one of their own passwords.\n\
-2. Use `openpass_http` for HTTPS API calls and `openpass_run` for allowlisted CLIs (wrangler, supabase, gh, etc.) using the credential name.\n\
+2. Use `openpass_http` for HTTPS API calls, `openpass_run` for allowlisted CLIs (wrangler, supabase, gh, etc.), and `openpass_ssh` for commands on a VPS or server with a saved SSH private key. Only `openpass_ssh` can run `ssh`; `openpass_run` always blocks ssh, scp, and rsync.\n\
 3. If the user asks to find or see one of their passwords (e.g. 'find my Google password'):\n\
    - Call `openpass_list` with a `query`.\n\
    - If multiple entries match, list the options (name, description, username) and ask the user which one to show.\n\
@@ -67,7 +68,7 @@ impl McpBackend for Broker {
                     message: e.to_string(),
                 },
             },
-            RpcRequest::SaveFromFiles(input) => match self.save_from_files(input) {
+            RpcRequest::SaveFromFiles(input) => match self.save_from_files(*input) {
                 Ok(s) => RpcResponse::Saved(s),
                 Err(crate::error::OpenPassError::AlreadyExists(msg)) => RpcResponse::Error {
                     code: "already_exists".into(),
@@ -118,6 +119,25 @@ impl McpBackend for Broker {
                 Ok(r) => RpcResponse::Cli(r),
                 Err(e) => RpcResponse::Error {
                     code: "cli_failed".into(),
+                    message: e.to_string(),
+                },
+            },
+            RpcRequest::Ssh(input) => match self.ssh_exec(input) {
+                Ok(r) => RpcResponse::Ssh(r),
+                Err(crate::error::OpenPassError::SshNotAllowed(msg)) => RpcResponse::Error {
+                    code: "ssh_not_allowed".into(),
+                    message: msg,
+                },
+                Err(crate::error::OpenPassError::HostKeyMismatch(msg)) => RpcResponse::Error {
+                    code: "host_key_mismatch".into(),
+                    message: msg,
+                },
+                Err(crate::error::OpenPassError::NotFound(msg)) => RpcResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("credential not found: {msg}"),
+                },
+                Err(e) => RpcResponse::Error {
+                    code: "ssh_failed".into(),
                     message: e.to_string(),
                 },
             },
@@ -313,9 +333,32 @@ impl<B: McpBackend> McpServer<B> {
                 },
                 Err(e) => tool_err(id, "invalid_params", &format!("invalid arguments: {e}")),
             },
+            "openpass_ssh" => match serde_json::from_value::<SshExecRequest>(args) {
+                Ok(req) => match self.backend.call(RpcRequest::Ssh(req)) {
+                    RpcResponse::Ssh(out) => {
+                        let structured = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                        let mut text = format!("exit_code: {}", out.exit_code);
+                        if out.timed_out {
+                            text.push_str(" (TIMED OUT)");
+                        }
+                        if !out.stdout.is_empty() {
+                            text.push_str("\n--- stdout ---\n");
+                            text.push_str(&out.stdout);
+                        }
+                        if !out.stderr.is_empty() {
+                            text.push_str("\n--- stderr ---\n");
+                            text.push_str(&out.stderr);
+                        }
+                        tool_ok(id, text, structured)
+                    }
+                    RpcResponse::Error { code, message } => tool_err(id, &code, &message),
+                    _ => tool_err(id, "internal_error", "unexpected daemon reply"),
+                },
+                Err(e) => tool_err(id, "invalid_params", &format!("invalid arguments: {e}")),
+            },
             "openpass_save_from_file" => {
                 match serde_json::from_value::<SaveFromFilesRequest>(args) {
-                    Ok(req) => match self.backend.call(RpcRequest::SaveFromFiles(req)) {
+                    Ok(req) => match self.backend.call(RpcRequest::SaveFromFiles(Box::new(req))) {
                         RpcResponse::Saved(summary) => {
                             let structured = json!({ "saved": true, "credential": summary });
                             let text =
@@ -434,7 +477,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "openpass_presets",
-            "description": "List built-in service presets (cloudflare, supabase-project, supabase-account, github, vercel, stripe, openai, anthropic, linear, resend, fly, custom) and their default HTTPS origins, auth headers, env vars, and allowlisted CLIs.",
+            "description": "List built-in service presets (cloudflare, supabase-project, supabase-account, github, vercel, stripe, openai, anthropic, linear, resend, fly, ssh, custom) and their default HTTPS origins, auth headers, env vars, and allowlisted CLIs. The 'ssh' preset stores a private key for openpass_ssh (not openpass_run).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -498,6 +541,20 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "openpass_ssh",
+            "description": "Run a command on a remote host (VPS, server) over SSH using a private key stored in the OpenPass vault. The key is written to a private temp file for the duration of the command, then wiped and deleted. Host key verification is always strict: configure known_hosts on the credential or set host_key. Requires a credential saved with an `ssh` config (host, user, optional known_hosts/host_key/allowed_commands). ssh, scp, and rsync remain blocked in openpass_run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "credential": { "type": "string", "description": "Saved credential name from openpass_list that has an ssh config." },
+                    "command": { "type": "string", "description": "Remote shell command, e.g. 'uptime' or 'docker ps'. Must match one of allowed_commands when that allowlist is set." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 }
+                },
+                "required": ["credential", "command"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "openpass_save_from_file",
             "description": "Save a new credential (or replace an existing one) in the encrypted OpenPass vault from temporary file(s) produced by T3 `request_secret(delivery: \"file\")`. Refuses to overwrite an existing credential unless `overwrite: true` is passed — ALWAYS ask the user an explicit Yes/No confirmation question before replacing an existing entry. Prompts the user with Touch ID / macOS password, encrypts the secret, and immediately deletes all temporary files.",
             "inputSchema": {
@@ -537,6 +594,7 @@ fn tool_definitions() -> Value {
                         "items": { "type": "string" },
                         "description": "Optional allowlisted CLI binaries for openpass_run (overrides preset default)."
                     },
+                    "ssh": ssh_config_schema("Optional SSH config for openpass_ssh (host and user required). Secret becomes the PEM private key."),
                     "overwrite": {
                         "type": "boolean",
                         "default": false,
@@ -566,7 +624,8 @@ fn tool_definitions() -> Value {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
                         "description": "Optional replacement map of non-secret companion env vars (e.g. CLOUDFLARE_ACCOUNT_ID)."
-                    }
+                    },
+                    "ssh": ssh_config_schema("Optional replacement SSH config for openpass_ssh (host and user required).")
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -597,4 +656,25 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+}
+
+fn ssh_config_schema(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": description,
+        "properties": {
+            "host": { "type": "string", "description": "SSH host: hostname, IPv4, or IPv6 address." },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 22 },
+            "user": { "type": "string", "description": "SSH username." },
+            "known_hosts": { "type": "string", "description": "Optional path to a known_hosts file." },
+            "host_key": { "type": "string", "description": "Optional pinned known_hosts line." },
+            "allowed_commands": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional command-prefix allowlist for openpass_ssh."
+            }
+        },
+        "required": ["host", "user"],
+        "additionalProperties": false
+    })
 }

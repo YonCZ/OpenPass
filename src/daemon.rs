@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::broker::{
-    Broker, CliProxyRequest, HttpProxyRequest, SaveFromFilesRequest, StatusOutput,
+    Broker, CliProxyRequest, HttpProxyRequest, SaveFromFilesRequest, SshExecRequest, StatusOutput,
     UpdateCredentialRequest,
 };
 use crate::error::{OpenPassError, Result};
@@ -35,7 +35,7 @@ pub enum RpcRequest {
         tag: Option<String>,
         query: Option<String>,
     },
-    SaveFromFiles(SaveFromFilesRequest),
+    SaveFromFiles(Box<SaveFromFilesRequest>),
     Update(UpdateCredentialRequest),
     Delete {
         name: String,
@@ -45,6 +45,7 @@ pub enum RpcRequest {
     },
     Http(HttpProxyRequest),
     RunCli(CliProxyRequest),
+    Ssh(SshExecRequest),
     Shutdown,
 }
 
@@ -61,6 +62,7 @@ pub enum RpcResponse {
     Revealed(RevealOutput),
     Http(HttpResponseOutput),
     Cli(RunCliOutput),
+    Ssh(RunCliOutput),
     Stopping,
     Error { code: String, message: String },
 }
@@ -180,12 +182,15 @@ fn dispatch(req: RpcRequest, broker: &Broker, shutdown: &AtomicBool) -> RpcRespo
             broker.list(tag.as_deref(), query.as_deref()),
             RpcResponse::List,
         ),
-        RpcRequest::SaveFromFiles(input) => wrap(broker.save_from_files(input), RpcResponse::Saved),
+        RpcRequest::SaveFromFiles(input) => {
+            wrap(broker.save_from_files(*input), RpcResponse::Saved)
+        }
         RpcRequest::Update(input) => wrap(broker.update(input), RpcResponse::Updated),
         RpcRequest::Delete { name } => wrap(broker.delete(&name), |()| RpcResponse::Deleted),
         RpcRequest::Reveal { name } => wrap(broker.reveal(&name), RpcResponse::Revealed),
         RpcRequest::Http(input) => wrap(broker.http_request(input), RpcResponse::Http),
         RpcRequest::RunCli(input) => wrap(broker.run_cli(input), RpcResponse::Cli),
+        RpcRequest::Ssh(input) => wrap(broker.ssh_exec(input), RpcResponse::Ssh),
         RpcRequest::Shutdown => {
             shutdown.store(true, Ordering::Release);
             RpcResponse::Stopping
@@ -205,6 +210,8 @@ fn wrap<T>(res: Result<T>, ok: impl FnOnce(T) -> RpcResponse) -> RpcResponse {
                 OpenPassError::AuthUnavailable(_) => "auth_unavailable",
                 OpenPassError::OriginNotAllowed(_) => "origin_not_allowed",
                 OpenPassError::CliNotAllowed(_) => "cli_not_allowed",
+                OpenPassError::SshNotAllowed(_) => "ssh_not_allowed",
+                OpenPassError::HostKeyMismatch(_) => "host_key_mismatch",
                 OpenPassError::UnsafeSecretFile(_) => "unsafe_secret_file",
                 OpenPassError::CleanupFailed => "cleanup_failed",
                 OpenPassError::RedirectRefused(_) => "redirect_refused",

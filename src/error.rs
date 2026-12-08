@@ -38,6 +38,12 @@ pub enum OpenPassError {
     #[error("CLI binary not allowed for credential: {0}")]
     CliNotAllowed(String),
 
+    #[error("SSH execution not allowed for credential: {0}")]
+    SshNotAllowed(String),
+
+    #[error("SSH host key verification failed: {0}")]
+    HostKeyMismatch(String),
+
     #[error("HTTP request failed: {0}")]
     Http(String),
 

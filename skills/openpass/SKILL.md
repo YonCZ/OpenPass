@@ -1,6 +1,6 @@
 ---
 name: openpass
-description: Use the OpenPass MCP server whenever a task needs external service credentials or API keys (Cloudflare, Supabase, GitHub, Vercel, Stripe, Fly, OpenAI, Anthropic, Linear, Resend, any custom HTTPS API or CLI), when the user asks to save, store, or use a token or password, when the user asks to rename a credential or edit its metadata, or when the user asks to find or see one of their own passwords. Covers openpass_list, openpass_presets, openpass_http, openpass_run, openpass_save_from_file, openpass_update, openpass_reveal, and the request_secret save-vs-use-once flow.
+description: Use the OpenPass MCP server whenever a task needs external service credentials or API keys (Cloudflare, Supabase, GitHub, Vercel, Stripe, Fly, OpenAI, Anthropic, Linear, Resend, any custom HTTPS API or CLI), an SSH private key for a VPS or server, when the user asks to save, store, or use a token or password, when the user asks to rename a credential or edit its metadata, or when the user asks to find or see one of their own passwords. Covers openpass_list, openpass_presets, openpass_http, openpass_run, openpass_ssh, openpass_save_from_file, openpass_update, openpass_reveal, and the request_secret save-vs-use-once flow.
 ---
 
 # OpenPass
@@ -15,7 +15,8 @@ OpenPass is the user's local encrypted vault and secret proxy. You get full use 
 - Never print, echo, or log a secret, even when debugging.
 - Never include a "Sign-in page" or website URL field in a login `request_secret` card — only ask for Name, Description, Email/username, and Password.
 - Never overwrite or delete an existing credential without first asking the user a clear Yes/No confirmation question naming the exact entry (and email/username if present).
-- Use `openpass_http` for HTTPS and `openpass_run` for CLIs. Do not hand-roll requests or shells around a secret.
+- Use `openpass_http` for HTTPS, `openpass_run` for allowlisted CLIs, and `openpass_ssh` for remote commands with a saved SSH private key. Do not hand-roll requests or shells around a secret.
+- Never write a private key to a file yourself. `openpass_ssh` materializes it inside OpenPass for one command and deletes it afterwards.
 - Never try to read a password yourself. Use `openpass_reveal`, which puts it on the user's screen only.
 
 ## 1. Check what exists
@@ -70,7 +71,24 @@ openpass_run({
 - Shells and general-purpose interpreters are blocked from env injection, so `sh`, `bash`, `curl`, `cat`, `node`, and `python` cannot be used as `binary`.
 - Output is scrubbed. Report `exit_code` and quote stdout/stderr as needed.
 
-A login password has no origins and no allowed CLIs, so both calls fail for it. Use `openpass_reveal` instead.
+A login password has no origins and no allowed CLIs, so all three calls fail for it. Use `openpass_reveal` instead.
+
+### SSH commands
+
+```
+openpass_ssh({
+  "credential": "vps-deploy",
+  "command": "docker ps",
+  "timeout_secs": 30
+})
+```
+
+- The credential needs an `ssh` config: `host`, `user`, and optional `port`, `known_hosts`, `host_key`, and `allowed_commands`.
+- `command` is one remote shell command. When `allowed_commands` is set, the command must equal an entry or start with an entry followed by a space or tab.
+- `timeout_secs` is 1 to 300 and defaults to 30.
+- OpenPass writes the key to a private temp file, runs the command, then wipes and deletes it. Host key checking is strict.
+- On `host_key_mismatch`, stop and ask the user to verify the host key and add it to `~/.ssh/known_hosts`, or save `ssh.host_key` on the credential. Never suggest `StrictHostKeyChecking=no`.
+- `ssh`, `scp`, and `rsync` are blocked in `openpass_run`. Use `openpass_ssh` for remote work.
 
 ## 3. Find or show a password
 
@@ -135,6 +153,25 @@ openpass_save_from_file({
 - For `supabase-project` or `custom`, add `origins`, e.g. `["https://abcdefg.supabase.co"]`.
 - `username_file` carries the optional login metadata from the card. A plain `username` argument works the same way. A legacy `url` / `url_file` is still accepted for older entries.
 - Override with `headers`, `env_var`, `allowed_clis`, `tags`, or `extra_env` only when the preset does not fit.
+- For an SSH key, pass `"preset": "ssh"` with an `ssh` object:
+
+  ```
+  openpass_save_from_file({
+    "name_file": files.name,
+    "description_file": files.description,
+    "secret_file": files.secret,
+    "preset": "ssh",
+    "ssh": {
+      "host": "185.32.162.110",
+      "user": "deploy",
+      "port": 22,
+      "host_key": "185.32.162.110 ssh-ed25519 AAAAC3Nza...",
+      "allowed_commands": ["uptime", "docker ps"]
+    }
+  })
+  ```
+
+  The secret file must hold the private key in PEM format (`-----BEGIN ... PRIVATE KEY-----`). An `ssh` object is also accepted by `openpass_update` to point the credential at a new host without re-entering the key.
 - `extra_env` holds non-secret companions such as `CLOUDFLARE_ACCOUNT_ID` or `SUPABASE_URL`.
 - The user confirms with Touch ID. OpenPass encrypts the secret and deletes every temp file, including on failure.
 - **Overwrite protection:** `openpass_save_from_file` refuses to replace an existing credential with the same name unless `"overwrite": true` is passed. Before replacing an existing entry, ALWAYS ask the user a clear Yes/No question naming the exact entry (and email/username if present): *"An entry named `'X'` (`user@example.com`) already exists. Are you sure you want to replace its password with a new one? (Yes / No)"*. Only pass `"overwrite": true` after the user explicitly replies Yes (Touch ID will also display `REPLACE existing credential`).
@@ -233,9 +270,10 @@ openpass_update({
 })
 ```
 
-- `name` is the current exact name. Pass at least one of `new_name`, `description`, `username`, `tags`, or `extra_env`.
+- `name` is the current exact name. Pass at least one of `new_name`, `description`, `username`, `tags`, `extra_env`, or `ssh`.
 - `new_name` renames the entry and keeps its secret. It fails with `already_exists` rather than overwrite another entry.
 - `description`, `username`, `tags`, and `extra_env` replace the stored values. An empty `username` clears it. Empty `tags` fall back to `global`.
+- `ssh` replaces the stored SSH config (host and user required). The private key is untouched.
 - The secret, origins, headers, env var, and allowed CLIs are not editable here. To change those or the secret itself, save the credential again with `openpass_save_from_file`.
 - Use this to fix a typo in a name or update an email, description, or project tag. No secret file and no re-entry.
 

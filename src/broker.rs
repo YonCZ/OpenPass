@@ -13,7 +13,10 @@ use crate::presets::{ServicePreset, builtin_presets, find_preset, validate_heade
 use crate::reveal::{NativeMacOsRevealer, RevealOutput, SecretRevealer};
 use crate::runner::{RunCliInput, RunCliOutput, execute_credential_cli, execute_one_time_cli};
 use crate::secret_file::{read_and_delete_field_file, read_and_delete_secret_file};
-use crate::vault::{CredentialSummary, SaveCredentialInput, UpdateCredentialInput, VaultManager};
+use crate::ssh::{SshExecInput, execute_credential_ssh};
+use crate::vault::{
+    CredentialSummary, SaveCredentialInput, SshConfig, UpdateCredentialInput, VaultManager,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusOutput {
@@ -57,6 +60,8 @@ pub struct SaveFromFilesRequest {
     #[serde(default)]
     pub allowed_clis: Option<Vec<String>>,
     #[serde(default)]
+    pub ssh: Option<SshConfig>,
+    #[serde(default)]
     pub overwrite: bool,
 }
 
@@ -73,6 +78,8 @@ pub struct UpdateCredentialRequest {
     pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub extra_env: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub ssh: Option<SshConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +133,14 @@ pub struct CliProxyRequest {
     pub args: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshExecRequest {
+    pub credential: String,
+    pub command: String,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -227,6 +242,7 @@ impl Broker {
             env_var: req.env_var,
             extra_env: req.extra_env,
             allowed_clis: req.allowed_clis,
+            ssh: req.ssh,
             secret,
             overwrite: req.overwrite,
         };
@@ -264,6 +280,7 @@ impl Broker {
             username: req.username,
             tags: req.tags,
             extra_env: req.extra_env,
+            ssh: req.ssh,
         };
         let mgr = self
             .vault
@@ -349,6 +366,23 @@ impl Broker {
                 "specify either 'credential' or 'one_time_secret_file'".into(),
             )),
         }
+    }
+
+    /// Runs a remote command over SSH with the credential's private key.
+    /// The vault mutex is released before any network I/O.
+    pub fn ssh_exec(&self, req: SshExecRequest) -> Result<RunCliOutput> {
+        let (entry, all_secrets) = {
+            let mgr = self
+                .vault
+                .lock()
+                .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
+            mgr.get_with_all_secrets(&req.credential)?
+        };
+        let input = SshExecInput {
+            command: req.command,
+            timeout_secs: req.timeout_secs,
+        };
+        execute_credential_ssh(&entry, &input, &all_secrets)
     }
 
     pub fn run_cli(&self, req: CliProxyRequest) -> Result<RunCliOutput> {
