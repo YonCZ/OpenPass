@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <clipPath id="op-split-l"><rect x="-512" y="-512" width="760" height="1536" transform="rotate(32 256 256)"/></clipPath>
+    <clipPath id="op-split-r"><rect x="264" y="-512" width="760" height="1536" transform="rotate(32 256 256)"/></clipPath>
+  </defs>
+  <g clip-path="url(#op-split-l)"><circle cx="256" cy="256" r="178" fill="none" stroke="#F1EBDF" stroke-width="46"/></g>
+  <g clip-path="url(#op-split-r)"><circle cx="256" cy="256" r="178" fill="none" stroke="#E0AC48" stroke-width="46"/></g>
+  <g clip-path="url(#op-split-l)">
+    <circle cx="256" cy="220" r="56" fill="#F1EBDF"/>
+    <path d="M228 256 L284 256 L301 348 Q303 360 291 360 L221 360 Q209 360 211 348 Z" fill="#F1EBDF"/>
+  </g>
+  <g clip-path="url(#op-split-r)">
+    <circle cx="256" cy="220" r="56" fill="#E0AC48"/>
+    <path d="M228 256 L284 256 L301 348 Q303 360 291 360 L221 360 Q209 360 211 348 Z" fill="#E0AC48"/>
+  </g>
+</svg>
