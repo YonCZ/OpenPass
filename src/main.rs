@@ -73,6 +73,12 @@ enum Commands {
         /// Auth query parameter template KEY=TEMPLATE (repeatable, e.g. key={{secret}})
         #[arg(long = "query-param")]
         query_params: Vec<String>,
+        #[arg(
+            long = "render-target",
+            value_name = "USER@HOST:PORT",
+            help = "Allow this deployment secret in SSH uploads to this target (repeatable)"
+        )]
+        render_targets: Vec<String>,
         /// Project/scope tag (repeatable; defaults to 'global')
         #[arg(long = "tag")]
         tags: Vec<String>,
@@ -158,6 +164,8 @@ enum Commands {
         remote_path: String,
         /// Local destination file path
         local_path: String,
+        #[arg(long, help = "Atomically replace an existing regular file")]
+        overwrite: bool,
         /// Read as root using the credential's saved sudo password
         #[arg(long)]
         sudo: bool,
@@ -174,6 +182,18 @@ enum Commands {
         /// New credential name
         #[arg(long)]
         new_name: Option<String>,
+        #[arg(
+            long = "render-target",
+            value_name = "USER@HOST:PORT",
+            help = "Replace the allowed SSH upload destinations for this secret (repeatable)"
+        )]
+        render_targets: Vec<String>,
+        #[arg(
+            long,
+            conflicts_with = "render_targets",
+            help = "Disable SSH rendering of this secret"
+        )]
+        clear_render_targets: bool,
         /// Updated description
         #[arg(short, long)]
         description: Option<String>,
@@ -221,10 +241,23 @@ fn main() -> ExitCode {
 
     match run(cli.command, home_dir) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(openpass::error::OpenPassError::RemoteExit(code)) => ExitCode::from(code),
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn ssh_status(code: i32, timed_out: bool) -> openpass::error::Result<()> {
+    if timed_out {
+        Err(openpass::error::OpenPassError::RemoteExit(124))
+    } else if code != 0 {
+        Err(openpass::error::OpenPassError::RemoteExit(
+            u8::try_from(code).unwrap_or(1),
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -301,6 +334,9 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                             if let Some(ref u) = item.url {
                                 println!("    url: {u}");
                             }
+                            if !item.render_targets.is_empty() {
+                                println!("    render_targets: {}", item.render_targets.join(", "));
+                            }
                             if !item.origins.is_empty() {
                                 println!("    origins: {}", item.origins.join(", "));
                             }
@@ -368,7 +404,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                     if !out.stderr.is_empty() {
                         println!("--- stderr ---\n{}", out.stderr.trim_end_matches('\n'));
                     }
-                    Ok(())
+                    ssh_status(out.exit_code, out.timed_out)
                 }
                 RpcResponse::Error { code, message } => Err(
                     openpass::error::OpenPassError::Daemon(format!("{code}: {message}")),
@@ -407,7 +443,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                     if !out.stderr.is_empty() {
                         println!("--- stderr ---\n{}", out.stderr.trim_end_matches('\n'));
                     }
-                    Ok(())
+                    ssh_status(out.exit_code, out.timed_out)
                 }
                 RpcResponse::Error { code, message } => Err(
                     openpass::error::OpenPassError::Daemon(format!("{code}: {message}")),
@@ -418,6 +454,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             }
         }
         Commands::SshDownload {
+            overwrite,
             credential,
             remote_path,
             local_path,
@@ -426,6 +463,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
         } => {
             let client = DaemonClient::new(home_dir);
             match client.call(&RpcRequest::SshDownload(SshDownloadRequest {
+                overwrite,
                 credential,
                 remote_path,
                 local_path,
@@ -443,7 +481,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                     if !out.stderr.is_empty() {
                         println!("--- stderr ---\n{}", out.stderr.trim_end_matches('\n'));
                     }
-                    Ok(())
+                    ssh_status(out.exit_code, out.timed_out)
                 }
                 RpcResponse::Error { code, message } => Err(
                     openpass::error::OpenPassError::Daemon(format!("{code}: {message}")),
@@ -468,6 +506,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             Ok(())
         }
         Commands::Add {
+            render_targets,
             name,
             description,
             username,
@@ -619,6 +658,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 origins,
                 headers: None,
                 query_params: parsed_query_params,
+                render_targets,
                 env_var,
                 extra_env: parsed_extra,
                 allowed_clis: if clis.is_empty() { None } else { Some(clis) },
@@ -631,6 +671,8 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             Ok(())
         }
         Commands::Update {
+            render_targets,
+            clear_render_targets,
             name,
             new_name,
             description,
@@ -669,6 +711,8 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 extra_env: None,
                 ssh: None,
                 sudo_password: sudo_opt,
+                render_targets: (clear_render_targets || !render_targets.is_empty())
+                    .then_some(render_targets),
             })?;
             println!("Updated '{}' in OpenPass vault.", summary.name);
             Ok(())

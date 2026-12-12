@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{OpenPassError, Result};
 use crate::presets::normalize_origin;
-use crate::scrub::scrub_text;
+use crate::scrub::scrub_with_exact;
 use crate::vault::CredentialEntry;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -182,6 +182,11 @@ pub fn apply_query_params(
                 )));
             }
             pairs.append_pair(k, rendered.as_str());
+            let encoded: String =
+                url::form_urlencoded::byte_serialize(rendered.as_bytes()).collect();
+            if encoded != *rendered {
+                injected_values.push(Zeroizing::new(encoded));
+            }
             injected_values.push(rendered);
         }
     }
@@ -259,13 +264,16 @@ fn execute_http_inner(
     for v in &injected_values {
         scrub_pool.push(v.as_str());
     }
-    for v in &injected_query_values {
-        scrub_pool.push(v.as_str());
-    }
+    let exact: Vec<_> = injected_query_values
+        .iter()
+        .map(|value| value.as_str())
+        .collect();
+    scrub_pool.extend(exact.iter().copied());
     for s in extra_secrets_to_scrub {
         scrub_pool.push(s.as_str());
     }
 
+    let scrub = |input: &[u8], max| scrub_with_exact(input, &scrub_pool, &exact, max);
     let config = ureq::Agent::config_builder()
         .https_only(true)
         .http_status_as_error(false)
@@ -280,21 +288,22 @@ fn execute_http_inner(
 
     // Avoid sending `Content-Length: 0` on bodiless GET/HEAD/DELETE requests
     // (some strict APIs like Figma reject GET requests that carry Content-Length: 0).
-    let mut response = if body.is_none() && matches!(method_upper.as_str(), "GET" | "HEAD" | "DELETE") {
-        let wire_req = builder
-            .body(())
-            .map_err(|_| OpenPassError::Http("failed to construct HTTP request".into()))?;
-        agent.run(wire_req)
-    } else {
-        let wire_req = builder
-            .body(body.unwrap_or("").as_bytes().to_vec())
-            .map_err(|_| OpenPassError::Http("failed to construct HTTP request".into()))?;
-        agent.run(wire_req)
-    }
-    .map_err(|err| {
-        let scrubbed_err = scrub_text(err.to_string().as_bytes(), &scrub_pool, 512);
-        OpenPassError::Http(scrubbed_err)
-    })?;
+    let mut response =
+        if body.is_none() && matches!(method_upper.as_str(), "GET" | "HEAD" | "DELETE") {
+            let wire_req = builder
+                .body(())
+                .map_err(|_| OpenPassError::Http("failed to construct HTTP request".into()))?;
+            agent.run(wire_req)
+        } else {
+            let wire_req = builder
+                .body(body.unwrap_or("").as_bytes().to_vec())
+                .map_err(|_| OpenPassError::Http("failed to construct HTTP request".into()))?;
+            agent.run(wire_req)
+        }
+        .map_err(|err| {
+            let scrubbed_err = scrub(err.to_string().as_bytes(), 512);
+            OpenPassError::Http(scrubbed_err)
+        })?;
 
     let status = response.status().as_u16();
     if (300..400).contains(&status) {
@@ -311,7 +320,7 @@ fn execute_http_inner(
         ) {
             continue;
         }
-        let scrubbed_val = scrub_text(val.as_bytes(), &scrub_pool, 2048);
+        let scrubbed_val = scrub(val.as_bytes(), 2048);
         resp_headers.insert(key, scrubbed_val);
     }
 
@@ -324,7 +333,7 @@ fn execute_http_inner(
         .map_err(|_| OpenPassError::Http("failed to read response body".into()))?;
 
     let truncated = raw_body.len() > MAX_RESPONSE_BODY_BYTES;
-    let body = scrub_text(&raw_body, &scrub_pool, MAX_RESPONSE_BODY_BYTES);
+    let body = scrub(&raw_body, MAX_RESPONSE_BODY_BYTES);
 
     Ok(HttpResponseOutput {
         status,

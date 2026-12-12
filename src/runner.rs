@@ -48,19 +48,19 @@ pub(crate) fn run_child_with_caps(
 
     let stdout_thread = std::thread::spawn(move || {
         let mut buf = Zeroizing::new(Vec::new());
-        let _ = stdout_pipe
+        stdout_pipe
             .by_ref()
             .take(max_stdout_bytes as u64 + 1)
-            .read_to_end(&mut buf);
-        buf
+            .read_to_end(&mut buf)
+            .map(|_| buf)
     });
     let stderr_thread = std::thread::spawn(move || {
         let mut buf = Zeroizing::new(Vec::new());
-        let _ = stderr_pipe
+        stderr_pipe
             .by_ref()
             .take(max_stderr_bytes as u64 + 1)
-            .read_to_end(&mut buf);
-        buf
+            .read_to_end(&mut buf)
+            .map(|_| buf)
     });
 
     let start = Instant::now();
@@ -86,10 +86,12 @@ pub(crate) fn run_child_with_caps(
 
     let stdout = stdout_thread
         .join()
-        .unwrap_or_else(|_| Zeroizing::new(Vec::new()));
+        .map_err(|_| OpenPassError::Runner("output reader stopped".into()))?
+        .map_err(|e| OpenPassError::Runner(format!("failed to read output: {e}")))?;
     let stderr = stderr_thread
         .join()
-        .unwrap_or_else(|_| Zeroizing::new(Vec::new()));
+        .map_err(|_| OpenPassError::Runner("output reader stopped".into()))?
+        .map_err(|e| OpenPassError::Runner(format!("failed to read output: {e}")))?;
 
     Ok(ChildOutput {
         exit_code,

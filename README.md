@@ -6,13 +6,15 @@ It runs as one Rust binary with two jobs. `openpass` manages the vault from the 
 
 ## Quick start
 
-Download `openpass-v1.3.0-aarch64-apple-darwin.tar.gz` from [Releases](../../releases/latest), then:
+Download `openpass-v1.3.1-aarch64-apple-darwin.tar.gz` from [Releases](../../releases/latest), then:
 
 ```sh
-tar -xzf openpass-v1.3.0-aarch64-apple-darwin.tar.gz
+tar -xzf openpass-v1.3.1-aarch64-apple-darwin.tar.gz
 install -m 755 openpass ~/.local/bin/openpass
 openpass init
 ```
+
+When upgrading, run `openpass stop` and reconnect your agent to load the new binary. Existing credentials start with no approved destinations for secret rendering.
 
 Add a stdio MCP server in your agent with command `openpass` and argument `mcp`. The agent can then save tokens with `openpass_save_from_file` and use them with `openpass_http`, `openpass_run`, or `openpass_ssh`.
 
@@ -74,8 +76,8 @@ The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openp
 | `openpass add <name> -d <description> [options]` | Add or update a credential. Prompts for the secret with echo off. |
 | `openpass ssh <credential> <command> [--sudo] [--timeout <secs>]` | Run a remote command with a saved SSH private key (and optional saved sudo password). |
 | `openpass ssh-upload <credential> <local_path> <remote_path> [--render-secrets] [--mode <octal>] [--sudo]` | Upload a file over SSH (optionally rendering `{{cred:Name}}` placeholders and installing with `sudo`). |
-| `openpass ssh-download <credential> <remote_path> <local_path> [--sudo]` | Download a remote file over SSH (optionally reading as root with `sudo`). |
-| `openpass update <name> [--new-name <name>] [-d <text>] [-u <email>] [--tag <tag>] [--sudo-password \| --sudo-password-file <path> \| --clear-sudo-password]` | Rename a credential, edit its metadata, or set/clear an SSH credential's sudo password without re-entering the primary secret. |
+| `openpass ssh-download <credential> <remote_path> <local_path> [--sudo] [--overwrite]` | Download a remote file over SSH (optionally reading as root with `sudo`). |
+| `openpass update <name> [--new-name <name>] [-d <text>] [-u <email>] [--tag <tag>] [--render-target <user@host:port> \| --clear-render-targets] [--sudo-password \| --sudo-password-file <path> \| --clear-sudo-password]` | Rename a credential, edit its metadata, or set/clear an SSH credential's sudo password without re-entering the primary secret. |
 | `openpass reveal <name>` | Show a saved password to you in a native macOS window. |
 | `openpass delete <name>` | Delete a credential. |
 | `openpass export-backup <path>` | Write a passphrase-encrypted portable backup. |
@@ -96,6 +98,7 @@ The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openp
 | `--cli <binary>` | Allowlisted CLI for this credential. Repeatable. |
 | `--extra-env KEY=VALUE` | Non-secret companion value, such as an account ID. Repeatable. |
 | `--secret-file <path>` | Read the secret or SSH private key from a file. The file is never modified or deleted. |
+| `--render-target <user@host:port>` | Allow this deployment secret in SSH uploads to the specified account and host. Repeat for each destination. |
 | `--ssh-host <host>` | SSH host for `openpass_ssh`. Switches to the `ssh` preset. |
 | `--ssh-user <user>` | SSH username. Required with `--ssh-host`. |
 | `--ssh-port <port>` | SSH port. Defaults to 22. |
@@ -136,8 +139,6 @@ openpass add vps-deploy \
   --ssh-user deploy \
   --ssh-port 22 \
   --ssh-host-key "185.32.162.110 ssh-ed25519 AAAAC3Nza..." \
-  --ssh-allowed-cmd uptime \
-  --ssh-allowed-cmd "docker ps" \
   --secret-file ~/.ssh/id_ed25519
 ```
 
@@ -147,7 +148,20 @@ The agent calls `openpass_ssh({"credential": "vps-deploy", "command": "uptime"})
 
 To let agents run `sudo` commands on that host unattended, store a sudo password on the SSH credential (via `--sudo-password` / `--sudo-password-file` on `openpass add` or `openpass update`, or via `sudo_password_file` in `openpass_save_from_file` / `openpass_update`). Saving or updating the sudo password requires Touch ID; running `openpass_ssh({"credential": "vps-deploy", "command": "nginx -t && systemctl reload nginx", "sudo": true})` or `openpass ssh vps-deploy --sudo "nginx -t"` needs no prompt. OpenPass pipes the password directly into `sudo -S` and closes stdin before the remote command runs, so neither the command nor the agent can read it. You can also pass `one_time_sudo_file` on `openpass_ssh` for one-time root commands without saving the password.
 
-To upload or download files (up to 20 MiB), agents use `openpass_ssh_upload` and `openpass_ssh_download` (or `openpass ssh-upload` / `openpass ssh-download` from the CLI). Both support `sudo: true` for root-owned paths like `/etc/nginx/...`, and `openpass_ssh_upload` supports `render_secrets: true` to replace `{{cred:Name}}` placeholders with vault secrets in transit — ideal for writing remote `.env` files without secrets touching chat or local disk.
+### SSH file transfers
+
+Use `openpass_ssh_upload` and `openpass_ssh_download` for files up to 20 MiB. Both support `sudo: true`. Setting any `--ssh-allowed-cmd` limits the credential to matching commands and disables transfers, including transfers with sudo. If you change the SSH target, the Touch ID prompt warns you when the new target will receive the saved sudo password.
+
+To deploy a secret, authorize its destination once. For example, an agent can call `openpass_update({"name":"App token","render_targets":["deploy@185.32.162.110:22"]})`. You can also authorize the destination and upload a template from the terminal.
+
+```sh
+openpass update "App token" --render-target deploy@185.32.162.110:22
+openpass ssh-upload vps-deploy app.env.template /home/deploy/app.env --render-secrets
+```
+
+OpenPass replaces `{{cred:App token}}` in the template during upload. The destination list replaces the previous list. Use `--clear-render-targets` or `render_targets: []` to revoke access. SSH credentials and PEM private keys cannot be rendered. Anyone with access to the remote file can read the deployed values.
+
+Downloads use mode `0600` and refuse existing paths by default. Set `overwrite: true` or pass `--overwrite` to atomically replace a regular file. OpenPass refuses symlink destinations. SSH commands and transfers return a nonzero exit status on failure and 124 on timeout. MCP results mark failures with `isError` and include `exit_code` and `timed_out` when a remote process ran.
 
 OpenPass writes the key to a private temp directory (mode 0700, key file 0600), runs one command, then overwrites the key, unlinks every temp file, and removes the directory. Host key checking is always strict. Pin one known_hosts line with `--ssh-host-key`, or pass your own file with `--ssh-known-hosts`, or add the host to `~/.ssh/known_hosts` first. Without a matching host key the call fails with `host_key_mismatch`.
 
@@ -203,6 +217,8 @@ When a task needs a credential, the agent calls `openpass_list` first. If the cr
 If it is missing, or you ask the agent to save a token, the agent offers two choices:
 
 **Save to the vault.** The agent calls `request_secret` with `delivery: "file"`, a `label` and `reason` (both required), and fields for `name`, `description`, the optional `username`, and `secret`. Names can be human-readable, such as `Acme Gmail` or `Personal Google`. You type the values into a private T3 card. The agent then calls `openpass_save_from_file` with `name_file`, `description_file`, `secret_file`, and a preset. For a plain login password it omits the preset and passes `username_file`. OpenPass refuses to overwrite an existing credential unless `overwrite: true` is passed after you confirm Yes/No, and Touch ID clearly shows `REPLACE existing credential` when replacing one. OpenPass then encrypts the value and deletes the temp files. That credential is now reusable in every project and thread.
+
+If the name already exists or a field fails validation, the agent can retry within two minutes using `structuredContent.retry_token` and only the corrected fields. OpenPass retains the pending values in memory and deletes the original files. Overwriting still requires explicit confirmation and `overwrite: true`.
 
 **Use once.** The agent calls `request_secret` with `delivery: "file"` for the token only, then passes that path as `one_time_secret_file` to `openpass_http` or `openpass_run`. The file is deleted after the call. Nothing is stored.
 

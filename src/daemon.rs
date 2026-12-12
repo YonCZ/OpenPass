@@ -68,7 +68,15 @@ pub enum RpcResponse {
     Ssh(RunCliOutput),
     SshTransfer(SshTransferOutput),
     Stopping,
-    Error { code: String, message: String },
+    SaveRetry {
+        code: String,
+        message: String,
+        retry_token: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 pub fn socket_path(home_dir: &Path) -> PathBuf {
@@ -206,9 +214,22 @@ fn dispatch(req: RpcRequest, broker: &Broker, shutdown: &AtomicBool) -> RpcRespo
     }
 }
 
-fn wrap<T>(res: Result<T>, ok: impl FnOnce(T) -> RpcResponse) -> RpcResponse {
+pub(crate) fn wrap<T>(res: Result<T>, ok: impl FnOnce(T) -> RpcResponse) -> RpcResponse {
     match res {
         Ok(v) => ok(v),
+        Err(OpenPassError::RetryableSave {
+            source,
+            retry_token,
+        }) => RpcResponse::SaveRetry {
+            code: if matches!(*source, OpenPassError::AlreadyExists(_)) {
+                "already_exists"
+            } else {
+                "invalid_argument"
+            }
+            .into(),
+            message: source.to_string(),
+            retry_token,
+        },
         Err(err) => {
             let code = match &err {
                 OpenPassError::InvalidArgument(_) => "invalid_argument",
@@ -268,11 +289,43 @@ impl DaemonClient {
 
     /// Sends a request, transparently auto-starting the daemon if it is down.
     pub fn call(&self, req: &RpcRequest) -> Result<RpcResponse> {
-        if let Ok(resp) = self.send_once(req) {
-            return Ok(resp);
+        let absolute = |path: &str| -> Result<String> {
+            if path.trim().is_empty() {
+                return Err(OpenPassError::InvalidArgument(
+                    "local_path cannot be empty".into(),
+                ));
+            }
+            std::path::absolute(path)
+                .map_err(|e| OpenPassError::Storage(e.to_string()))?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| OpenPassError::InvalidArgument("local_path must be UTF-8".into()))
+        };
+        let resolved;
+        let req = match req {
+            RpcRequest::SshDownload(download) => {
+                resolved = RpcRequest::SshDownload(SshDownloadRequest {
+                    local_path: absolute(&download.local_path)?,
+                    ..download.clone()
+                });
+                &resolved
+            }
+            RpcRequest::SshUpload(upload) if upload.local_path.is_some() => {
+                resolved = RpcRequest::SshUpload(SshUploadRequest {
+                    local_path: upload.local_path.as_deref().map(absolute).transpose()?,
+                    ..upload.clone()
+                });
+                &resolved
+            }
+            _ => req,
+        };
+        match UnixStream::connect(socket_path(&self.home_dir)) {
+            Ok(stream) => Self::exchange(stream, req),
+            Err(_) => {
+                self.ensure_running()?;
+                self.send_once(req)
+            }
         }
-        self.ensure_running()?;
-        self.send_once(req)
     }
 
     /// Sends a request without auto-starting (used by `status` / `stop`).
@@ -320,8 +373,12 @@ impl DaemonClient {
 
     fn send_once(&self, req: &RpcRequest) -> Result<RpcResponse> {
         let sock = socket_path(&self.home_dir);
-        let mut stream = UnixStream::connect(&sock)
+        let stream = UnixStream::connect(&sock)
             .map_err(|e| OpenPassError::Daemon(format!("daemon unavailable: {e}")))?;
+        Self::exchange(stream, req)
+    }
+
+    fn exchange(mut stream: UnixStream, req: &RpcRequest) -> Result<RpcResponse> {
         // Allow up to 5 minutes for Touch ID prompts or long CLI/HTTP calls
         let _ = stream.set_read_timeout(Some(Duration::from_secs(310)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));

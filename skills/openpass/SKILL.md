@@ -108,7 +108,11 @@ openpass_ssh({
 
 ### SSH file upload & download (with `.env` secret templating)
 
-Upload a local file or inline text (up to 20 MiB), with optional `sudo: true` for root-owned destinations and `render_secrets: true` to substitute `{{cred:Name}}` placeholders directly from the vault:
+File transfers require an SSH credential with empty `allowed_commands`. Check `openpass_list` for an unrestricted credential on the intended host. Both tools support `sudo: true` and files up to 20 MiB.
+
+Before rendering a deployment secret, check that its `render_targets` includes the exact SSH `user@host:port`. To authorize a destination, include it in `openpass_save_from_file` or use `openpass_update` with the full replacement list. Preserve existing destinations unless the user wants them removed. Touch ID approves the change once. SSH credentials and PEM private keys cannot be rendered.
+
+Use `render_secrets: true` to fill placeholders on upload. The remote file defaults to mode `0600`.
 
 ```
 openpass_ssh_upload({
@@ -120,7 +124,7 @@ openpass_ssh_upload({
 })
 ```
 
-Download a remote file to local disk (up to 20 MiB):
+Downloads use mode `0600`. Choose a fresh local path or set `overwrite: true` for an intended replacement of a regular file. OpenPass refuses symlink destinations.
 
 ```
 openpass_ssh_download({
@@ -130,6 +134,8 @@ openpass_ssh_download({
   "sudo": true
 })
 ```
+
+Check `isError`, `exit_code` and `timed_out` before proceeding. When a remote operation times out, check the remote state before retrying.
 
 ## 3. Find or show a password
 
@@ -216,7 +222,7 @@ openpass_save_from_file({
   The secret file must hold the private key in PEM format (`-----BEGIN ... PRIVATE KEY-----`). An `ssh` object, `sudo_password_file`, or `clear_sudo_password: true` are also accepted by `openpass_update` without re-entering the key.
 - `extra_env` holds non-secret companions such as `CLOUDFLARE_ACCOUNT_ID` or `SUPABASE_URL`.
 - The user confirms with Touch ID. OpenPass encrypts the secret and deletes every temp file, including on failure.
-- **Overwrite protection & retry tokens:** `openpass_save_from_file` refuses to replace an existing credential with the same name unless `"overwrite": true` is passed. Before replacing an existing entry, ALWAYS ask the user a clear Yes/No question naming the exact entry (and email/username if present): *"An entry named `'X'` (`user@example.com`) already exists. Are you sure you want to replace its password with a new one? (Yes / No)"*. If a save fails with a duplicate name or validation error, OpenPass returns a short-lived `retry_token` — pass `"retry_token": "<token>"` instead of `secret_file` when retrying (after confirmation or name fix) so the user doesn't have to re-type the secret.
+- **Overwrite protection & retry tokens:** `openpass_save_from_file` refuses to replace an existing credential with the same name unless `"overwrite": true` is passed. Before replacing an existing entry, ALWAYS ask the user a clear Yes/No question naming the exact entry (and email/username if present): *"An entry named `'X'` (`user@example.com`) already exists. Are you sure you want to replace its password with a new one? (Yes / No)"*. On duplicate names or validation errors, use `structuredContent.retry_token` within two minutes. Send only the token and changed fields. Never resend deleted file paths. Set `overwrite: true` only after confirmation.
 - **Query-param APIs & multiline JSON:** Pass `"query_params": {"key": "{{secret}}"}` (or use `"preset": "pixabay"`) for query-string API keys. Multiline JSON secrets (e.g. GCP service account keys) are stored intact without needing to be flattened.
 
 For a plain login password, such as a Google or bank account, leave out `preset`, `origins`, `allowed_clis`, and `env_var`:
@@ -313,7 +319,7 @@ openpass_update({
 })
 ```
 
-- `name` is the current exact name. Pass at least one of `new_name`, `description`, `username`, `tags`, `extra_env`, `ssh`, `sudo_password_file`, or `clear_sudo_password`.
+- `name` is the current exact name. Pass at least one of `new_name`, `description`, `username`, `tags`, `extra_env`, `render_targets`, `ssh`, `sudo_password_file`, or `clear_sudo_password`.
 - `new_name` renames the entry and keeps its secret. It fails with `already_exists` rather than overwrite another entry.
 - `description`, `username`, `tags`, and `extra_env` replace the stored values. An empty `username` clears it. Empty `tags` fall back to `global`.
 - `ssh` replaces the stored SSH config (host and user required). The private key is untouched.

@@ -11,7 +11,9 @@ use openpass::daemon::{DaemonClient, RpcRequest, RpcResponse, run_daemon, socket
 use openpass::error::OpenPassError;
 use openpass::http::{apply_query_params, resolve_and_check_url};
 use openpass::mcp::McpServer;
-use openpass::presets::{find_preset, normalize_origin, validate_cli_name, validate_credential_name};
+use openpass::presets::{
+    find_preset, normalize_origin, validate_cli_name, validate_credential_name,
+};
 use openpass::reveal::NoopRevealer;
 use openpass::scrub::scrub_text;
 use openpass::ssh::{
@@ -53,6 +55,7 @@ fn vault_encrypts_at_rest_rotates_backups_and_detects_tampering() {
             origins: vec![],
             headers: None,
             query_params: None,
+            render_targets: vec![],
             env_var: None,
             extra_env: BTreeMap::from([("CLOUDFLARE_ACCOUNT_ID".into(), "acc_123".into())]),
             allowed_clis: None,
@@ -89,6 +92,7 @@ fn vault_encrypts_at_rest_rotates_backups_and_detects_tampering() {
             origins: vec!["https://abcd1234.supabase.co".into()],
             headers: None,
             query_params: None,
+            render_targets: vec![],
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
@@ -130,6 +134,7 @@ fn portable_backup_roundtrip_and_wrong_passphrase_rejected() {
             origins: vec![],
             headers: None,
             query_params: None,
+            render_targets: vec![],
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
@@ -178,6 +183,7 @@ fn owner_auth_gates_mutations_but_not_reads() {
             origins: vec![],
             headers: None,
             query_params: None,
+            render_targets: vec![],
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
@@ -205,6 +211,7 @@ fn owner_auth_gates_mutations_but_not_reads() {
                 origins: vec![],
                 headers: None,
                 query_params: None,
+                render_targets: vec![],
                 env_var: None,
                 extra_env: BTreeMap::new(),
                 allowed_clis: None,
@@ -241,12 +248,13 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
             secret_file: Some(sf.to_string_lossy().into()),
             retry_token: None,
             preset: Some("cloudflare".into()),
-            tags: vec![],
-            origins: vec![],
+            tags: None,
+            origins: None,
             headers: None,
             query_params: None,
+            render_targets: None,
             env_var: None,
-            extra_env: BTreeMap::new(),
+            extra_env: None,
             allowed_clis: None,
             ssh: None,
             sudo_password_file: None,
@@ -274,12 +282,13 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
         secret_file: Some(sf2.to_string_lossy().into()),
         retry_token: None,
         preset: Some("cloudflare".into()),
-        tags: vec![],
-        origins: vec![],
+        tags: None,
+        origins: None,
         headers: None,
         query_params: None,
+        render_targets: None,
         env_var: None,
-        extra_env: BTreeMap::new(),
+        extra_env: None,
         allowed_clis: None,
         ssh: None,
         sudo_password_file: None,
@@ -305,12 +314,13 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
         secret_file: Some(sf3.to_string_lossy().into()),
         retry_token: None,
         preset: Some("cloudflare".into()),
-        tags: vec![],
-        origins: vec![],
+        tags: None,
+        origins: None,
         headers: None,
         query_params: None,
+        render_targets: None,
         env_var: None,
-        extra_env: BTreeMap::new(),
+        extra_env: None,
         allowed_clis: None,
         ssh: None,
         sudo_password_file: None,
@@ -541,12 +551,13 @@ fn unix_socket_daemon_roundtrip_and_cli_runner_works() {
             secret_file: Some(sf.to_string_lossy().into()),
             retry_token: None,
             preset: None,
-            tags: vec![],
-            origins: vec![],
+            tags: None,
+            origins: None,
             headers: None,
             query_params: None,
+            render_targets: None,
             env_var: Some("TEST_TOKEN".into()),
-            extra_env: BTreeMap::new(),
+            extra_env: None,
             allowed_clis: Some(vec!["uname".into()]),
             ssh: None,
             sudo_password_file: None,
@@ -612,6 +623,43 @@ fn unix_socket_daemon_roundtrip_and_cli_runner_works() {
         RpcResponse::List(items) => assert_eq!(items.len(), 1),
         other => panic!("unexpected list response: {other:?}"),
     }
+
+    let mut mcp = McpServer::new(client.clone());
+    let retry_file = write_secret_file(tmp.path(), "retry", "dummy-value", 0o600);
+    let send = |mcp: &mut McpServer<DaemonClient>, id, arguments: serde_json::Value| {
+        mcp.handle_line(
+            &json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "openpass_save_from_file", "arguments": arguments}
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let failed = send(
+        &mut mcp,
+        1,
+        json!({
+            "name":"new", "description":"", "secret_file":retry_file, "tags":["project"]
+        }),
+    );
+    assert_eq!(
+        failed["result"]["structuredContent"]["error"],
+        "invalid_argument"
+    );
+    let retry_token = failed["result"]["structuredContent"]["retry_token"]
+        .as_str()
+        .unwrap();
+    let saved = send(
+        &mut mcp,
+        2,
+        json!({"retry_token":retry_token, "description":"Fixed"}),
+    );
+    assert_eq!(
+        saved["result"]["structuredContent"]["credential"]["tags"],
+        json!(["project"])
+    );
+    assert!(!saved.to_string().contains("dummy-value"));
 
     // Shutdown cleanly
     let stop = client.call_if_running(&RpcRequest::Shutdown).unwrap();
@@ -1227,6 +1275,7 @@ fn ssh_save_input(name: &str, secret: &str, allowed_commands: Vec<String>) -> Sa
         origins: vec![],
         headers: None,
         query_params: None,
+        render_targets: vec![],
         env_var: None,
         extra_env: BTreeMap::new(),
         allowed_clis: None,
@@ -1799,7 +1848,8 @@ printf 'stderr sudo leak: %s\n' "{}" >&2
     );
     let script_path = write_script(tmp.path(), "mock-ssh-sudo.sh", &script);
 
-    let cmd = "sed -i 's/25M/55M/' /etc/nginx/sites-available/app && nginx -t && systemctl reload nginx";
+    let cmd =
+        "sed -i 's/25M/55M/' /etc/nginx/sites-available/app && nginx -t && systemctl reload nginx";
     let out = execute_credential_ssh_with_bin(
         script_path.to_str().unwrap(),
         &entry,
@@ -1826,7 +1876,9 @@ printf 'stderr sudo leak: %s\n' "{}" >&2
     // Remote command is properly wrapped with sudo -n probe + sudo -k -S -p '' and single-quote escaping
     let args_raw = fs::read_to_string(out_dir.join("args")).unwrap();
     let remote_cmd = args_raw.lines().last().unwrap();
-    assert!(remote_cmd.contains("if sudo -n -- sh -c true </dev/null 2>/dev/null; then cat >/dev/null; sudo -n -- sh -c "));
+    assert!(remote_cmd.contains(
+        "if sudo -n -- sh -c true </dev/null 2>/dev/null; then cat >/dev/null; sudo -n -- sh -c "
+    ));
     assert!(remote_cmd.contains("else sudo -k -S -p '' -- sh -c "));
     assert!(remote_cmd.contains(r"'sed -i '\''s/25M/55M/'\'' /etc/nginx/sites-available/app && nginx -t && systemctl reload nginx'"));
     assert!(!remote_cmd.contains(sudo_pw));
@@ -1927,7 +1979,10 @@ printf 'stderr sudo leak: %s\n' "{}" >&2
         }),
     );
     assert_eq!(missing_resp["result"]["isError"], true);
-    assert!(!ot_file.exists(), "one_time_sudo_file must always be deleted");
+    assert!(
+        !ot_file.exists(),
+        "one_time_sudo_file must always be deleted"
+    );
 }
 
 #[test]
@@ -2003,6 +2058,7 @@ fn multiline_json_secret_saves_intact_and_scrubs_lines() {
             origins: vec![],
             headers: None,
             query_params: None,
+            render_targets: vec![],
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
@@ -2049,24 +2105,29 @@ fn retry_token_recovers_from_duplicate_name_without_reentering_secret() {
 
     // Duplicate save without overwrite: true deletes sf2 AND returns a retry_token
     let sf2 = write_secret_file(files_dir.path(), "s2", "second_secret_2222", 0o600);
+    let name = write_secret_file(files_dir.path(), "name", "My Token", 0o600);
+    let description = write_secret_file(files_dir.path(), "description", "Replacement", 0o600);
+    let username = write_secret_file(files_dir.path(), "username", "agent@example.com", 0o600);
     let dup = mcp_call(
         &mut mcp,
         2,
         "openpass_save_from_file",
         json!({
-            "name": "My Token",
-            "description": "Replacement",
+            "name_file": name,
+            "description_file": description,
+            "username_file": username,
+            "tags": ["test"],
+            "render_targets": ["deploy@example.com:22"],
             "secret_file": sf2.to_string_lossy(),
             "preset": "figma"
         }),
     );
     assert_eq!(dup["result"]["isError"], true);
     assert!(!sf2.exists());
-    let msg = dup["result"]["structuredContent"]["message"]
+    assert!(!name.exists() && !description.exists() && !username.exists());
+    let tok = dup["result"]["structuredContent"]["retry_token"]
         .as_str()
         .unwrap();
-    let start = msg.find("[retry_token: ").expect("missing retry_token") + "[retry_token: ".len();
-    let tok = msg[start..].split_whitespace().next().unwrap();
     assert_eq!(tok.len(), 32);
 
     // Retry with retry_token + overwrite: true succeeds without needing secret_file
@@ -2075,10 +2136,7 @@ fn retry_token_recovers_from_duplicate_name_without_reentering_secret() {
         3,
         "openpass_save_from_file",
         json!({
-            "name": "My Token",
-            "description": "Replacement",
             "retry_token": tok,
-            "preset": "figma",
             "overwrite": true
         }),
     );
@@ -2087,6 +2145,12 @@ fn retry_token_recovers_from_duplicate_name_without_reentering_secret() {
         retried["result"]["structuredContent"]["credential"]["description"],
         "Replacement"
     );
+    let saved = &retried["result"]["structuredContent"]["credential"];
+    assert_eq!(saved["name"], "My Token");
+    assert_eq!(saved["username"], "agent@example.com");
+    assert_eq!(saved["tags"], json!(["test"]));
+    assert_eq!(saved["render_targets"], json!(["deploy@example.com:22"]));
+    assert_eq!(saved["preset"], "figma");
     assert!(!retried.to_string().contains("second_secret_2222"));
 
     // Token is one-time use and cannot be replayed
@@ -2237,6 +2301,7 @@ fn ssh_upload_and_download_support_sudo_and_secret_rendering() {
             origins: vec![],
             headers: None,
             query_params: None,
+            render_targets: vec!["deploy@185.32.162.110:2222".into()],
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
@@ -2372,7 +2437,10 @@ fn ssh_upload_and_download_support_sudo_and_secret_rendering() {
         Some(tmp.path()),
     )
     .unwrap_err();
-    assert!(matches!(vault_upload_err, OpenPassError::InvalidArgument(_)));
+    assert!(matches!(
+        vault_upload_err,
+        OpenPassError::InvalidArgument(_)
+    ));
 
     // 3. Download with sudo: true writes stdout to local_path and scrubs stderr
     let dl_dest = work_dir.path().join("downloaded.conf");
@@ -2390,6 +2458,7 @@ fn ssh_upload_and_download_support_sudo_and_secret_rendering() {
         &SshDownloadInput {
             remote_path: "/etc/nginx/sites-available/app".into(),
             local_path: dl_dest.to_string_lossy().into(),
+            overwrite: false,
             sudo: true,
             timeout_secs: Some(15),
         },
@@ -2399,6 +2468,10 @@ fn ssh_upload_and_download_support_sudo_and_secret_rendering() {
     )
     .unwrap();
     assert_eq!(dl_res.exit_code, 0);
+    assert_eq!(
+        fs::metadata(&dl_dest).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     assert_eq!(
         fs::read_to_string(&dl_dest).unwrap(),
         "server_name example.com;\n"
@@ -2419,4 +2492,277 @@ fn ssh_upload_and_download_support_sudo_and_secret_rendering() {
         .collect();
     assert!(names.contains(&"openpass_ssh_upload"));
     assert!(names.contains(&"openpass_ssh_download"));
+}
+
+#[test]
+fn restricted_ssh_credentials_cannot_transfer_files() {
+    let dir = TempDir::new().unwrap();
+    let vault = make_vault(dir.path(), true);
+    let mut input = ssh_save_input("monitor", TEST_SSH_KEY, vec!["uptime".into()]);
+    input.sudo_password = Some(Zeroizing::new("mock-password".into()));
+    vault.save_credential(input).unwrap();
+    let entry = vault.load().unwrap().credentials["monitor"].clone();
+    for sudo in [false, true] {
+        let upload: SshUploadInput = serde_json::from_value(json!({
+            "remote_path": "remote", "content": "data", "sudo": sudo
+        }))
+        .unwrap();
+        let download: SshDownloadInput = serde_json::from_value(json!({
+            "remote_path": "remote", "local_path": "local", "sudo": sudo
+        }))
+        .unwrap();
+        assert!(matches!(
+            execute_credential_ssh_upload_with_bin(
+                "unused",
+                &entry,
+                &upload,
+                None,
+                &BTreeMap::new(),
+                &[],
+                None
+            ),
+            Err(OpenPassError::SshNotAllowed(_))
+        ));
+        assert!(matches!(
+            execute_credential_ssh_download_with_bin("unused", &entry, &download, None, &[], None),
+            Err(OpenPassError::SshNotAllowed(_))
+        ));
+    }
+}
+
+#[test]
+fn downloads_replace_only_regular_files_on_request_and_preserve_failed_destinations() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let vault = make_vault(dir.path(), true);
+    vault
+        .save_credential(ssh_save_input("deploy", TEST_SSH_KEY, vec![]))
+        .unwrap();
+    let entry = vault.load().unwrap().credentials["deploy"].clone();
+    let ok = write_script(dir.path(), "mock", "printf replacement");
+    let fail = write_script(dir.path(), "fail", "printf partial; exit 7");
+    let original = write_secret_file(local.path(), "existing", "original", 0o644);
+    let alias = local.path().join("alias");
+    fs::hard_link(&original, &alias).unwrap();
+    let download = |bin: &Path, path: &Path, overwrite| {
+        let input = SshDownloadInput {
+            remote_path: "file".into(),
+            local_path: path.display().to_string(),
+            overwrite,
+            sudo: false,
+            timeout_secs: Some(5),
+        };
+        execute_credential_ssh_download_with_bin(
+            bin.to_str().unwrap(),
+            &entry,
+            &input,
+            None,
+            &[],
+            Some(dir.path()),
+        )
+    };
+    assert!(download(&ok, &original, false).is_err());
+    assert_eq!(download(&fail, &original, true).unwrap().exit_code, 7);
+    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+    assert_eq!(download(&ok, &original, true).unwrap().exit_code, 0);
+    assert_eq!(fs::read_to_string(&original).unwrap(), "replacement");
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "original");
+    assert_eq!(
+        fs::metadata(&original).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let link = local.path().join("link");
+    symlink(&alias, &link).unwrap();
+    assert!(download(&ok, &link, true).is_err());
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "original");
+    assert!(download(&ok, &dir.path().join("vault.enc"), true).is_err());
+}
+
+#[test]
+fn query_scrubbing_matches_the_form_encoded_wire_value() {
+    let params = BTreeMap::from([("key".into(), "prefix:{{secret}}".into())]);
+    for secret in ["space in value", "tilde~star*plus+", "café /+~", "a%20b"] {
+        let (url, values) = apply_query_params("https://example.com/", &params, secret).unwrap();
+        let encoded = url.split_once("key=").unwrap().1;
+        assert!(values.iter().any(|v| v.as_str() == encoded));
+        let pool: Vec<_> = values.iter().map(|v| v.as_str()).collect();
+        assert_eq!(
+            scrub_text(url.as_bytes(), &pool, 1024),
+            "https://example.com/?key=[REDACTED]"
+        );
+        assert_eq!(
+            scrub_text(url.as_bytes(), &[&format!("prefix:{secret}")], 1024),
+            "https://example.com/?key=[REDACTED]"
+        );
+    }
+}
+
+#[test]
+fn ssh_retarget_confirmation_identifies_password_reuse_and_new_destination() {
+    use openpass::auth::OwnerAuthenticator;
+    use openpass::vault::UpdateCredentialInput;
+    use std::sync::Mutex;
+    struct Recorder(Arc<Mutex<Vec<String>>>);
+    impl OwnerAuthenticator for Recorder {
+        fn authenticate(&self, reason: &str) -> openpass::error::Result<()> {
+            self.0.lock().unwrap().push(reason.to_string());
+            Ok(())
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    let vault = VaultManager::new(
+        dir.path().into(),
+        Box::new(FileKeyStore::new(dir.path().join("key"))),
+        Box::new(Recorder(reasons.clone())),
+    )
+    .unwrap();
+    let mut first = ssh_save_input("vps", TEST_SSH_KEY, vec![]);
+    first.sudo_password = Some(Zeroizing::new("test-password".into()));
+    let mut dest = vault.save_credential(first).unwrap().ssh.unwrap();
+    dest.host = "new.example.com".into();
+    let result = vault
+        .update_credential(UpdateCredentialInput {
+            name: "vps".into(),
+            new_name: Some("prod".into()),
+            ssh: Some(dest.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(result.has_sudo_password);
+    dest.port = 22;
+    vault
+        .update_credential(UpdateCredentialInput {
+            name: "prod".into(),
+            ssh: Some(dest),
+            sudo_password: Some(None),
+            ..Default::default()
+        })
+        .unwrap();
+    let recorded = reasons.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[1].contains("reuse saved sudo password"));
+    assert!(recorded[1].contains("deploy@new.example.com:2222"));
+    assert!(recorded[2].contains("clear sudo password"));
+    assert!(!recorded[2].contains("reuse"));
+    assert!(!recorded.join("").contains("test-password"));
+}
+
+#[test]
+fn cli_propagates_ssh_status_and_resolves_local_paths_before_rpc() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+    let home = TempDir::new_in("/tmp").unwrap();
+    let cwd = TempDir::new().unwrap();
+    let listener = UnixListener::bind(socket_path(home.path())).unwrap();
+    for (args, code, timeout, expected) in [
+        (vec!["ssh", "test", "check"], 7, false, 7),
+        (vec!["ssh-upload", "test", "local", "remote"], 1, false, 1),
+        (
+            vec!["ssh-download", "test", "remote", "local"],
+            -1,
+            true,
+            124,
+        ),
+        (
+            vec!["ssh-download", "test", "remote", "local", "--overwrite"],
+            0,
+            false,
+            0,
+        ),
+    ] {
+        let proc = Command::new(env!("CARGO_BIN_EXE_openpass"))
+            .arg("--home")
+            .arg(home.path())
+            .args(&args)
+            .current_dir(cwd.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (mut client, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let kind = if args[0] == "ssh" {
+            "ssh"
+        } else {
+            assert_eq!(
+                req["local_path"],
+                json!(cwd.path().canonicalize().unwrap().join("local"))
+            );
+            if args[0] == "ssh-download" {
+                assert_eq!(req["overwrite"], args.contains(&"--overwrite"));
+            }
+            "ssh_transfer"
+        };
+        let reply = json!({"kind":kind, "data": {"exit_code":code,"timed_out":timeout,"stdout":"","stderr":"","remote_path":"remote","bytes_transferred":0}});
+        writeln!(client, "{reply}").unwrap();
+        assert_eq!(
+            proc.wait_with_output().unwrap().status.code(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn mcp_marks_remote_failures_and_timeouts_as_errors() {
+    struct FailedSsh;
+    impl openpass::mcp::McpBackend for FailedSsh {
+        fn call(&self, req: RpcRequest) -> RpcResponse {
+            match req {
+                RpcRequest::Ssh(_) => RpcResponse::Ssh(openpass::runner::RunCliOutput {
+                    exit_code: 3,
+                    stdout: String::new(),
+                    stderr: "failed".into(),
+                    timed_out: false,
+                }),
+                RpcRequest::SshUpload(_) | RpcRequest::SshDownload(_) => {
+                    RpcResponse::SshTransfer(openpass::ssh::SshTransferOutput {
+                        exit_code: -1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        timed_out: true,
+                        bytes_transferred: 0,
+                        remote_path: "file".into(),
+                        local_path: None,
+                        secrets_rendered: 0,
+                    })
+                }
+                _ => panic!("unexpected request"),
+            }
+        }
+    }
+    let mut mcp = McpServer::new(FailedSsh);
+    for (name, args, expected) in [
+        (
+            "openpass_ssh",
+            json!({"credential":"test", "command":"check"}),
+            "ssh_failed",
+        ),
+        (
+            "openpass_ssh_upload",
+            json!({"credential":"test", "remote_path":"file", "content":"test"}),
+            "ssh_timeout",
+        ),
+        (
+            "openpass_ssh_download",
+            json!({"credential":"test", "remote_path":"file", "local_path":"local"}),
+            "ssh_timeout",
+        ),
+    ] {
+        let response = mcp
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0", "id": 1, "method":"tools/call",
+                    "params":{"name":name,"arguments":args}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(response["result"]["structuredContent"]["error"], expected);
+        assert_ne!(response["result"]["structuredContent"]["exit_code"], 0);
+    }
 }

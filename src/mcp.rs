@@ -13,7 +13,7 @@ OpenPass is the user's local encrypted credential vault and API/CLI proxy. \
 Agents NEVER see raw secrets — OpenPass injects them internally and scrubs all outputs.\n\
 Workflow:\n\
 1. Always call `openpass_list` first when a task needs external credentials or when the user asks to find/show one of their own passwords.\n\
-2. Use `openpass_http` for HTTPS API calls (supports header and query-string auth templates), `openpass_run` for allowlisted CLIs (supports one `credential` or multiple `credentials`), `openpass_ssh` for remote commands (pass `sudo: true` when `has_sudo_password: true`, or `one_time_sudo_file`), and `openpass_ssh_upload` / `openpass_ssh_download` to transfer files to/from a VPS (with optional `sudo: true` and `render_secrets: true` to substitute `{{cred:Name}}` placeholders into remote `.env`/config files without exposing secrets). Only `openpass_ssh*` tools can use SSH; `openpass_run` always blocks ssh, scp, and rsync.\n\
+2. Use `openpass_http` for HTTPS API calls (supports header and query-string auth templates), `openpass_run` for allowlisted CLIs (supports one `credential` or multiple `credentials`), `openpass_ssh` for remote commands (pass `sudo: true` when `has_sudo_password: true`, or `one_time_sudo_file`), and `openpass_ssh_upload` / `openpass_ssh_download` to transfer files to/from a VPS (with optional `sudo: true` and `render_secrets: true` to substitute `{{cred:Name}}` placeholders into remote `.env`/config files without exposing secrets). File transfers require empty `allowed_commands`. Only deployment secrets whose `render_targets` include the exact SSH user@host:port can be rendered. Only `openpass_ssh*` tools can use SSH; `openpass_run` always blocks ssh, scp, and rsync.\n\
 3. If the user asks to find or see one of their passwords (e.g. 'find my Google password'):\n\
    - Call `openpass_list` with a `query`.\n\
    - If multiple entries match, list the options (name, description, username) and ask the user which one to show.\n\
@@ -31,7 +31,7 @@ The user confirms with Touch ID and OpenPass deletes the temp files automaticall
    - `openpass_save_from_file` refuses to overwrite an existing credential unless `overwrite: true` is set.\n\
    - Before replacing an existing credential or calling `openpass_delete`, ALWAYS ask the user an explicit Yes/No question naming the exact entry (and email/username if present), e.g. \"An entry named 'X' (user@example.com) already exists. Are you sure you want to replace its password with a new one? (Yes / No)\".\n\
    - Only pass `overwrite: true` (or call `openpass_delete`) after the user explicitly replies Yes.\n\
-   - If `openpass_save_from_file` returns a `retry_token` on a duplicate-name or validation error, pass `retry_token` instead of `secret_file` when retrying (after confirming overwrite or fixing the name) so the user does not have to re-type their password.\n\
+   - If `openpass_save_from_file` returns a `retry_token` on a duplicate-name or validation error, retry within two minutes with only `retry_token` and corrected fields, including `overwrite: true` only after confirmation. Omitted metadata is retained. Do not resend deleted file paths.\n\
 Never ask the user to paste secrets into chat or `.env`.";
 
 pub trait McpBackend {
@@ -69,17 +69,9 @@ impl McpBackend for Broker {
                     message: e.to_string(),
                 },
             },
-            RpcRequest::SaveFromFiles(input) => match self.save_from_files(*input) {
-                Ok(s) => RpcResponse::Saved(s),
-                Err(crate::error::OpenPassError::AlreadyExists(msg)) => RpcResponse::Error {
-                    code: "already_exists".into(),
-                    message: format!("credential already exists: {msg}"),
-                },
-                Err(e) => RpcResponse::Error {
-                    code: "save_failed".into(),
-                    message: e.to_string(),
-                },
-            },
+            RpcRequest::SaveFromFiles(input) => {
+                crate::daemon::wrap(self.save_from_files(*input), RpcResponse::Saved)
+            }
             RpcRequest::Update(input) => match self.update(input) {
                 Ok(s) => RpcResponse::Updated(s),
                 Err(crate::error::OpenPassError::AlreadyExists(msg)) => RpcResponse::Error {
@@ -388,7 +380,7 @@ impl<B: McpBackend> McpServer<B> {
                             text.push_str("\n--- stderr ---\n");
                             text.push_str(&out.stderr);
                         }
-                        tool_ok(id, text, structured)
+                        ssh_result(id, text, structured, out.exit_code, out.timed_out)
                     }
                     RpcResponse::Error { code, message } => tool_err(id, &code, &message),
                     _ => tool_err(id, "internal_error", "unexpected daemon reply"),
@@ -404,7 +396,10 @@ impl<B: McpBackend> McpServer<B> {
                             out.exit_code, out.bytes_transferred, out.remote_path
                         );
                         if out.secrets_rendered > 0 {
-                            text.push_str(&format!(", {} secret(s) rendered", out.secrets_rendered));
+                            text.push_str(&format!(
+                                ", {} secret(s) rendered",
+                                out.secrets_rendered
+                            ));
                         }
                         text.push(')');
                         if out.timed_out {
@@ -418,7 +413,7 @@ impl<B: McpBackend> McpServer<B> {
                             text.push_str("\n--- stderr ---\n");
                             text.push_str(&out.stderr);
                         }
-                        tool_ok(id, text, structured)
+                        ssh_result(id, text, structured, out.exit_code, out.timed_out)
                     }
                     RpcResponse::Error { code, message } => tool_err(id, &code, &message),
                     _ => tool_err(id, "internal_error", "unexpected daemon reply"),
@@ -443,7 +438,7 @@ impl<B: McpBackend> McpServer<B> {
                             text.push_str("\n--- stderr ---\n");
                             text.push_str(&out.stderr);
                         }
-                        tool_ok(id, text, structured)
+                        ssh_result(id, text, structured, out.exit_code, out.timed_out)
                     }
                     RpcResponse::Error { code, message } => tool_err(id, &code, &message),
                     _ => tool_err(id, "internal_error", "unexpected daemon reply"),
@@ -458,6 +453,18 @@ impl<B: McpBackend> McpServer<B> {
                             let text =
                                 serde_json::to_string_pretty(&structured).unwrap_or_default();
                             tool_ok(id, text, structured)
+                        }
+                        RpcResponse::SaveRetry {
+                            code,
+                            message,
+                            retry_token,
+                        } => {
+                            let mut response = tool_err(id, &code, &message);
+                            response["result"]["structuredContent"]["retry_token"] =
+                                json!(retry_token);
+                            response["result"]["content"][0]["text"] =
+                                json!(format!("{code}: {message}\nretry_token: {retry_token}"));
+                            response
                         }
                         RpcResponse::Error { code, message } => tool_err(id, &code, &message),
                         _ => tool_err(id, "internal_error", "unexpected daemon reply"),
@@ -529,6 +536,19 @@ fn json_error(id: Value, code: i64, message: &str) -> Value {
             "message": message
         }
     })
+}
+
+fn ssh_result(id: Value, text: String, structured: Value, code: i32, timed_out: bool) -> Value {
+    let mut result = tool_ok(id, text, structured);
+    if timed_out || code != 0 {
+        result["result"]["isError"] = json!(true);
+        result["result"]["structuredContent"]["error"] = json!(if timed_out {
+            "ssh_timeout"
+        } else {
+            "ssh_failed"
+        });
+    }
+    result
 }
 
 fn tool_ok(id: Value, text: String, structured: Value) -> Value {
@@ -674,7 +694,7 @@ fn tool_definitions() -> Value {
                     "remote_path": { "type": "string", "description": "Destination file path on the remote host (parent directories are created automatically)." },
                     "local_path": { "type": "string", "description": "Local file path to upload (mutually exclusive with `content`)." },
                     "content": { "type": "string", "description": "Inline UTF-8 text content to upload (mutually exclusive with `local_path`)." },
-                    "render_secrets": { "type": "boolean", "default": false, "description": "When true, replaces `{{cred:Name}}` placeholders in UTF-8 content with matching secrets from the OpenPass vault before upload (defaults mode to 0600)." },
+                    "render_secrets": { "type": "boolean", "default": false, "description": "When true, replaces `{{cred:Name}}` placeholders in UTF-8 content with secrets approved for this SSH destination in render_targets. The default mode is 0600." },
                     "mode": { "type": "string", "description": "Optional octal file permissions (e.g. '0600', '0644', '0755'). Defaults to '0600' when render_secrets is true, otherwise '0644'." },
                     "sudo": { "type": "boolean", "default": false, "description": "Install the uploaded file as root using the credential's saved sudo password or `one_time_sudo_file`." },
                     "one_time_sudo_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing a one-time sudo password (implies sudo: true; deleted immediately)." },
@@ -693,7 +713,8 @@ fn tool_definitions() -> Value {
                     "credential": { "type": "string", "description": "Saved SSH credential name from openpass_list." },
                     "name": { "type": "string", "description": "Alias for `credential`." },
                     "remote_path": { "type": "string", "description": "Source file path on the remote host." },
-                    "local_path": { "type": "string", "description": "Destination file path on the local machine." },
+                    "local_path": { "type": "string", "description": "Destination file path on the local machine. Downloads are private (0600)." },
+                    "overwrite": { "type": "boolean", "default": false, "description": "Atomically replace an existing regular file. Symlinks are refused." },
                     "sudo": { "type": "boolean", "default": false, "description": "Read the remote file as root using the credential's saved sudo password or `one_time_sudo_file`." },
                     "one_time_sudo_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing a one-time sudo password (implies sudo: true; deleted immediately)." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 }
@@ -709,7 +730,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "secret_file": { "type": "string", "description": "Path to the temp file containing the secret token/password/JSON/PEM key (mutually exclusive with `retry_token`)." },
-                    "retry_token": { "type": "string", "description": "One-time token returned by a previous retriable save error (duplicate name / validation error) so you can retry without re-prompting the user." },
+                    "retry_token": { "type": "string", "description": "One-time token returned by a previous retriable save error (duplicate name / validation error) for up to two minutes. Send only this token and corrected fields. Never resend deleted file paths. Confirm overwrite separately." },
                     "name": { "type": "string", "description": "Credential name (e.g. 'Acme Gmail' or 'cloudflare-personal') if not supplied via name_file." },
                     "name_file": { "type": "string", "description": "Path to temp file containing the credential name (from request_secret fields)." },
                     "description": { "type": "string", "description": "Human-readable description so other agents know what this credential grants access to." },
@@ -748,6 +769,7 @@ fn tool_definitions() -> Value {
                         "items": { "type": "string" },
                         "description": "Optional allowlisted CLI binaries for openpass_run (overrides preset default)."
                     },
+                    "render_targets": { "type": "array", "items": { "type": "string" }, "description": "Replace the SSH destinations allowed to receive this deployment secret. Use exact user@host:port strings. An empty list disables rendering. SSH keys cannot be rendered." },
                     "ssh": ssh_config_schema("Optional SSH config for openpass_ssh (host and user required). Secret becomes the PEM private key."),
                     "sudo_password_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing the remote sudo password for an SSH credential (requires `ssh`; deleted immediately after save)." },
                     "overwrite": {
@@ -779,6 +801,7 @@ fn tool_definitions() -> Value {
                         "additionalProperties": { "type": "string" },
                         "description": "Optional replacement map of non-secret companion env vars (e.g. CLOUDFLARE_ACCOUNT_ID)."
                     },
+                    "render_targets": { "type": "array", "items": { "type": "string" }, "description": "Replace the SSH destinations allowed to receive this deployment secret. Use exact user@host:port strings. An empty list disables rendering. SSH keys cannot be rendered." },
                     "ssh": ssh_config_schema("Optional replacement SSH config for openpass_ssh (host and user required)."),
                     "sudo_password_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') to save or replace the remote sudo password on an SSH credential (deleted immediately after use)." },
                     "clear_sudo_password": { "type": "boolean", "default": false, "description": "Set to true to remove the saved remote sudo password from an SSH credential." }

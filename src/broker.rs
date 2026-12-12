@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rand::RngCore;
@@ -57,7 +57,9 @@ where
     }
 }
 
-fn parse_string_map_value(val: serde_json::Value) -> std::result::Result<BTreeMap<String, String>, String> {
+fn parse_string_map_value(
+    val: serde_json::Value,
+) -> std::result::Result<BTreeMap<String, String>, String> {
     let val = match val {
         serde_json::Value::String(s) => {
             let trimmed = s.trim();
@@ -108,21 +110,23 @@ pub struct SaveFromFilesRequest {
     #[serde(default)]
     pub preset: Option<String>,
     #[serde(default)]
-    pub tags: Vec<String>,
+    pub tags: Option<Vec<String>>,
     #[serde(default)]
-    pub origins: Vec<String>,
+    pub origins: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_opt_string_map_lenient")]
     pub headers: Option<BTreeMap<String, String>>,
     #[serde(default, deserialize_with = "deserialize_opt_string_map_lenient")]
     pub query_params: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub env_var: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_string_map_lenient")]
-    pub extra_env: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_map_lenient")]
+    pub extra_env: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub allowed_clis: Option<Vec<String>>,
     #[serde(default)]
     pub ssh: Option<SshConfig>,
+    #[serde(default)]
+    pub render_targets: Option<Vec<String>>,
     #[serde(default)]
     pub sudo_password_file: Option<String>,
     #[serde(default)]
@@ -144,6 +148,8 @@ pub struct UpdateCredentialRequest {
     pub extra_env: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub ssh: Option<SshConfig>,
+    #[serde(default)]
+    pub render_targets: Option<Vec<String>>,
     #[serde(default)]
     pub sudo_password_file: Option<String>,
     #[serde(default)]
@@ -252,6 +258,8 @@ pub struct SshDownloadRequest {
     pub remote_path: String,
     pub local_path: String,
     #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
     pub sudo: bool,
     #[serde(default)]
     pub one_time_sudo_file: Option<String>,
@@ -260,16 +268,21 @@ pub struct SshDownloadRequest {
 }
 
 struct PendingSave {
-    secret: Zeroizing<String>,
-    sudo_password: Option<Zeroizing<String>>,
+    input: SaveCredentialInput,
     expires_at: Instant,
+}
+
+#[derive(Default)]
+struct PendingSaves {
+    entries: BTreeMap<String, PendingSave>,
+    cleaning: bool,
 }
 
 /// Core OpenPass broker service. Holds no plaintext-getter APIs.
 pub struct Broker {
     vault: Mutex<VaultManager>,
     revealer: Box<dyn SecretRevealer>,
-    pending_saves: Mutex<BTreeMap<String, PendingSave>>,
+    pending_saves: Arc<Mutex<PendingSaves>>,
 }
 
 impl Broker {
@@ -281,17 +294,37 @@ impl Broker {
         Self {
             vault: Mutex::new(vault),
             revealer,
-            pending_saves: Mutex::new(BTreeMap::new()),
+            pending_saves: Arc::default(),
         }
     }
 
-    fn stash_pending_save(
-        &self,
-        secret: Zeroizing<String>,
-        sudo_password: Option<Zeroizing<String>>,
-    ) -> Option<String> {
-        let mut map = self.pending_saves.lock().ok()?;
+    fn stash_pending_save(&self, pending: PendingSave) -> Option<String> {
+        let mut saves = self.pending_saves.lock().ok()?;
         let now = Instant::now();
+        if pending.expires_at <= now {
+            return None;
+        }
+        if !saves.cleaning {
+            let weak = Arc::downgrade(&self.pending_saves);
+            std::thread::Builder::new()
+                .spawn(move || {
+                    while let Some(store) = weak.upgrade() {
+                        let Ok(mut saves) = store.lock() else { break };
+                        let now = Instant::now();
+                        saves.entries.retain(|_, v| v.expires_at > now);
+                        let Some(next) = saves.entries.values().map(|v| v.expires_at).min() else {
+                            saves.cleaning = false;
+                            break;
+                        };
+                        drop(saves);
+                        drop(store);
+                        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                    }
+                })
+                .ok()?;
+            saves.cleaning = true;
+        }
+        let map = &mut saves.entries;
         map.retain(|_, v| v.expires_at > now);
         while map.len() >= MAX_PENDING_SAVES {
             if let Some(oldest_key) = map
@@ -311,14 +344,7 @@ impl Broker {
             use std::fmt::Write;
             let _ = write!(&mut token, "{b:02x}");
         }
-        map.insert(
-            token.clone(),
-            PendingSave {
-                secret,
-                sudo_password,
-                expires_at: now + PENDING_SAVE_TTL,
-            },
-        );
+        map.insert(token.clone(), pending);
         Some(token)
     }
 
@@ -328,8 +354,8 @@ impl Broker {
             .lock()
             .map_err(|_| OpenPassError::Daemon("pending save lock poisoned".into()))?;
         let now = Instant::now();
-        map.retain(|_, v| v.expires_at > now);
-        map.remove(token.trim()).ok_or_else(|| {
+        map.entries.retain(|_, v| v.expires_at > now);
+        map.entries.remove(token.trim()).ok_or_else(|| {
             OpenPassError::InvalidArgument(
                 "retry_token is invalid or expired; request the secret again".into(),
             )
@@ -392,91 +418,57 @@ impl Broker {
             _ => None,
         };
 
-        let (secret, pending_sudo) = match (secret_from_file, req.retry_token.as_deref()) {
-            (Some(res), None) => (res?, None),
-            (None, Some(tok)) if !tok.trim().is_empty() => {
-                let staged = self.take_pending_save(tok)?;
-                (staged.secret, staged.sudo_password)
-            }
-            (Some(_), Some(_)) => {
+        let name = name_from_file.transpose()?.or(req.name);
+        let description = desc_from_file.transpose()?.or(req.description);
+        let username = user_from_file.transpose()?.or(req.username);
+        let url = url_from_file.transpose()?.or(req.url);
+        let sudo_password = sudo_from_file.transpose()?;
+        let mut pending = match (secret_from_file, req.retry_token.as_deref()) {
+            (Some(res), None) => PendingSave {
+                input: SaveCredentialInput {
+                    secret: res?,
+                    ..Default::default()
+                },
+                expires_at: Instant::now() + PENDING_SAVE_TTL,
+            },
+            (None, Some(tok)) if !tok.trim().is_empty() => self.take_pending_save(tok)?,
+            _ => {
                 return Err(OpenPassError::InvalidArgument(
-                    "specify either 'secret_file' or 'retry_token', not both".into(),
+                    "specify exactly one of 'secret_file' or 'retry_token'".into(),
                 ));
             }
-            (None, _) => {
-                return Err(OpenPassError::InvalidArgument(
-                    "specify either 'secret_file' or 'retry_token'".into(),
-                ));
-            }
         };
-
-        let name = match name_from_file {
-            Some(res) => res?,
-            None => req.name.unwrap_or_default(),
-        };
-        let description = match desc_from_file {
-            Some(res) => res?,
-            None => req.description.unwrap_or_default(),
-        };
-        let username = match user_from_file {
-            Some(res) => Some(res?),
-            None => req.username,
-        };
-        let url = match url_from_file {
-            Some(res) => Some(res?),
-            None => req.url,
-        };
-        let sudo_password = match sudo_from_file {
-            Some(res) => Some(res?),
-            None => pending_sudo,
-        };
-
-        let secret_backup = secret.clone();
-        let sudo_backup = sudo_password.clone();
-
-        let input = SaveCredentialInput {
-            name,
-            description,
-            username,
-            url,
-            preset: req.preset,
-            tags: req.tags,
-            origins: req.origins,
-            headers: req.headers,
-            query_params: req.query_params,
-            env_var: req.env_var,
-            extra_env: req.extra_env,
-            allowed_clis: req.allowed_clis,
-            ssh: req.ssh,
-            sudo_password,
-            secret,
+        let prev = pending.input;
+        pending.input = SaveCredentialInput {
+            name: name.unwrap_or(prev.name),
+            description: description.unwrap_or(prev.description),
+            username: username.or(prev.username),
+            url: url.or(prev.url),
+            preset: req.preset.or(prev.preset),
+            tags: req.tags.unwrap_or(prev.tags),
+            origins: req.origins.unwrap_or(prev.origins),
+            headers: req.headers.or(prev.headers),
+            query_params: req.query_params.or(prev.query_params),
+            render_targets: req.render_targets.unwrap_or(prev.render_targets),
+            env_var: req.env_var.or(prev.env_var),
+            extra_env: req.extra_env.unwrap_or(prev.extra_env),
+            allowed_clis: req.allowed_clis.or(prev.allowed_clis),
+            ssh: req.ssh.or(prev.ssh),
+            sudo_password: sudo_password.or(prev.sudo_password),
+            secret: prev.secret,
             overwrite: req.overwrite,
         };
-        let mgr = self
-            .vault
-            .lock()
-            .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
-        match mgr.save_credential(input) {
-            Ok(summary) => Ok(summary),
-            Err(OpenPassError::AlreadyExists(msg)) => {
-                if let Some(tok) = self.stash_pending_save(secret_backup, sudo_backup) {
-                    Err(OpenPassError::AlreadyExists(format!(
-                        "{msg} [retry_token: {tok} — pass retry_token instead of secret_file to retry without asking the user to re-enter the password]"
-                    )))
-                } else {
-                    Err(OpenPassError::AlreadyExists(msg))
+        match self.save_direct(pending.input.clone()) {
+            Err(source @ (OpenPassError::AlreadyExists(_) | OpenPassError::InvalidArgument(_))) => {
+                match self.stash_pending_save(pending) {
+                    Some(retry_token) => Err(OpenPassError::RetryableSave {
+                        source: Box::new(source),
+                        retry_token,
+                    }),
+                    None => Err(source),
                 }
             }
-            Err(OpenPassError::InvalidArgument(msg)) => {
-                if let Some(tok) = self.stash_pending_save(secret_backup, sudo_backup) {
-                    Err(OpenPassError::InvalidArgument(format!(
-                        "{msg} [retry_token: {tok} — pass retry_token instead of secret_file to retry without asking the user to re-enter the password]"
-                    )))
-                } else {
-                    Err(OpenPassError::InvalidArgument(msg))
-                }
-            }
-            Err(e) => Err(e),
+            result => result,
         }
     }
 
@@ -517,6 +509,7 @@ impl Broker {
         let input = UpdateCredentialInput {
             name: req.name,
             new_name: req.new_name,
+            render_targets: req.render_targets,
             description: req.description,
             username: req.username,
             tags: req.tags,
@@ -719,6 +712,7 @@ impl Broker {
             (entry, all_secrets, mgr.home_dir().to_path_buf())
         };
         let input = SshDownloadInput {
+            overwrite: req.overwrite,
             remote_path: req.remote_path,
             local_path: req.local_path,
             sudo: req.sudo || one_time_sudo.is_some(),
@@ -744,7 +738,8 @@ impl Broker {
         let has_single = req.credential.is_some();
         let has_multi = !req.credentials.is_empty();
         let has_one_time = req.one_time_secret_file.is_some();
-        let mode_count = usize::from(has_single) + usize::from(has_multi) + usize::from(has_one_time);
+        let mode_count =
+            usize::from(has_single) + usize::from(has_multi) + usize::from(has_one_time);
         if mode_count > 1 {
             if let Some(ref p) = req.one_time_secret_file {
                 let _ = read_and_delete_secret_file(Path::new(p));

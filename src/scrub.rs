@@ -7,7 +7,20 @@ pub const REDACTED: &str = "[REDACTED]";
 /// percent-encoded, and Base64 variants) from `input`, returning a UTF-8 string
 /// bounded to `max_bytes`.
 pub fn scrub_text(input: &[u8], secrets: &[&str], max_bytes: usize) -> String {
-    let mut needles: Vec<Vec<u8>> = Vec::new();
+    scrub_with_exact(input, secrets, &[], max_bytes)
+}
+
+pub(crate) fn scrub_with_exact(
+    input: &[u8],
+    secrets: &[&str],
+    exact: &[&str],
+    max_bytes: usize,
+) -> String {
+    let mut needles: Vec<Vec<u8>> = exact
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
     for &secret in secrets {
         // Skip empty or tiny (< 4 byte) values to avoid corrupting normal output
         if secret.len() < 4 {
@@ -46,6 +59,10 @@ fn push_secret_variants(secret: &str, needles: &mut Vec<Vec<u8>>) {
     }
 
     // Percent-encoded form
+    let form: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+    if form != secret {
+        needles.push(form.into_bytes());
+    }
     let pct_upper = percent_encode_all_special(secret, true);
     if pct_upper != secret {
         needles.push(pct_upper.into_bytes());

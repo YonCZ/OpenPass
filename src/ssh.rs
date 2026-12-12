@@ -52,6 +52,8 @@ pub struct SshDownloadInput {
     pub remote_path: String,
     pub local_path: String,
     #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
     pub sudo: bool,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
@@ -117,7 +119,9 @@ pub fn execute_credential_ssh_with_bin(
                     entry.name
                 ))
             })?;
-        if pw.is_empty() || pw.len() > 4096 || pw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+        if pw.is_empty()
+            || pw.len() > 4096
+            || pw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
         {
             return Err(OpenPassError::InvalidArgument(
                 "sudo_password must be a single line (1-4096 bytes) with no NUL or newline characters"
@@ -276,13 +280,7 @@ pub fn execute_credential_ssh_upload_with_bin(
     all_secrets: &[Zeroizing<String>],
     vault_home_dir: Option<&Path>,
 ) -> Result<SshTransferOutput> {
-    let cfg = entry.ssh.as_ref().ok_or_else(|| {
-        OpenPassError::SshNotAllowed(format!(
-            "credential '{}' has no ssh config; save it with an ssh object containing host and user",
-            entry.name
-        ))
-    })?;
-
+    let cfg = transfer_config(entry)?;
     let remote_path = validate_path_arg(&input.remote_path, "remote_path")?;
     let mode = validate_octal_mode(input.mode.as_deref(), input.render_secrets)?;
     let sudo_password = resolve_sudo_password(entry, input.sudo, one_time_sudo_password)?;
@@ -334,9 +332,7 @@ pub fn execute_credential_ssh_upload_with_bin(
 
     let (payload, secrets_rendered) = if input.render_secrets {
         let text = std::str::from_utf8(&raw_bytes).map_err(|_| {
-            OpenPassError::InvalidArgument(
-                "render_secrets requires UTF-8 text input".into(),
-            )
+            OpenPassError::InvalidArgument("render_secrets requires UTF-8 text input".into())
         })?;
         render_secret_placeholders(text, secret_lookup)?
     } else {
@@ -397,8 +393,9 @@ pub fn execute_credential_ssh_upload_with_bin(
 
     let output = run_child_capped(child, Duration::from_secs(timeout_secs))?;
     if let Some(handle) = stdin_writer
-        && let Ok(Err(e)) = handle.join()
-        && e.kind() != std::io::ErrorKind::BrokenPipe
+        && let Err(e) = handle
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("upload writer stopped")))
         && output.exit_code == 0
     {
         return Err(OpenPassError::Runner(format!(
@@ -463,17 +460,12 @@ pub fn execute_credential_ssh_download_with_bin(
     all_secrets: &[Zeroizing<String>],
     vault_home_dir: Option<&Path>,
 ) -> Result<SshTransferOutput> {
-    let cfg = entry.ssh.as_ref().ok_or_else(|| {
-        OpenPassError::SshNotAllowed(format!(
-            "credential '{}' has no ssh config; save it with an ssh object containing host and user",
-            entry.name
-        ))
-    })?;
-
+    let cfg = transfer_config(entry)?;
     let remote_path = validate_path_arg(&input.remote_path, "remote_path")?;
     let local_path = validate_path_arg(&input.local_path, "local_path")?;
     let local_dest = Path::new(&local_path);
     reject_vault_home_path(local_dest, vault_home_dir)?;
+    check_download_destination(local_dest, input.overwrite)?;
 
     let sudo_password = resolve_sudo_password(entry, input.sudo, one_time_sudo_password)?;
     let base_cmd = format!("cat -- {}", shell_single_quote(&remote_path));
@@ -549,22 +541,7 @@ pub fn execute_credential_ssh_download_with_bin(
     }
 
     let bytes_transferred = if output.exit_code == 0 && !output.timed_out {
-        if let Some(parent) = local_dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| {
-                OpenPassError::Storage(format!(
-                    "cannot create parent dir for '{}': {e}",
-                    local_dest.display()
-                ))
-            })?;
-        }
-        fs::write(local_dest, output.stdout.as_slice()).map_err(|e| {
-            OpenPassError::Storage(format!(
-                "failed to write downloaded file '{}': {e}",
-                local_dest.display()
-            ))
-        })?;
+        write_download(local_dest, &output.stdout, input.overwrite, vault_home_dir)?;
         output.stdout.len()
     } else {
         0
@@ -580,6 +557,60 @@ pub fn execute_credential_ssh_download_with_bin(
         stderr,
         timed_out: output.timed_out,
     })
+}
+
+fn transfer_config(entry: &CredentialEntry) -> Result<&crate::vault::SshConfig> {
+    let cfg = entry.ssh.as_ref().ok_or_else(|| {
+        OpenPassError::SshNotAllowed(format!("credential '{}' has no ssh config", entry.name))
+    })?;
+    if !cfg.allowed_commands.is_empty() {
+        return Err(OpenPassError::SshNotAllowed(
+            "file transfers require an SSH credential without command restrictions".into(),
+        ));
+    }
+    Ok(cfg)
+}
+
+fn check_download_destination(path: &Path, overwrite: bool) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Err(OpenPassError::InvalidArgument(
+            "download destination must be a regular file, not a symlink or directory".into(),
+        )),
+        Ok(_) if !overwrite => Err(OpenPassError::InvalidArgument(
+            "download destination exists. Choose a new path or set overwrite to true".into(),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(OpenPassError::Storage(format!(
+            "cannot inspect download destination: {e}"
+        ))),
+    }
+}
+
+fn write_download(path: &Path, data: &[u8], overwrite: bool, home: Option<&Path>) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| OpenPassError::InvalidArgument("missing download file name".into()))?;
+    let storage = |e| OpenPassError::Storage(format!("cannot save download: {e}"));
+    fs::create_dir_all(parent).map_err(storage)?;
+    let parent = fs::canonicalize(parent).map_err(storage)?;
+    let dest = parent.join(name);
+    reject_vault_home_path(&dest, home)?;
+    check_download_destination(&dest, overwrite)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(storage)?;
+    tmp.write_all(data).map_err(storage)?;
+    tmp.as_file().sync_all().map_err(storage)?;
+    if overwrite {
+        tmp.persist(dest)
+    } else {
+        tmp.persist_noclobber(dest)
+    }
+    .map_err(|e| storage(e.error))?;
+    Ok(())
 }
 
 /// Replaces `{{cred:<Credential Name>}}` placeholders with matching vault secrets.
@@ -608,7 +639,9 @@ pub fn render_secret_placeholders(
         }
         let secret = lookup
             .get(cred_name)
-            .ok_or_else(|| OpenPassError::NotFound(cred_name.to_string()))?;
+            .ok_or_else(|| OpenPassError::SshNotAllowed(format!(
+                "credential '{cred_name}' is unavailable for this SSH destination. Check render_targets in openpass_list"
+            )))?;
         out.push_str(secret.as_str());
         if out.len() > MAX_TRANSFER_BYTES {
             return Err(OpenPassError::InvalidArgument(format!(

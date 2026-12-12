@@ -11,6 +11,12 @@ pub enum OpenPassError {
     #[error("credential already exists: {0}")]
     AlreadyExists(String),
 
+    #[error("{source}")]
+    RetryableSave {
+        source: Box<OpenPassError>,
+        retry_token: String,
+    },
+
     #[error("owner authentication denied or cancelled")]
     AuthDenied,
 
@@ -52,6 +58,9 @@ pub enum OpenPassError {
 
     #[error("command execution failed: {0}")]
     Runner(String),
+
+    #[error("remote process exited with status {0}")]
+    RemoteExit(u8),
 
     #[error("daemon error: {0}")]
     Daemon(String),

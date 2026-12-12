@@ -75,6 +75,52 @@ pub struct SshConfig {
     pub allowed_commands: Vec<String>,
 }
 
+impl SshConfig {
+    pub fn render_target(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host, self.port)
+    }
+}
+
+fn normalize_render_targets(targets: Vec<String>) -> Result<Vec<String>> {
+    let mut result = Vec::new();
+    for target in targets {
+        let invalid = || {
+            OpenPassError::InvalidArgument(
+                "render_targets must contain SSH destinations in user@host:port format".into(),
+            )
+        };
+        let (user, address) = target.split_once('@').ok_or_else(invalid)?;
+        let (host, port) = address.rsplit_once(':').ok_or_else(invalid)?;
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(invalid)?;
+        result.push(format!(
+            "{}@{}:{port}",
+            normalize_ssh_user(user)?,
+            normalize_ssh_host(host)?
+        ));
+    }
+    result.sort();
+    result.dedup();
+    Ok(result)
+}
+
+fn validate_render_policy(targets: &[String], ssh: bool, secret: &str) -> Result<()> {
+    if !targets.is_empty()
+        && (ssh
+            || secret
+                .lines()
+                .any(|line| pem_private_key_footer(line.trim()).is_some()))
+    {
+        return Err(OpenPassError::InvalidArgument(
+            "SSH credentials and private keys cannot be rendered".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn default_ssh_port() -> u16 {
     22
 }
@@ -99,6 +145,8 @@ pub struct CredentialEntry {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub query_params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub render_targets: Vec<String>,
     #[serde(default)]
     pub env_var: Option<String>,
     #[serde(default)]
@@ -156,6 +204,8 @@ pub struct CredentialSummary {
     pub header_names: Vec<String>,
     #[serde(default)]
     pub query_param_names: Vec<String>,
+    #[serde(default)]
+    pub render_targets: Vec<String>,
     pub env_var: Option<String>,
     pub extra_env: BTreeMap<String, String>,
     pub allowed_clis: Vec<String>,
@@ -178,6 +228,7 @@ impl From<&CredentialEntry> for CredentialSummary {
             tags: entry.tags.clone(),
             origins: entry.origins.clone(),
             header_names: entry.headers.keys().cloned().collect(),
+            render_targets: entry.render_targets.clone(),
             query_param_names: entry.query_params.keys().cloned().collect(),
             env_var: entry.env_var.clone(),
             extra_env: entry.extra_env.clone(),
@@ -191,7 +242,7 @@ impl From<&CredentialEntry> for CredentialSummary {
 }
 
 /// Input specification for creating or updating a credential.
-#[derive(Debug, Clone)]
+#[derive(Clone, Default)]
 pub struct SaveCredentialInput {
     pub name: String,
     pub description: String,
@@ -202,6 +253,7 @@ pub struct SaveCredentialInput {
     pub origins: Vec<String>,
     pub headers: Option<BTreeMap<String, String>>,
     pub query_params: Option<BTreeMap<String, String>>,
+    pub render_targets: Vec<String>,
     pub env_var: Option<String>,
     pub extra_env: BTreeMap<String, String>,
     pub allowed_clis: Option<Vec<String>>,
@@ -218,6 +270,7 @@ pub struct SaveCredentialInput {
 pub struct UpdateCredentialInput {
     pub name: String,
     pub new_name: Option<String>,
+    pub render_targets: Option<Vec<String>>,
     pub description: Option<String>,
     pub username: Option<String>,
     pub tags: Option<Vec<String>>,
@@ -599,9 +652,21 @@ impl VaultManager {
             .cloned()
             .ok_or_else(|| OpenPassError::NotFound(name.to_string()))?;
         let all_secrets = collect_all_secrets(&data);
+        let target = entry.ssh.as_ref().map(SshConfig::render_target);
         let lookup = data
             .credentials
             .iter()
+            .filter(|(_, v)| {
+                target
+                    .as_ref()
+                    .is_some_and(|t| v.render_targets.contains(t))
+                    && validate_render_policy(
+                        &v.render_targets,
+                        v.ssh.is_some() || v.preset.as_deref() == Some("ssh"),
+                        &v.secret,
+                    )
+                    .is_ok()
+            })
             .map(|(k, v)| (k.clone(), v.secret.clone()))
             .collect();
         Ok((entry, lookup, all_secrets))
@@ -688,6 +753,8 @@ impl VaultManager {
                 preset_spec.is_some() || !origins.is_empty(),
             )?
         };
+        let render_targets = normalize_render_targets(input.render_targets)?;
+        validate_render_policy(&render_targets, is_ssh, &secret)?;
         let ssh = match input.ssh.take() {
             Some(cfg) => Some(validate_ssh_config(&cfg)?),
             None => None,
@@ -806,6 +873,14 @@ impl VaultManager {
         } else {
             format!("save credential '{name}' ({target_desc}) to OpenPass")
         };
+        let reason = if render_targets.is_empty() {
+            reason
+        } else {
+            format!(
+                "allow secret uploads to {} and {reason}",
+                render_targets.join(", ")
+            )
+        };
         self.authenticator.authenticate(&reason)?;
 
         let now = now_epoch();
@@ -825,6 +900,7 @@ impl VaultManager {
             origins,
             headers,
             query_params,
+            render_targets,
             env_var,
             extra_env,
             allowed_clis,
@@ -845,6 +921,7 @@ impl VaultManager {
     pub fn update_credential(&self, input: UpdateCredentialInput) -> Result<CredentialSummary> {
         let old_name = validate_credential_name(&input.name)?;
         if input.new_name.is_none()
+            && input.render_targets.is_none()
             && input.description.is_none()
             && input.username.is_none()
             && input.tags.is_none()
@@ -853,7 +930,7 @@ impl VaultManager {
             && input.sudo_password.is_none()
         {
             return Err(OpenPassError::InvalidArgument(
-                "provide at least one field to update (new_name, description, username, tags, extra_env, ssh, or sudo_password)"
+                "provide at least one field to update (new_name, description, username, tags, extra_env, render_targets, ssh, or sudo_password)"
                     .into(),
             ));
         }
@@ -936,15 +1013,24 @@ impl VaultManager {
         let Some(existing) = data.credentials.get(&old_name) else {
             return Err(OpenPassError::NotFound(old_name));
         };
-        if matches!(new_sudo_password, Some(Some(_)))
-            && new_ssh.is_none()
-            && existing.ssh.is_none()
+        if matches!(new_sudo_password, Some(Some(_))) && new_ssh.is_none() && existing.ssh.is_none()
         {
             return Err(OpenPassError::InvalidArgument(
                 "sudo_password requires an ssh config on the credential".into(),
             ));
         }
 
+        let render_targets = input
+            .render_targets
+            .map(normalize_render_targets)
+            .transpose()?;
+        validate_render_policy(
+            render_targets.as_ref().unwrap_or(&existing.render_targets),
+            new_ssh.is_some()
+                || existing.ssh.is_some()
+                || existing.preset.as_deref() == Some("ssh"),
+            &existing.secret,
+        )?;
         let is_rename = match target_name.as_deref() {
             Some(new_n) if new_n != old_name => {
                 if data.credentials.contains_key(new_n) {
@@ -958,6 +1044,13 @@ impl VaultManager {
         };
 
         let sudo_suffix = match &new_sudo_password {
+            None if existing.sudo_password.is_some()
+                && new_ssh
+                    .as_ref()
+                    .is_some_and(|s| Some(s) != existing.ssh.as_ref()) =>
+            {
+                " (reuse saved sudo password on this target)"
+            }
             Some(Some(_)) => " (+ sudo password)",
             Some(None) => " (clear sudo password)",
             None => "",
@@ -984,6 +1077,14 @@ impl VaultManager {
         } else {
             format!("update metadata for credential '{old_name}' in OpenPass")
         };
+        let reason = match &render_targets {
+            Some(targets) if targets.is_empty() => format!("disable secret uploads and {reason}"),
+            Some(targets) => format!(
+                "allow secret uploads to {} and {reason}",
+                targets.join(", ")
+            ),
+            None => reason,
+        };
         self.authenticator.authenticate(&reason)?;
 
         let mut entry = data
@@ -1005,6 +1106,9 @@ impl VaultManager {
         }
         if let Some(extra) = new_extra_env {
             entry.extra_env = extra;
+        }
+        if let Some(targets) = render_targets {
+            entry.render_targets = targets;
         }
         if let Some(ssh) = new_ssh {
             entry.ssh = Some(ssh);
@@ -1394,4 +1498,86 @@ fn write_file_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{FileKeyStore, StaticAuthenticator};
+
+    #[test]
+    fn upload_lookup_is_scoped_to_the_approved_user_host_and_port() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = VaultManager::new(
+            home.path().to_path_buf(),
+            Box::new(FileKeyStore::new(home.path().join("test.key"))),
+            Box::new(StaticAuthenticator { allow: true }),
+        )
+        .unwrap();
+        let key = "-----BEGIN PRIVATE KEY-----\nZHVtbXktdGVzdC1rZXk=\n-----END PRIVATE KEY-----\n";
+        let server = |name: &str, user: &str, host: &str, port: u16| SaveCredentialInput {
+            name: name.into(),
+            description: "Test server".into(),
+            secret: Zeroizing::new(key.into()),
+            ssh: Some(SshConfig {
+                host: host.into(),
+                user: user.into(),
+                port,
+                known_hosts: None,
+                host_key: None,
+                allowed_commands: vec![],
+            }),
+            ..Default::default()
+        };
+        let approved = vec!["deploy@example.org:22".to_string()];
+        for input in [
+            server("prod", "deploy", "example.org", 22),
+            server("other-port", "deploy", "example.org", 2222),
+            server("other-user", "user", "example.org", 22),
+            server("other-host", "deploy", "example.net", 22),
+        ] {
+            vault.save_credential(input).unwrap();
+        }
+        let plain = |name: &str| SaveCredentialInput {
+            name: name.into(),
+            description: "Test value".into(),
+            secret: Zeroizing::new("mock-deployment-value".into()),
+            ..Default::default()
+        };
+        vault.save_credential(plain("login")).unwrap();
+        vault.save_credential(plain("token")).unwrap();
+        let lookup = |name| vault.get_with_secret_lookup(name).unwrap().1;
+        assert!(lookup("prod").is_empty());
+        let allow = |name: &str, targets| UpdateCredentialInput {
+            name: name.into(),
+            render_targets: Some(targets),
+            ..Default::default()
+        };
+        assert!(
+            vault
+                .update_credential(allow("prod", approved.clone()))
+                .is_err()
+        );
+        assert!(
+            vault
+                .update_credential(allow("token", vec!["*".into()]))
+                .is_err()
+        );
+        assert!(
+            vault
+                .save_credential(SaveCredentialInput {
+                    render_targets: approved.clone(),
+                    secret: Zeroizing::new(key.into()),
+                    ..plain("bare-key")
+                })
+                .is_err()
+        );
+        vault.update_credential(allow("token", approved)).unwrap();
+        assert_eq!(lookup("prod").keys().collect::<Vec<_>>(), vec!["token"]);
+        for name in ["other-port", "other-user", "other-host"] {
+            assert!(lookup(name).is_empty());
+        }
+        vault.update_credential(allow("token", vec![])).unwrap();
+        assert!(lookup("prod").is_empty());
+    }
 }
