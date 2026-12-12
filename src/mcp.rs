@@ -13,7 +13,7 @@ OpenPass is the user's local encrypted credential vault and API/CLI proxy. \
 Agents NEVER see raw secrets — OpenPass injects them internally and scrubs all outputs.\n\
 Workflow:\n\
 1. Always call `openpass_list` first when a task needs external credentials or when the user asks to find/show one of their own passwords.\n\
-2. Use `openpass_http` for HTTPS API calls, `openpass_run` for allowlisted CLIs (wrangler, supabase, gh, etc.), and `openpass_ssh` for commands on a VPS or server with a saved SSH private key. Only `openpass_ssh` can run `ssh`; `openpass_run` always blocks ssh, scp, and rsync.\n\
+2. Use `openpass_http` for HTTPS API calls, `openpass_run` for allowlisted CLIs (wrangler, supabase, gh, etc.), and `openpass_ssh` for commands on a VPS or server with a saved SSH private key. Pass `sudo: true` to `openpass_ssh` when the credential has `has_sudo_password: true` (or supply `one_time_sudo_file` from `request_secret(delivery: \"file\")`) to run root commands without exposing the sudo password. Only `openpass_ssh` can run `ssh`; `openpass_run` always blocks ssh, scp, and rsync.\n\
 3. If the user asks to find or see one of their passwords (e.g. 'find my Google password'):\n\
    - Call `openpass_list` with a `query`.\n\
    - If multiple entries match, list the options (name, description, username) and ask the user which one to show.\n\
@@ -465,7 +465,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "openpass_list",
-            "description": "List saved credentials in OpenPass (names, descriptions, tags, allowed origins, env var names, and allowed CLIs). Never returns secret values. Call this first whenever you need access to an external service like Cloudflare, Supabase, GitHub, Vercel, or Stripe.",
+            "description": "List saved credentials in OpenPass (names, descriptions, tags, allowed origins, env var names, allowed CLIs, SSH config, and whether a remote sudo password is saved). Never returns secret values. Call this first whenever you need access to an external service like Cloudflare, Supabase, GitHub, Vercel, Stripe, or a VPS.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -542,12 +542,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "openpass_ssh",
-            "description": "Run a command on a remote host (VPS, server) over SSH using a private key stored in the OpenPass vault. The key is written to a private temp file for the duration of the command, then wiped and deleted. Host key verification is always strict: configure known_hosts on the credential or set host_key. Requires a credential saved with an `ssh` config (host, user, optional known_hosts/host_key/allowed_commands). ssh, scp, and rsync remain blocked in openpass_run.",
+            "description": "Run a command on a remote host (VPS, server) over SSH using a private key stored in the OpenPass vault, with optional `sudo` escalation using a saved or one-time sudo password. The key is written to a private temp file for the duration of the command, then wiped and deleted. When `sudo: true` is set (or `one_time_sudo_file` is passed), OpenPass pipes the sudo password directly to `sudo -S` and closes stdin before the command runs so neither the command nor the agent can see it. Host key verification is always strict. Requires a credential saved with an `ssh` config. ssh, scp, and rsync remain blocked in openpass_run.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "credential": { "type": "string", "description": "Saved credential name from openpass_list that has an ssh config." },
-                    "command": { "type": "string", "description": "Remote shell command, e.g. 'uptime' or 'docker ps'. Must match one of allowed_commands when that allowlist is set." },
+                    "command": { "type": "string", "description": "Remote shell command, e.g. 'uptime', 'docker ps', or (with sudo: true) 'nginx -t && systemctl reload nginx'. Must match one of allowed_commands when that allowlist is set." },
+                    "sudo": { "type": "boolean", "default": false, "description": "Run the remote command as root via `sudo -S` using the credential's saved sudo password (when `has_sudo_password: true` in openpass_list) or `one_time_sudo_file`." },
+                    "one_time_sudo_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing a one-time sudo password (implies sudo: true; deleted immediately after use)." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 }
                 },
                 "required": ["credential", "command"],
@@ -595,6 +597,7 @@ fn tool_definitions() -> Value {
                         "description": "Optional allowlisted CLI binaries for openpass_run (overrides preset default)."
                     },
                     "ssh": ssh_config_schema("Optional SSH config for openpass_ssh (host and user required). Secret becomes the PEM private key."),
+                    "sudo_password_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing the remote sudo password for an SSH credential (requires `ssh`; deleted immediately after save)." },
                     "overwrite": {
                         "type": "boolean",
                         "default": false,
@@ -607,7 +610,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "openpass_update",
-            "description": "Rename an existing credential or edit its non-secret metadata (description, username/email, tags, extra_env) WITHOUT re-entering or exposing the secret. Refuses to rename onto an already-existing name. Requires Touch ID / macOS password confirmation.",
+            "description": "Rename an existing credential, edit its non-secret metadata (description, username/email, tags, extra_env, ssh), or set/clear the remote sudo password on an SSH credential WITHOUT re-entering or exposing the primary secret. Refuses to rename onto an already-existing name. Requires Touch ID / macOS password confirmation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -625,7 +628,9 @@ fn tool_definitions() -> Value {
                         "additionalProperties": { "type": "string" },
                         "description": "Optional replacement map of non-secret companion env vars (e.g. CLOUDFLARE_ACCOUNT_ID)."
                     },
-                    "ssh": ssh_config_schema("Optional replacement SSH config for openpass_ssh (host and user required).")
+                    "ssh": ssh_config_schema("Optional replacement SSH config for openpass_ssh (host and user required)."),
+                    "sudo_password_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') to save or replace the remote sudo password on an SSH credential (deleted immediately after use)." },
+                    "clear_sudo_password": { "type": "boolean", "default": false, "description": "Set to true to remove the saved remote sudo password from an SSH credential." }
                 },
                 "required": ["name"],
                 "additionalProperties": false

@@ -103,6 +103,12 @@ enum Commands {
         /// Allowed remote command prefix for `openpass_ssh` (repeatable; empty allows any command)
         #[arg(long = "ssh-allowed-cmd")]
         ssh_allowed_cmd: Vec<String>,
+        /// Prompt interactively for a remote sudo password (requires --ssh-host)
+        #[arg(long)]
+        sudo_password: bool,
+        /// Read a remote sudo password from a file without deleting it (requires --ssh-host)
+        #[arg(long)]
+        sudo_password_file: Option<PathBuf>,
         /// Replace an existing credential with the same name without prompting
         #[arg(long)]
         overwrite: bool,
@@ -113,6 +119,9 @@ enum Commands {
         credential: String,
         /// Remote shell command (e.g. 'uptime' or 'docker ps')
         command: String,
+        /// Run the remote command with `sudo` using the credential's saved sudo password
+        #[arg(long)]
+        sudo: bool,
         /// Timeout in seconds (1-300, default 30)
         #[arg(long)]
         timeout: Option<u64>,
@@ -135,6 +144,15 @@ enum Commands {
         /// Replacement project/scope tag (repeatable)
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// Prompt interactively to set or replace the remote sudo password on an SSH credential
+        #[arg(long)]
+        sudo_password: bool,
+        /// Read a remote sudo password from a file without deleting it
+        #[arg(long)]
+        sudo_password_file: Option<PathBuf>,
+        /// Remove the saved remote sudo password from an SSH credential
+        #[arg(long)]
+        clear_sudo_password: bool,
     },
     /// Internal helper process for displaying the native macOS reveal window
     #[command(hide = true)]
@@ -255,7 +273,15 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                                 );
                             }
                             if let Some(ref ssh) = item.ssh {
-                                println!("    ssh: {}@{}:{}", ssh.user, ssh.host, ssh.port);
+                                let sudo_tag = if item.has_sudo_password {
+                                    " (sudo enabled)"
+                                } else {
+                                    ""
+                                };
+                                println!(
+                                    "    ssh: {}@{}:{}{}",
+                                    ssh.user, ssh.host, ssh.port, sudo_tag
+                                );
                                 if !ssh.allowed_commands.is_empty() {
                                     println!(
                                         "    ssh commands: {}",
@@ -278,12 +304,15 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
         Commands::Ssh {
             credential,
             command,
+            sudo,
             timeout,
         } => {
             let client = DaemonClient::new(home_dir);
             match client.call(&RpcRequest::Ssh(SshExecRequest {
                 credential,
                 command,
+                sudo,
+                one_time_sudo_file: None,
                 timeout_secs: timeout,
             }))? {
                 RpcResponse::Ssh(out) => {
@@ -339,6 +368,8 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             ssh_known_hosts,
             ssh_host_key,
             ssh_allowed_cmd,
+            sudo_password,
+            sudo_password_file,
             overwrite,
         } => {
             let mut parsed_extra = BTreeMap::new();
@@ -373,14 +404,21 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                         || ssh_known_hosts.is_some()
                         || ssh_host_key.is_some()
                         || !ssh_allowed_cmd.is_empty()
+                        || sudo_password
+                        || sudo_password_file.is_some()
                     {
                         return Err(openpass::error::OpenPassError::InvalidArgument(
-                            "--ssh-user, --ssh-port, --ssh-known-hosts, --ssh-host-key, and --ssh-allowed-cmd require --ssh-host".into(),
+                            "--ssh-user, --ssh-port, --ssh-known-hosts, --ssh-host-key, --ssh-allowed-cmd, --sudo-password, and --sudo-password-file require --ssh-host".into(),
                         ));
                     }
                     None
                 }
             };
+            if sudo_password && sudo_password_file.is_some() {
+                return Err(openpass::error::OpenPassError::InvalidArgument(
+                    "specify either --sudo-password or --sudo-password-file, not both".into(),
+                ));
+            }
             let preset = if preset.is_none() && ssh.is_some() {
                 Some("ssh".to_string())
             } else {
@@ -432,6 +470,13 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 }
                 None => read_secret_from_tty(&format!("Enter secret for '{normalized_name}': "))?,
             };
+            let sudo_pw = match sudo_password_file {
+                Some(path) => Some(read_secret_from_file(&path)?),
+                None if sudo_password => Some(read_secret_from_tty(&format!(
+                    "Enter remote sudo password for '{normalized_name}': "
+                ))?),
+                None => None,
+            };
             let summary = vault.save_credential(SaveCredentialInput {
                 name: normalized_name,
                 description,
@@ -445,6 +490,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 extra_env: parsed_extra,
                 allowed_clis: if clis.is_empty() { None } else { Some(clis) },
                 ssh,
+                sudo_password: sudo_pw,
                 secret,
                 overwrite: confirmed_overwrite,
             })?;
@@ -457,7 +503,29 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             description,
             username,
             tags,
+            sudo_password,
+            sudo_password_file,
+            clear_sudo_password,
         } => {
+            let sudo_modes = usize::from(sudo_password)
+                + usize::from(sudo_password_file.is_some())
+                + usize::from(clear_sudo_password);
+            if sudo_modes > 1 {
+                return Err(openpass::error::OpenPassError::InvalidArgument(
+                    "specify at most one of --sudo-password, --sudo-password-file, or --clear-sudo-password".into(),
+                ));
+            }
+            let sudo_opt = if let Some(path) = sudo_password_file {
+                Some(Some(read_secret_from_file(&path)?))
+            } else if sudo_password {
+                Some(Some(read_secret_from_tty(&format!(
+                    "Enter remote sudo password for '{name}': "
+                ))?))
+            } else if clear_sudo_password {
+                Some(None)
+            } else {
+                None
+            };
             let vault = make_vault(home_dir)?;
             let summary = vault.update_credential(openpass::vault::UpdateCredentialInput {
                 name,
@@ -467,6 +535,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 tags: if tags.is_empty() { None } else { Some(tags) },
                 extra_env: None,
                 ssh: None,
+                sudo_password: sudo_opt,
             })?;
             println!("Updated '{}' in OpenPass vault.", summary.name);
             Ok(())

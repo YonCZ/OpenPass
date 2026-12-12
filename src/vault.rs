@@ -39,6 +39,23 @@ fn deserialize_zeroizing<'de, D: Deserializer<'de>>(
     Ok(Zeroizing::new(raw))
 }
 
+fn serialize_opt_zeroizing<S: Serializer>(
+    val: &Option<Zeroizing<String>>,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match val {
+        Some(v) => s.serialize_some(v.as_str()),
+        None => s.serialize_none(),
+    }
+}
+
+fn deserialize_opt_zeroizing<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Zeroizing<String>>, D::Error> {
+    let raw = Option::<String>::deserialize(d)?;
+    Ok(raw.map(Zeroizing::new))
+}
+
 /// SSH target and policy for `openpass_ssh` remote command execution.
 /// The private key itself lives in the credential secret, never here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,6 +106,13 @@ pub struct CredentialEntry {
     #[serde(default)]
     pub ssh: Option<SshConfig>,
     #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_zeroizing",
+        deserialize_with = "deserialize_opt_zeroizing"
+    )]
+    pub sudo_password: Option<Zeroizing<String>>,
+    #[serde(
         serialize_with = "serialize_zeroizing",
         deserialize_with = "deserialize_zeroizing"
     )]
@@ -110,6 +134,7 @@ impl std::fmt::Debug for CredentialEntry {
             .field("env_var", &self.env_var)
             .field("allowed_clis", &self.allowed_clis)
             .field("ssh", &self.ssh)
+            .field("has_sudo_password", &self.sudo_password.is_some())
             .field("secret", &"<redacted>")
             .finish()
     }
@@ -132,6 +157,8 @@ pub struct CredentialSummary {
     pub allowed_clis: Vec<String>,
     #[serde(default)]
     pub ssh: Option<SshConfig>,
+    #[serde(default)]
+    pub has_sudo_password: bool,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -151,6 +178,7 @@ impl From<&CredentialEntry> for CredentialSummary {
             extra_env: entry.extra_env.clone(),
             allowed_clis: entry.allowed_clis.clone(),
             ssh: entry.ssh.clone(),
+            has_sudo_password: entry.sudo_password.is_some(),
             created_at: entry.created_at,
             updated_at: entry.updated_at,
         }
@@ -172,12 +200,14 @@ pub struct SaveCredentialInput {
     pub extra_env: BTreeMap<String, String>,
     pub allowed_clis: Option<Vec<String>>,
     pub ssh: Option<SshConfig>,
+    pub sudo_password: Option<Zeroizing<String>>,
     pub secret: Zeroizing<String>,
     pub overwrite: bool,
 }
 
 /// Input specification for updating non-secret metadata or renaming an existing credential.
-/// Intentionally cannot modify the secret or widen allowed origins/CLIs/headers.
+/// Intentionally cannot modify the primary secret or widen allowed origins/CLIs/headers.
+/// Can optionally set, replace, or clear the companion SSH `sudo_password`.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateCredentialInput {
     pub name: String,
@@ -187,6 +217,8 @@ pub struct UpdateCredentialInput {
     pub tags: Option<Vec<String>>,
     pub extra_env: Option<BTreeMap<String, String>>,
     pub ssh: Option<SshConfig>,
+    /// `None` = unchanged, `Some(Some(pw))` = set/replace, `Some(None)` = clear.
+    pub sudo_password: Option<Option<Zeroizing<String>>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -524,24 +556,14 @@ impl VaultManager {
             .get(name)
             .cloned()
             .ok_or_else(|| OpenPassError::NotFound(name.to_string()))?;
-        let all_secrets = data
-            .credentials
-            .values()
-            .filter(|e| !e.secret.is_empty())
-            .map(|e| e.secret.clone())
-            .collect();
+        let all_secrets = collect_all_secrets(&data);
         Ok((entry, all_secrets))
     }
 
     /// Collects all secret strings in the vault (for defense-in-depth scrubbing).
     pub(crate) fn all_secrets_for_scrubbing(&self) -> Result<Vec<Zeroizing<String>>> {
         let data = self.load()?;
-        Ok(data
-            .credentials
-            .values()
-            .filter(|e| !e.secret.is_empty())
-            .map(|e| e.secret.clone())
-            .collect())
+        Ok(collect_all_secrets(&data))
     }
 
     /// Saves or updates a credential. Always requires owner authentication (Touch ID / password).
@@ -587,6 +609,17 @@ impl VaultManager {
         };
         let ssh = match input.ssh.take() {
             Some(cfg) => Some(validate_ssh_config(&cfg)?),
+            None => None,
+        };
+        let sudo_password = match input.sudo_password.take() {
+            Some(pw) => {
+                if ssh.is_none() {
+                    return Err(OpenPassError::InvalidArgument(
+                        "sudo_password requires an ssh config".into(),
+                    ));
+                }
+                Some(validate_sudo_password(pw)?)
+            }
             None => None,
         };
 
@@ -698,7 +731,11 @@ impl VaultManager {
 
         // Build clear Touch ID reason showing exact name + targets so rogue edits can't hide
         let target_desc = if let Some(ref s) = ssh {
-            format!("ssh: {}@{}:{}", s.user, s.host, s.port)
+            if sudo_password.is_some() {
+                format!("ssh: {}@{}:{} + sudo", s.user, s.host, s.port)
+            } else {
+                format!("ssh: {}@{}:{}", s.user, s.host, s.port)
+            }
         } else if !origins.is_empty() {
             origins.join(", ")
         } else if !allowed_clis.is_empty() {
@@ -737,6 +774,7 @@ impl VaultManager {
             extra_env,
             allowed_clis,
             ssh,
+            sudo_password,
             secret,
             created_at,
             updated_at: now,
@@ -757,15 +795,21 @@ impl VaultManager {
             && input.tags.is_none()
             && input.extra_env.is_none()
             && input.ssh.is_none()
+            && input.sudo_password.is_none()
         {
             return Err(OpenPassError::InvalidArgument(
-                "provide at least one field to update (new_name, description, username, tags, extra_env, or ssh)"
+                "provide at least one field to update (new_name, description, username, tags, extra_env, ssh, or sudo_password)"
                     .into(),
             ));
         }
 
         let new_ssh = match input.ssh {
             Some(ref cfg) => Some(validate_ssh_config(cfg)?),
+            None => None,
+        };
+        let new_sudo_password = match input.sudo_password {
+            Some(Some(pw)) => Some(Some(validate_sudo_password(pw)?)),
+            Some(None) => Some(None),
             None => None,
         };
 
@@ -834,8 +878,16 @@ impl VaultManager {
         };
 
         let mut data = self.load()?;
-        if !data.credentials.contains_key(&old_name) {
+        let Some(existing) = data.credentials.get(&old_name) else {
             return Err(OpenPassError::NotFound(old_name));
+        };
+        if matches!(new_sudo_password, Some(Some(_)))
+            && new_ssh.is_none()
+            && existing.ssh.is_none()
+        {
+            return Err(OpenPassError::InvalidArgument(
+                "sudo_password requires an ssh config on the credential".into(),
+            ));
         }
 
         let is_rename = match target_name.as_deref() {
@@ -850,21 +902,30 @@ impl VaultManager {
             _ => false,
         };
 
+        let sudo_suffix = match &new_sudo_password {
+            Some(Some(_)) => " (+ sudo password)",
+            Some(None) => " (clear sudo password)",
+            None => "",
+        };
         let reason = if is_rename {
             let new_n = target_name.as_deref().unwrap_or(&old_name);
             if let Some(ref s) = new_ssh {
                 format!(
-                    "rename credential '{old_name}' to '{new_n}' (ssh: {}@{}:{}) in OpenPass",
+                    "rename credential '{old_name}' to '{new_n}' (ssh: {}@{}:{}){sudo_suffix} in OpenPass",
                     s.user, s.host, s.port
                 )
             } else {
-                format!("rename credential '{old_name}' to '{new_n}' in OpenPass")
+                format!("rename credential '{old_name}' to '{new_n}'{sudo_suffix} in OpenPass")
             }
         } else if let Some(ref s) = new_ssh {
             format!(
-                "update SSH target ({}@{}:{}) for credential '{old_name}' in OpenPass",
+                "update SSH target ({}@{}:{}){sudo_suffix} for credential '{old_name}' in OpenPass",
                 s.user, s.host, s.port
             )
+        } else if matches!(new_sudo_password, Some(Some(_))) {
+            format!("save sudo password for SSH credential '{old_name}' in OpenPass")
+        } else if matches!(new_sudo_password, Some(None)) {
+            format!("clear sudo password for SSH credential '{old_name}' in OpenPass")
         } else {
             format!("update metadata for credential '{old_name}' in OpenPass")
         };
@@ -892,6 +953,9 @@ impl VaultManager {
         }
         if let Some(ssh) = new_ssh {
             entry.ssh = Some(ssh);
+        }
+        if let Some(sudo_opt) = new_sudo_password {
+            entry.sudo_password = sudo_opt;
         }
         entry.updated_at = now_epoch();
 
@@ -981,6 +1045,35 @@ impl VaultManager {
             .map_err(|e| OpenPassError::Storage(format!("backup read failed: {e}")))?;
         write_file_atomic_0600(&dir.join("vault.enc.bak.1"), &bytes)
     }
+}
+
+fn collect_all_secrets(data: &VaultData) -> Vec<Zeroizing<String>> {
+    let mut out = Vec::new();
+    for entry in data.credentials.values() {
+        if !entry.secret.is_empty() {
+            out.push(entry.secret.clone());
+        }
+        if let Some(ref sudo_pw) = entry.sudo_password
+            && !sudo_pw.is_empty()
+        {
+            out.push(sudo_pw.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn validate_sudo_password(pw: Zeroizing<String>) -> Result<Zeroizing<String>> {
+    if pw.is_empty() || pw.len() > 4096 {
+        return Err(OpenPassError::InvalidArgument(
+            "sudo_password must be 1-4096 bytes".into(),
+        ));
+    }
+    if pw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return Err(OpenPassError::InvalidArgument(
+            "sudo_password must be a single line with no NUL or newline characters".into(),
+        ));
+    }
+    Ok(pw)
 }
 
 /// Normalizes and validates an SSH private key secret for storage.

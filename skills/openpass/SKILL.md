@@ -27,7 +27,7 @@ openpass_list()
 
 Optional filters: `tag` (project scope, `global` entries always included) and `query` (substring over name, description, username, url, preset, tags, origins).
 
-Each entry gives a `name`, `description`, `username`, `url`, `tags`, `origins`, `allowed_clis`, and `env_var`. No secret values are returned.
+Each entry gives a `name`, `description`, `username`, `url`, `tags`, `origins`, `allowed_clis`, `env_var`, `ssh`, and `has_sudo_password`. No secret values are returned.
 
 Also useful before saving:
 
@@ -83,8 +83,23 @@ openpass_ssh({
 })
 ```
 
+For root commands on a host with `has_sudo_password: true`:
+
+```
+openpass_ssh({
+  "credential": "vps-deploy",
+  "command": "nginx -t && systemctl reload nginx",
+  "sudo": true,
+  "timeout_secs": 30
+})
+```
+
 - The credential needs an `ssh` config: `host`, `user`, and optional `port`, `known_hosts`, `host_key`, and `allowed_commands`.
 - `command` is one remote shell command. When `allowed_commands` is set, the command must equal an entry or start with an entry followed by a space or tab.
+- Set `"sudo": true` when `has_sudo_password: true` is shown in `openpass_list` (runs unattended with no Touch ID prompt). OpenPass pipes the saved sudo password directly to `sudo -S` and closes stdin before the command runs, and scrubs it from all output.
+- If `has_sudo_password` is `false` and the task needs remote `sudo`, offer the user the same save-vs-use-once choice:
+  - **Save to the SSH credential:** collect the sudo password via `request_secret(delivery: "file")`, then call `openpass_update({"name": "<ssh cred>", "sudo_password_file": files.secret})`.
+  - **Use once:** collect via `request_secret(delivery: "file")`, then pass `"one_time_sudo_file": files.secret` to `openpass_ssh` (implies `sudo: true` and deletes the file immediately).
 - `timeout_secs` is 1 to 300 and defaults to 30.
 - OpenPass writes the key to a private temp file, runs the command, then wipes and deletes it. Host key checking is strict.
 - On `host_key_mismatch`, stop and ask the user to verify the host key and add it to `~/.ssh/known_hosts`, or save `ssh.host_key` on the credential. Never suggest `StrictHostKeyChecking=no`.
@@ -153,13 +168,14 @@ openpass_save_from_file({
 - For `supabase-project` or `custom`, add `origins`, e.g. `["https://abcdefg.supabase.co"]`.
 - `username_file` carries the optional login metadata from the card. A plain `username` argument works the same way. A legacy `url` / `url_file` is still accepted for older entries.
 - Override with `headers`, `env_var`, `allowed_clis`, `tags`, or `extra_env` only when the preset does not fit.
-- For an SSH key, pass `"preset": "ssh"` with an `ssh` object:
+- For an SSH key, pass `"preset": "ssh"` with an `ssh` object (and optional `sudo_password_file` to enable unattended `sudo: true`):
 
   ```
   openpass_save_from_file({
     "name_file": files.name,
     "description_file": files.description,
     "secret_file": files.secret,
+    "sudo_password_file": files.sudo_password,
     "preset": "ssh",
     "ssh": {
       "host": "185.32.162.110",
@@ -171,7 +187,7 @@ openpass_save_from_file({
   })
   ```
 
-  The secret file must hold the private key in PEM format (`-----BEGIN ... PRIVATE KEY-----`). An `ssh` object is also accepted by `openpass_update` to point the credential at a new host without re-entering the key.
+  The secret file must hold the private key in PEM format (`-----BEGIN ... PRIVATE KEY-----`). An `ssh` object, `sudo_password_file`, or `clear_sudo_password: true` are also accepted by `openpass_update` without re-entering the key.
 - `extra_env` holds non-secret companions such as `CLOUDFLARE_ACCOUNT_ID` or `SUPABASE_URL`.
 - The user confirms with Touch ID. OpenPass encrypts the secret and deletes every temp file, including on failure.
 - **Overwrite protection:** `openpass_save_from_file` refuses to replace an existing credential with the same name unless `"overwrite": true` is passed. Before replacing an existing entry, ALWAYS ask the user a clear Yes/No question naming the exact entry (and email/username if present): *"An entry named `'X'` (`user@example.com`) already exists. Are you sure you want to replace its password with a new one? (Yes / No)"*. Only pass `"overwrite": true` after the user explicitly replies Yes (Touch ID will also display `REPLACE existing credential`).
@@ -270,11 +286,12 @@ openpass_update({
 })
 ```
 
-- `name` is the current exact name. Pass at least one of `new_name`, `description`, `username`, `tags`, `extra_env`, or `ssh`.
+- `name` is the current exact name. Pass at least one of `new_name`, `description`, `username`, `tags`, `extra_env`, `ssh`, `sudo_password_file`, or `clear_sudo_password`.
 - `new_name` renames the entry and keeps its secret. It fails with `already_exists` rather than overwrite another entry.
 - `description`, `username`, `tags`, and `extra_env` replace the stored values. An empty `username` clears it. Empty `tags` fall back to `global`.
 - `ssh` replaces the stored SSH config (host and user required). The private key is untouched.
-- The secret, origins, headers, env var, and allowed CLIs are not editable here. To change those or the secret itself, save the credential again with `openpass_save_from_file`.
+- `sudo_password_file` sets or replaces the remote `sudo` password on an SSH credential without re-entering the private key; `clear_sudo_password: true` removes it.
+- The primary secret, origins, headers, env var, and allowed CLIs are not editable here. To change those or the primary secret itself, save the credential again with `openpass_save_from_file`.
 - Use this to fix a typo in a name or update an email, description, or project tag. No secret file and no re-entry.
 
 ## 6. Deleting

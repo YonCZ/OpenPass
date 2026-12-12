@@ -53,6 +53,7 @@ fn vault_encrypts_at_rest_rotates_backups_and_detects_tampering() {
             extra_env: BTreeMap::from([("CLOUDFLARE_ACCOUNT_ID".into(), "acc_123".into())]),
             allowed_clis: None,
             ssh: None,
+            sudo_password: None,
             secret: Zeroizing::new(secret_val.into()),
             overwrite: false,
         })
@@ -87,6 +88,7 @@ fn vault_encrypts_at_rest_rotates_backups_and_detects_tampering() {
             extra_env: BTreeMap::new(),
             allowed_clis: None,
             ssh: None,
+            sudo_password: None,
             secret: Zeroizing::new("sbp_secret_key_xyz".into()),
             overwrite: false,
         })
@@ -126,6 +128,7 @@ fn portable_backup_roundtrip_and_wrong_passphrase_rejected() {
             extra_env: BTreeMap::new(),
             allowed_clis: None,
             ssh: None,
+            sudo_password: None,
             secret: Zeroizing::new("ghp_1234567890abcdef".into()),
             overwrite: false,
         })
@@ -172,6 +175,7 @@ fn owner_auth_gates_mutations_but_not_reads() {
             extra_env: BTreeMap::new(),
             allowed_clis: None,
             ssh: None,
+            sudo_password: None,
             secret: Zeroizing::new("cf_secret_value".into()),
             overwrite: false,
         })
@@ -197,6 +201,7 @@ fn owner_auth_gates_mutations_but_not_reads() {
                 extra_env: BTreeMap::new(),
                 allowed_clis: None,
                 ssh: None,
+                sudo_password: None,
                 secret: Zeroizing::new("tok_1234".into()),
                 overwrite: false,
             })
@@ -234,6 +239,7 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
             extra_env: BTreeMap::new(),
             allowed_clis: None,
             ssh: None,
+            sudo_password_file: None,
             overwrite: false,
         })
         .expect("save from files");
@@ -264,6 +270,7 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
         extra_env: BTreeMap::new(),
         allowed_clis: None,
         ssh: None,
+        sudo_password_file: None,
         overwrite: false,
     });
     assert!(err.is_err());
@@ -292,6 +299,7 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
         extra_env: BTreeMap::new(),
         allowed_clis: None,
         ssh: None,
+        sudo_password_file: None,
         overwrite: false,
     });
     assert!(err3.is_err());
@@ -525,6 +533,7 @@ fn unix_socket_daemon_roundtrip_and_cli_runner_works() {
             extra_env: BTreeMap::new(),
             allowed_clis: Some(vec!["uname".into()]),
             ssh: None,
+            sudo_password_file: None,
             overwrite: false,
         })))
         .unwrap();
@@ -557,6 +566,8 @@ fn unix_socket_daemon_roundtrip_and_cli_runner_works() {
         .call_if_running(&RpcRequest::Ssh(SshExecRequest {
             credential: "test-cli".into(),
             command: "uptime".into(),
+            sudo: false,
+            one_time_sudo_file: None,
             timeout_secs: Some(5),
         }))
         .unwrap();
@@ -1209,6 +1220,7 @@ fn ssh_save_input(name: &str, secret: &str, allowed_commands: Vec<String>) -> Sa
             host_key: None,
             allowed_commands,
         }),
+        sudo_password: None,
         secret: Zeroizing::new(secret.to_string()),
         overwrite: false,
     }
@@ -1352,10 +1364,12 @@ printf 'stderr leak: %s\n' "{}" >&2
 
     let input = SshExecInput {
         command: "uptime -p".into(),
+        sudo: false,
         timeout_secs: Some(20),
     };
-    let out = execute_credential_ssh_with_bin(script_path.to_str().unwrap(), &entry, &input, &[])
-        .unwrap();
+    let out =
+        execute_credential_ssh_with_bin(script_path.to_str().unwrap(), &entry, &input, None, &[])
+            .unwrap();
     assert_eq!(out.exit_code, 0);
     assert!(!out.stdout.contains(TEST_SSH_BODY) && out.stdout.contains("[REDACTED]"));
     assert!(!out.stderr.contains(TEST_SSH_BODY) && out.stderr.contains("[REDACTED]"));
@@ -1435,8 +1449,10 @@ fn ssh_allowed_commands_and_host_key_failure_are_enforced() {
                 &entry,
                 &SshExecInput {
                     command: cmd.into(),
+                    sudo: false,
                     timeout_secs: Some(5)
                 },
+                None,
                 &[]
             )
             .is_ok()
@@ -1455,8 +1471,10 @@ fn ssh_allowed_commands_and_host_key_failure_are_enforced() {
             &entry,
             &SshExecInput {
                 command: bad.into(),
+                sudo: false,
                 timeout_secs: Some(5),
             },
+            None,
             &[],
         )
         .unwrap_err();
@@ -1471,8 +1489,10 @@ fn ssh_allowed_commands_and_host_key_failure_are_enforced() {
             &entry,
             &SshExecInput {
                 command: invalid.into(),
+                sudo: false,
                 timeout_secs: None,
             },
+            None,
             &[],
         )
         .unwrap_err();
@@ -1486,8 +1506,10 @@ fn ssh_allowed_commands_and_host_key_failure_are_enforced() {
             &no_ssh,
             &SshExecInput {
                 command: "uptime".into(),
+                sudo: false,
                 timeout_secs: Some(5)
             },
+            None,
             &[]
         )
         .unwrap_err(),
@@ -1504,8 +1526,10 @@ fn ssh_allowed_commands_and_host_key_failure_are_enforced() {
             &entry,
             &SshExecInput {
                 command: "uptime".into(),
+                sudo: false,
                 timeout_secs: Some(5),
             },
+            None,
             &[],
         )
         .unwrap_err();
@@ -1587,4 +1611,303 @@ fn mcp_openpass_ssh_discovery_save_and_error_handling() {
         "vps.example.com"
     );
     assert!(!updated.to_string().contains(TEST_SSH_BODY));
+}
+
+#[test]
+fn ssh_sudo_password_save_update_clear_and_scrubbing() {
+    let tmp = TempDir::new().unwrap();
+    let files_dir = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+
+    let sudo_pw = "vps_root_sudo_pw_998877!";
+    let mut inp = ssh_save_input("vps-sudo", TEST_SSH_KEY, vec![]);
+    inp.sudo_password = Some(Zeroizing::new(sudo_pw.into()));
+    let summary = vault.save_credential(inp).unwrap();
+    assert!(summary.has_sudo_password);
+
+    // Raw ciphertext on disk must NOT contain the sudo password
+    let on_disk = fs::read(vault.vault_path()).unwrap();
+    assert!(
+        !on_disk
+            .windows(sudo_pw.len())
+            .any(|w| w == sudo_pw.as_bytes()),
+        "sudo password leaked in plaintext on disk!"
+    );
+
+    // Debug output of CredentialEntry must never reveal sudo_password
+    let entry = vault.load().unwrap().credentials["vps-sudo"].clone();
+    assert!(!format!("{entry:?}").contains(sudo_pw));
+
+    // Reject sudo_password on non-SSH credentials and malformed values
+    let mut non_ssh = ssh_save_input("non-ssh", "tok_1234", vec![]);
+    non_ssh.ssh = None;
+    non_ssh.preset = Some("custom".into());
+    non_ssh.sudo_password = Some(Zeroizing::new("pw1234".into()));
+    assert!(vault.save_credential(non_ssh).is_err());
+
+    for bad_pw in ["", "line1\nline2", "has\0nul"] {
+        let mut bad = ssh_save_input("bad-sudo", TEST_SSH_KEY, vec![]);
+        bad.sudo_password = Some(Zeroizing::new(bad_pw.into()));
+        assert!(vault.save_credential(bad).is_err());
+    }
+
+    // Legacy vault JSON without sudo_password still deserializes cleanly
+    let legacy: CredentialEntry = serde_json::from_value(json!({
+        "name": "legacy-ssh", "description": "legacy", "secret": "tok_1234", "created_at": 1, "updated_at": 2
+    }))
+    .unwrap();
+    assert!(legacy.sudo_password.is_none());
+    assert!(!openpass::vault::CredentialSummary::from(&legacy).has_sudo_password);
+
+    // MCP lifecycle: save with sudo_password_file, update sudo_password_file, clear_sudo_password
+    let mut mcp = McpServer::new(Broker::new(make_vault(tmp.path(), true)));
+    let key_file = write_secret_file(files_dir.path(), "k1", TEST_SSH_KEY, 0o600);
+    let pw_file = write_secret_file(files_dir.path(), "pw1", &format!("{sudo_pw}\n"), 0o600);
+
+    let saved = mcp_call(
+        &mut mcp,
+        1,
+        "openpass_save_from_file",
+        json!({
+            "name": "mcp-vps",
+            "description": "VPS with sudo",
+            "secret_file": key_file.to_string_lossy(),
+            "sudo_password_file": pw_file.to_string_lossy(),
+            "preset": "ssh",
+            "ssh": { "host": "185.32.162.110", "user": "servis" }
+        }),
+    );
+    assert_eq!(saved["result"]["isError"], false);
+    assert_eq!(
+        saved["result"]["structuredContent"]["credential"]["has_sudo_password"],
+        true
+    );
+    assert!(!key_file.exists() && !pw_file.exists());
+    assert!(!saved.to_string().contains(sudo_pw));
+
+    // Listing exposes has_sudo_password: true, never the password
+    let listed = mcp_call(&mut mcp, 2, "openpass_list", json!({ "query": "mcp-vps" }));
+    assert_eq!(listed["result"]["isError"], false);
+    assert_eq!(
+        listed["result"]["structuredContent"]["credentials"][0]["has_sudo_password"],
+        true
+    );
+    assert!(!listed.to_string().contains(sudo_pw));
+
+    // Clear sudo password via openpass_update
+    let cleared = mcp_call(
+        &mut mcp,
+        3,
+        "openpass_update",
+        json!({ "name": "mcp-vps", "clear_sudo_password": true }),
+    );
+    assert_eq!(cleared["result"]["isError"], false);
+    assert_eq!(
+        cleared["result"]["structuredContent"]["credential"]["has_sudo_password"],
+        false
+    );
+
+    // Re-add sudo password via openpass_update without touching SSH key
+    let pw_file2 = write_secret_file(files_dir.path(), "pw2", "new_sudo_pw_445566\n", 0o600);
+    let readded = mcp_call(
+        &mut mcp,
+        4,
+        "openpass_update",
+        json!({ "name": "mcp-vps", "sudo_password_file": pw_file2.to_string_lossy() }),
+    );
+    assert_eq!(readded["result"]["isError"], false);
+    assert_eq!(
+        readded["result"]["structuredContent"]["credential"]["has_sudo_password"],
+        true
+    );
+    assert!(!pw_file2.exists());
+    assert!(!readded.to_string().contains("new_sudo_pw_445566"));
+
+    // Passing both sudo_password_file and clear_sudo_password is rejected AND deletes temp file
+    let pw_file3 = write_secret_file(files_dir.path(), "pw3", "conflict_pw", 0o600);
+    let conflict = mcp_call(
+        &mut mcp,
+        5,
+        "openpass_update",
+        json!({
+            "name": "mcp-vps",
+            "sudo_password_file": pw_file3.to_string_lossy(),
+            "clear_sudo_password": true
+        }),
+    );
+    assert_eq!(conflict["result"]["isError"], true);
+    assert!(!pw_file3.exists());
+
+    // Denied Touch ID on update still deletes sudo_password_file
+    let mut mcp_denied = McpServer::new(Broker::new(make_vault(tmp.path(), false)));
+    let pw_file4 = write_secret_file(files_dir.path(), "pw4", "denied_pw", 0o600);
+    let denied = mcp_call(
+        &mut mcp_denied,
+        6,
+        "openpass_update",
+        json!({ "name": "mcp-vps", "sudo_password_file": pw_file4.to_string_lossy() }),
+    );
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(!pw_file4.exists());
+}
+
+#[test]
+fn ssh_exec_sudo_pipes_password_safely_wraps_command_and_scrubs_output() {
+    let tmp = TempDir::new().unwrap();
+    let files_dir = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+
+    let sudo_pw = "super_secret_sudo_pass_7788!";
+    let mut inp = ssh_save_input("vps-root", TEST_SSH_KEY, vec![]);
+    inp.sudo_password = Some(Zeroizing::new(sudo_pw.into()));
+    vault.save_credential(inp).unwrap();
+
+    // Reading and using the saved credential requires NO owner auth (unattended)
+    let vault_no_auth = make_vault(tmp.path(), false);
+    let entry = vault_no_auth.load().unwrap().credentials["vps-root"].clone();
+
+    let out_dir = tmp.path().join("sudo-mock-out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let script = format!(
+        r#"OUT="{}"
+cat > "$OUT/stdin"
+for a in "$@"; do printf '%s\n' "$a" >> "$OUT/args"; done
+printf 'stdout sudo leak: %s\n' "{}"
+printf 'stderr sudo leak: %s\n' "{}" >&2
+"#,
+        out_dir.display(),
+        sudo_pw,
+        sudo_pw
+    );
+    let script_path = write_script(tmp.path(), "mock-ssh-sudo.sh", &script);
+
+    let cmd = "sed -i 's/25M/55M/' /etc/nginx/sites-available/app && nginx -t && systemctl reload nginx";
+    let out = execute_credential_ssh_with_bin(
+        script_path.to_str().unwrap(),
+        &entry,
+        &SshExecInput {
+            command: cmd.into(),
+            sudo: true,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+    )
+    .unwrap();
+
+    assert_eq!(out.exit_code, 0);
+    assert!(!out.stdout.contains(sudo_pw) && out.stdout.contains("[REDACTED]"));
+    assert!(!out.stderr.contains(sudo_pw) && out.stderr.contains("[REDACTED]"));
+
+    // Stdin received exactly "<password>\n" followed by EOF
+    assert_eq!(
+        fs::read_to_string(out_dir.join("stdin")).unwrap(),
+        format!("{sudo_pw}\n")
+    );
+
+    // Remote command is properly wrapped with sudo -n probe + sudo -k -S -p '' and single-quote escaping
+    let args_raw = fs::read_to_string(out_dir.join("args")).unwrap();
+    let remote_cmd = args_raw.lines().last().unwrap();
+    assert!(remote_cmd.contains("if sudo -n -- sh -c true </dev/null 2>/dev/null; then cat >/dev/null; sudo -n -- sh -c "));
+    assert!(remote_cmd.contains("else sudo -k -S -p '' -- sh -c "));
+    assert!(remote_cmd.contains(r"'sed -i '\''s/25M/55M/'\'' /etc/nginx/sites-available/app && nginx -t && systemctl reload nginx'"));
+    assert!(!remote_cmd.contains(sudo_pw));
+
+    // One-time sudo password overrides saved password and is scrubbed
+    let one_time_pw = "one_time_sudo_override_3322!";
+    let out_dir2 = tmp.path().join("sudo-mock-out2");
+    fs::create_dir_all(&out_dir2).unwrap();
+    let script2 = format!(
+        "cat > \"{}/stdin\"\nprintf 'echo: %s\\n' \"{}\"\n",
+        out_dir2.display(),
+        one_time_pw
+    );
+    let script_path2 = write_script(tmp.path(), "mock-ssh-sudo2.sh", &script2);
+    let out2 = execute_credential_ssh_with_bin(
+        script_path2.to_str().unwrap(),
+        &entry,
+        &SshExecInput {
+            command: "id".into(),
+            sudo: true,
+            timeout_secs: Some(10),
+        },
+        Some(one_time_pw),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(out_dir2.join("stdin")).unwrap(),
+        format!("{one_time_pw}\n")
+    );
+    assert!(!out2.stdout.contains(one_time_pw) && out2.stdout.contains("[REDACTED]"));
+
+    // Credential without saved sudo_password rejects sudo: true with SshNotAllowed
+    let mut no_sudo = entry.clone();
+    no_sudo.sudo_password = None;
+    let err = execute_credential_ssh_with_bin(
+        script_path.to_str().unwrap(),
+        &no_sudo,
+        &SshExecInput {
+            command: "id".into(),
+            sudo: true,
+            timeout_secs: Some(5),
+        },
+        None,
+        &[],
+    )
+    .unwrap_err();
+    assert!(matches!(err, OpenPassError::SshNotAllowed(_)));
+
+    // allowed_commands is still enforced when sudo: true
+    let mut restricted = entry.clone();
+    restricted.ssh.as_mut().unwrap().allowed_commands = vec!["nginx -t".into()];
+    let err = execute_credential_ssh_with_bin(
+        script_path.to_str().unwrap(),
+        &restricted,
+        &SshExecInput {
+            command: "rm -rf /".into(),
+            sudo: true,
+            timeout_secs: Some(5),
+        },
+        None,
+        &[],
+    )
+    .unwrap_err();
+    assert!(matches!(err, OpenPassError::SshNotAllowed(_)));
+
+    // BrokenPipe on immediate SSH exit still surfaces HostKeyMismatch
+    let hk_script = write_script(
+        tmp.path(),
+        "mock-hk-fail.sh",
+        "echo 'Host key verification failed.' >&2\nexit 255\n",
+    );
+    let hk_err = execute_credential_ssh_with_bin(
+        hk_script.to_str().unwrap(),
+        &entry,
+        &SshExecInput {
+            command: "id".into(),
+            sudo: true,
+            timeout_secs: Some(5),
+        },
+        None,
+        &[],
+    )
+    .unwrap_err();
+    assert!(matches!(hk_err, OpenPassError::HostKeyMismatch(_)));
+
+    // MCP one_time_sudo_file is always deleted even when credential lookup fails
+    let mut mcp = McpServer::new(Broker::new(make_vault(tmp.path(), false)));
+    let ot_file = write_secret_file(files_dir.path(), "ot-sudo", "temp_sudo_pw_111\n", 0o600);
+    let missing_resp = mcp_call(
+        &mut mcp,
+        10,
+        "openpass_ssh",
+        json!({
+            "credential": "does-not-exist",
+            "command": "id",
+            "one_time_sudo_file": ot_file.to_string_lossy()
+        }),
+    );
+    assert_eq!(missing_resp["result"]["isError"], true);
+    assert!(!ot_file.exists(), "one_time_sudo_file must always be deleted");
 }

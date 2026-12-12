@@ -16,6 +16,7 @@ use crate::secret_file::{read_and_delete_field_file, read_and_delete_secret_file
 use crate::ssh::{SshExecInput, execute_credential_ssh};
 use crate::vault::{
     CredentialSummary, SaveCredentialInput, SshConfig, UpdateCredentialInput, VaultManager,
+    validate_sudo_password,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +63,8 @@ pub struct SaveFromFilesRequest {
     #[serde(default)]
     pub ssh: Option<SshConfig>,
     #[serde(default)]
+    pub sudo_password_file: Option<String>,
+    #[serde(default)]
     pub overwrite: bool,
 }
 
@@ -80,6 +83,10 @@ pub struct UpdateCredentialRequest {
     pub extra_env: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub ssh: Option<SshConfig>,
+    #[serde(default)]
+    pub sudo_password_file: Option<String>,
+    #[serde(default)]
+    pub clear_sudo_password: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +148,10 @@ pub struct CliProxyRequest {
 pub struct SshExecRequest {
     pub credential: String,
     pub command: String,
+    #[serde(default)]
+    pub sudo: bool,
+    #[serde(default)]
+    pub one_time_sudo_file: Option<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -211,6 +222,10 @@ impl Broker {
             _ => None,
         };
         let secret_res = read_and_delete_secret_file(Path::new(&req.secret_file));
+        let sudo_from_file = match req.sudo_password_file.as_deref() {
+            Some(p) if !p.is_empty() => Some(read_and_delete_secret_file(Path::new(p))),
+            _ => None,
+        };
 
         let name = match name_from_file {
             Some(res) => res?,
@@ -229,6 +244,10 @@ impl Broker {
             None => req.url,
         };
         let secret = secret_res?;
+        let sudo_password = match sudo_from_file {
+            Some(res) => Some(res?),
+            None => None,
+        };
 
         let input = SaveCredentialInput {
             name,
@@ -243,6 +262,7 @@ impl Broker {
             extra_env: req.extra_env,
             allowed_clis: req.allowed_clis,
             ssh: req.ssh,
+            sudo_password,
             secret,
             overwrite: req.overwrite,
         };
@@ -270,9 +290,23 @@ impl Broker {
         mgr.delete_credential(name)
     }
 
-    /// Renames or edits non-secret metadata on an existing credential without
-    /// touching or exposing its secret. Always requires owner authentication.
+    /// Renames or edits metadata (and optional SSH sudo password) on an existing
+    /// credential without exposing its secret. Always requires owner authentication.
     pub fn update(&self, req: UpdateCredentialRequest) -> Result<CredentialSummary> {
+        let sudo_from_file = match req.sudo_password_file.as_deref() {
+            Some(p) if !p.is_empty() => Some(read_and_delete_secret_file(Path::new(p))),
+            _ => None,
+        };
+        if sudo_from_file.is_some() && req.clear_sudo_password {
+            return Err(OpenPassError::InvalidArgument(
+                "specify either 'sudo_password_file' or 'clear_sudo_password', not both".into(),
+            ));
+        }
+        let sudo_password = match sudo_from_file {
+            Some(res) => Some(Some(res?)),
+            None if req.clear_sudo_password => Some(None),
+            None => None,
+        };
         let input = UpdateCredentialInput {
             name: req.name,
             new_name: req.new_name,
@@ -281,6 +315,7 @@ impl Broker {
             tags: req.tags,
             extra_env: req.extra_env,
             ssh: req.ssh,
+            sudo_password,
         };
         let mgr = self
             .vault
@@ -368,9 +403,20 @@ impl Broker {
         }
     }
 
-    /// Runs a remote command over SSH with the credential's private key.
+    /// Runs a remote command over SSH with the credential's private key,
+    /// optionally using `sudo` with the saved or one-time sudo password.
     /// The vault mutex is released before any network I/O.
     pub fn ssh_exec(&self, req: SshExecRequest) -> Result<RunCliOutput> {
+        // Always read & delete one-time sudo file up front so it is never left behind.
+        let one_time_sudo_res = match req.one_time_sudo_file.as_deref() {
+            Some(p) if !p.is_empty() => Some(read_and_delete_secret_file(Path::new(p))),
+            _ => None,
+        };
+        let one_time_sudo = match one_time_sudo_res {
+            Some(res) => Some(validate_sudo_password(res?)?),
+            None => None,
+        };
+
         let (entry, all_secrets) = {
             let mgr = self
                 .vault
@@ -380,9 +426,15 @@ impl Broker {
         };
         let input = SshExecInput {
             command: req.command,
+            sudo: req.sudo || one_time_sudo.is_some(),
             timeout_secs: req.timeout_secs,
         };
-        execute_credential_ssh(&entry, &input, &all_secrets)
+        execute_credential_ssh(
+            &entry,
+            &input,
+            one_time_sudo.as_deref().map(String::as_str),
+            &all_secrets,
+        )
     }
 
     pub fn run_cli(&self, req: CliProxyRequest) -> Result<RunCliOutput> {

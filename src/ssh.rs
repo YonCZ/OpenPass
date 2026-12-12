@@ -22,16 +22,20 @@ const CONNECT_TIMEOUT_MAX_SECS: u64 = 15;
 pub struct SshExecInput {
     pub command: String,
     #[serde(default)]
+    pub sudo: bool,
+    #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
 
-/// Runs a command on a remote host with a vault-stored SSH private key.
+/// Runs a command on a remote host with a vault-stored SSH private key,
+/// optionally escalating with `sudo` using the saved or one-time sudo password.
 pub fn execute_credential_ssh(
     entry: &CredentialEntry,
     input: &SshExecInput,
+    one_time_sudo_password: Option<&str>,
     all_secrets: &[Zeroizing<String>],
 ) -> Result<RunCliOutput> {
-    execute_credential_ssh_with_bin("ssh", entry, input, all_secrets)
+    execute_credential_ssh_with_bin("ssh", entry, input, one_time_sudo_password, all_secrets)
 }
 
 /// Testable variant that accepts an explicit `ssh` binary path.
@@ -39,6 +43,7 @@ pub fn execute_credential_ssh_with_bin(
     ssh_bin: &str,
     entry: &CredentialEntry,
     input: &SshExecInput,
+    one_time_sudo_password: Option<&str>,
     all_secrets: &[Zeroizing<String>],
 ) -> Result<RunCliOutput> {
     let cfg = entry.ssh.as_ref().ok_or_else(|| {
@@ -57,6 +62,34 @@ pub fn execute_credential_ssh_with_bin(
             cfg.allowed_commands, entry.name
         )));
     }
+
+    let use_sudo = input.sudo || one_time_sudo_password.is_some();
+    let sudo_password = if use_sudo {
+        let pw = one_time_sudo_password
+            .or_else(|| entry.sudo_password.as_deref().map(String::as_str))
+            .ok_or_else(|| {
+                OpenPassError::SshNotAllowed(format!(
+                    "credential '{}' has no sudo_password configured; add one with openpass_update / openpass_save_from_file or pass one_time_sudo_file",
+                    entry.name
+                ))
+            })?;
+        if pw.is_empty() || pw.len() > 4096 || pw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+        {
+            return Err(OpenPassError::InvalidArgument(
+                "sudo_password must be a single line (1-4096 bytes) with no NUL or newline characters"
+                    .into(),
+            ));
+        }
+        Some(pw)
+    } else {
+        None
+    };
+
+    let remote_command = if sudo_password.is_some() {
+        wrap_sudo_command(&command)
+    } else {
+        command
+    };
 
     let timeout_secs = input
         .timeout_secs
@@ -104,19 +137,48 @@ pub fn execute_credential_ssh_with_bin(
         "-T",
         "--",
         &format!("{}@{}", cfg.user, cfg.host),
-        &command,
+        &remote_command,
     ])
-    .stdin(Stdio::null())
+    .stdin(if sudo_password.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| OpenPassError::Runner(format!("failed to spawn '{ssh_bin}': {e}")))?;
+
+    if let Some(pw) = sudo_password
+        && let Some(mut stdin_pipe) = child.stdin.take()
+    {
+        let mut payload = Zeroizing::new(Vec::with_capacity(pw.len() + 1));
+        payload.extend_from_slice(pw.as_bytes());
+        payload.push(b'\n');
+        if let Err(e) = stdin_pipe.write_all(&payload)
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(OpenPassError::Runner(format!(
+                "failed to write sudo password to ssh stdin: {e}"
+            )));
+        }
+        // Drop stdin_pipe immediately so remote sudo sees EOF right after the password line.
+    }
+
     let output = run_child_capped(child, Duration::from_secs(timeout_secs))?;
 
-    let mut scrub_pool: Vec<&str> = Vec::with_capacity(all_secrets.len() + 1);
+    let mut scrub_pool: Vec<&str> = Vec::with_capacity(all_secrets.len() + 3);
     scrub_pool.push(entry.secret.as_str());
+    if let Some(pw) = sudo_password {
+        scrub_pool.push(pw);
+    }
+    if let Some(ref saved_pw) = entry.sudo_password {
+        scrub_pool.push(saved_pw.as_str());
+    }
     scrub_pool.extend(all_secrets.iter().map(|s| s.as_str()));
     let stdout = scrub_text(&output.stdout, &scrub_pool, MAX_OUTPUT_BYTES);
     let stderr = scrub_text(&output.stderr, &scrub_pool, MAX_OUTPUT_BYTES);
@@ -147,6 +209,31 @@ fn validate_remote_command(raw: &str) -> Result<String> {
         )));
     }
     Ok(trimmed.to_string())
+}
+
+/// Wraps a remote command so `sudo -S` consumes the single password line from
+/// stdin (leaving stdin at EOF) before executing the command, and drains stdin
+/// first if `NOPASSWD` or a cached ticket is active so the command never sees
+/// the password.
+fn wrap_sudo_command(command: &str) -> String {
+    let quoted = shell_single_quote(command);
+    format!(
+        "if sudo -n -- sh -c true </dev/null 2>/dev/null; then cat >/dev/null; sudo -n -- sh -c {quoted} </dev/null; else sudo -k -S -p '' -- sh -c {quoted}; rc=$?; sudo -k 2>/dev/null; exit $rc; fi"
+    )
+}
+
+fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn command_matches_allowlist(command: &str, allowed: &[String]) -> bool {
