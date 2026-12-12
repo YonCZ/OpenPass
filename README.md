@@ -6,10 +6,10 @@ It runs as one Rust binary with two jobs. `openpass` manages the vault from the 
 
 ## Quick start
 
-Download `openpass-v1.3.1-aarch64-apple-darwin.tar.gz` from [Releases](../../releases/latest), then:
+Download `openpass-v1.3.2-aarch64-apple-darwin.tar.gz` from [Releases](../../releases/latest), then:
 
 ```sh
-tar -xzf openpass-v1.3.1-aarch64-apple-darwin.tar.gz
+tar -xzf openpass-v1.3.2-aarch64-apple-darwin.tar.gz
 install -m 755 openpass ~/.local/bin/openpass
 openpass init
 ```
@@ -152,14 +152,16 @@ To let agents run `sudo` commands on that host unattended, store a sudo password
 
 Use `openpass_ssh_upload` and `openpass_ssh_download` for files up to 20 MiB. Both support `sudo: true`. Setting any `--ssh-allowed-cmd` limits the credential to matching commands and disables transfers, including transfers with sudo. If you change the SSH target, the Touch ID prompt warns you when the new target will receive the saved sudo password.
 
-To deploy a secret, authorize its destination once. For example, an agent can call `openpass_update({"name":"App token","render_targets":["deploy@185.32.162.110:22"]})`. You can also authorize the destination and upload a template from the terminal.
+API, CLI, and env-var credentials (anything with a preset, origin, CLI, query param, or env var) can be rendered with `{{cred:Name}}` onto any saved SSH server automatically. Personal login passwords and SSH/PEM private keys are excluded by default.
+
+To opt a plain secret into rendering, pass `render_targets: ["*"]` (any saved SSH server) or exact `user@host:port` strings via `openpass_save_from_file` / `openpass_update` (or `--render-target` in the CLI). Pass `render_targets: ["none"]` to disable rendering on an API credential, or `render_targets: []` to restore defaults:
 
 ```sh
-openpass update "App token" --render-target deploy@185.32.162.110:22
-openpass ssh-upload vps-deploy app.env.template /home/deploy/app.env --render-secrets
+openpass update "Google OAuth Secret" --render-target '*'
+openpass ssh-upload vps-deploy app.env.template ~/app/.env --render-secrets
 ```
 
-OpenPass replaces `{{cred:App token}}` in the template during upload. The destination list replaces the previous list. Use `--clear-render-targets` or `render_targets: []` to revoke access. SSH credentials and PEM private keys cannot be rendered. Anyone with access to the remote file can read the deployed values.
+OpenPass replaces `{{cred:Google OAuth Secret}}` in the template during upload (and expands leading `~/` on the remote host). SSH credentials and PEM private keys can never be rendered. Anyone with access to the remote file can read the deployed values.
 
 Downloads use mode `0600` and refuse existing paths by default. Set `overwrite: true` or pass `--overwrite` to atomically replace a regular file. OpenPass refuses symlink destinations. SSH commands and transfers return a nonzero exit status on failure and 124 on timeout. MCP results mark failures with `isError` and include `exit_code` and `timed_out` when a remote process ran.
 
@@ -171,9 +173,10 @@ OpenPass writes the key to a private temp directory (mode 0700, key file 0600), 
 
 ```sh
 openpass reveal google-personal
+openpass reveal vps-deploy --sudo-password
 ```
 
-An agent uses `openpass_reveal({"name": "google-personal"})` for the same thing. Either way OpenPass asks for Touch ID, then opens a floating macOS window on your screen:
+An agent uses `openpass_reveal({"name": "google-personal"})` (or `openpass_reveal({"name": "vps-deploy", "field": "sudo_password"})` for an SSH credential's saved sudo password). Either way OpenPass asks for Touch ID, then opens a floating macOS window on your screen:
 
 - a Show/Hide toggle for the password,
 - buttons to copy the username and the password,

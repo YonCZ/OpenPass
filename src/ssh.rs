@@ -340,7 +340,7 @@ pub fn execute_credential_ssh_upload_with_bin(
     };
     let bytes_len = payload.len();
 
-    let q_remote = shell_single_quote(&remote_path);
+    let q_remote = shell_quote_remote_path(&remote_path);
     let q_mode = shell_single_quote(&mode);
     let remote_command = if sudo_password.is_some() {
         format!(
@@ -468,7 +468,7 @@ pub fn execute_credential_ssh_download_with_bin(
     check_download_destination(local_dest, input.overwrite)?;
 
     let sudo_password = resolve_sudo_password(entry, input.sudo, one_time_sudo_password)?;
-    let base_cmd = format!("cat -- {}", shell_single_quote(&remote_path));
+    let base_cmd = format!("cat -- {}", shell_quote_remote_path(&remote_path));
     let remote_command = if sudo_password.is_some() {
         wrap_sudo_command(&base_cmd)
     } else {
@@ -640,7 +640,7 @@ pub fn render_secret_placeholders(
         let secret = lookup
             .get(cred_name)
             .ok_or_else(|| OpenPassError::SshNotAllowed(format!(
-                "credential '{cred_name}' is unavailable for this SSH destination. Check render_targets in openpass_list"
+                "credential '{cred_name}' is not eligible for SSH rendering (personal login passwords require render_targets: [\"*\"] or exact user@host:port; SSH keys can never be rendered)"
             )))?;
         out.push_str(secret.as_str());
         if out.len() > MAX_TRANSFER_BYTES {
@@ -855,6 +855,18 @@ fn shell_single_quote(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+/// Quotes a remote path safely while allowing a leading `~` or `~/` to expand to
+/// the remote user's home directory in POSIX `sh`.
+fn shell_quote_remote_path(path: &str) -> String {
+    if path == "~" {
+        "~".to_string()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        format!("~/{}", shell_single_quote(rest))
+    } else {
+        shell_single_quote(path)
+    }
 }
 
 fn command_matches_allowlist(command: &str, allowed: &[String]) -> bool {

@@ -174,7 +174,12 @@ enum Commands {
         timeout: Option<u64>,
     },
     /// Reveal a saved password in a native macOS pop-up window (requires Touch ID)
-    Reveal { name: String },
+    Reveal {
+        name: String,
+        /// Reveal the saved SSH sudo password instead of the primary secret
+        #[arg(long)]
+        sudo_password: bool,
+    },
     /// Rename a credential or edit its metadata without re-entering the secret (requires Touch ID)
     Update {
         /// Current credential name
@@ -717,9 +722,15 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             println!("Updated '{}' in OpenPass vault.", summary.name);
             Ok(())
         }
-        Commands::Reveal { name } => {
+        Commands::Reveal {
+            name,
+            sudo_password,
+        } => {
             let client = DaemonClient::new(home_dir);
-            match client.call(&RpcRequest::Reveal { name })? {
+            match client.call(&RpcRequest::Reveal {
+                name,
+                sudo_password,
+            })? {
                 RpcResponse::Revealed(out) => {
                     println!("Opened OpenPass window for '{}'.", out.name);
                     Ok(())

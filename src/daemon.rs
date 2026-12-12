@@ -43,6 +43,8 @@ pub enum RpcRequest {
     },
     Reveal {
         name: String,
+        #[serde(default)]
+        sudo_password: bool,
     },
     Http(HttpProxyRequest),
     RunCli(CliProxyRequest),
@@ -199,7 +201,10 @@ fn dispatch(req: RpcRequest, broker: &Broker, shutdown: &AtomicBool) -> RpcRespo
         }
         RpcRequest::Update(input) => wrap(broker.update(input), RpcResponse::Updated),
         RpcRequest::Delete { name } => wrap(broker.delete(&name), |()| RpcResponse::Deleted),
-        RpcRequest::Reveal { name } => wrap(broker.reveal(&name), RpcResponse::Revealed),
+        RpcRequest::Reveal {
+            name,
+            sudo_password,
+        } => wrap(broker.reveal(&name, sudo_password), RpcResponse::Revealed),
         RpcRequest::Http(input) => wrap(broker.http_request(input), RpcResponse::Http),
         RpcRequest::RunCli(input) => wrap(broker.run_cli(input), RpcResponse::Cli),
         RpcRequest::Ssh(input) => wrap(broker.ssh_exec(input), RpcResponse::Ssh),

@@ -526,13 +526,13 @@ impl Broker {
 
     /// Triggers Touch ID and opens a local native reveal window directly on the user's screen.
     /// Never returns the secret value to the caller.
-    pub fn reveal(&self, name: &str) -> Result<RevealOutput> {
+    pub fn reveal(&self, name: &str, sudo_password: bool) -> Result<RevealOutput> {
         let entry = {
             let mgr = self
                 .vault
                 .lock()
                 .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
-            mgr.reveal_credential(name)?
+            mgr.reveal_credential(name, sudo_password)?
         };
         self.revealer.reveal(&entry)
     }

@@ -2766,3 +2766,143 @@ fn mcp_marks_remote_failures_and_timeouts_as_errors() {
         assert_ne!(response["result"]["structuredContent"]["exit_code"], 0);
     }
 }
+
+#[test]
+fn ssh_tilde_paths_extra_env_conflicts_and_sudo_password_reveal() {
+    let tmp = TempDir::new().unwrap();
+    let files_dir = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+
+    // 1. Tilde remote_path expands ~/ on remote shell while safely quoting the suffix
+    let mut vps = ssh_save_input("vps-home", TEST_SSH_KEY, vec![]);
+    vps.sudo_password = Some(Zeroizing::new("vps_sudo_reveal_pw_123".into()));
+    vault.save_credential(vps).unwrap();
+    let entry = vault.load().unwrap().credentials["vps-home"].clone();
+
+    let out_dir = tmp.path().join("tilde-out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let up_script = write_script(
+        tmp.path(),
+        "mock-tilde-up.sh",
+        &format!(
+            "OUT=\"{}\"\ncat > /dev/null\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$OUT/args\"; done\n",
+            out_dir.display()
+        ),
+    );
+    let up_res = execute_credential_ssh_upload_with_bin(
+        up_script.to_str().unwrap(),
+        &entry,
+        &SshUploadInput {
+            remote_path: "~/app/.env".into(),
+            local_path: None,
+            content: Some("HELLO=1\n".into()),
+            render_secrets: false,
+            mode: None,
+            sudo: false,
+            timeout_secs: Some(10),
+        },
+        None,
+        &BTreeMap::new(),
+        &[],
+        Some(tmp.path()),
+    )
+    .unwrap();
+    assert_eq!(up_res.exit_code, 0);
+    let up_cmd = fs::read_to_string(out_dir.join("args"))
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(
+        up_cmd.contains("~/'app/.env'"),
+        "expected unquoted tilde expansion in upload cmd: {up_cmd}"
+    );
+
+    // 2. Conflicting extra_env in multi-credential openpass_run is rejected; matching is allowed
+    let broker = Broker::with_revealer(make_vault(tmp.path(), true), Box::new(NoopRevealer));
+    let mut mcp = McpServer::new(broker);
+    let sf1 = write_secret_file(files_dir.path(), "e1", "tok_one_1111", 0o600);
+    let sf2 = write_secret_file(files_dir.path(), "e2", "tok_two_2222", 0o600);
+    let sf3 = write_secret_file(files_dir.path(), "e3", "tok_three_3333", 0o600);
+    assert_eq!(
+        mcp_call(
+            &mut mcp,
+            1,
+            "openpass_save_from_file",
+            json!({
+                "name": "c-one", "description": "one", "secret_file": sf1.to_string_lossy(),
+                "env_var": "TOK_ONE", "allowed_clis": ["uname"],
+                "extra_env": { "SHARED_ID": "acc_1" }
+            })
+        )["result"]["isError"],
+        false
+    );
+    assert_eq!(
+        mcp_call(
+            &mut mcp,
+            2,
+            "openpass_save_from_file",
+            json!({
+                "name": "c-two", "description": "two", "secret_file": sf2.to_string_lossy(),
+                "env_var": "TOK_TWO", "allowed_clis": ["uname"],
+                "extra_env": { "SHARED_ID": "acc_2" }
+            })
+        )["result"]["isError"],
+        false
+    );
+    assert_eq!(
+        mcp_call(
+            &mut mcp,
+            3,
+            "openpass_save_from_file",
+            json!({
+                "name": "c-three", "description": "three", "secret_file": sf3.to_string_lossy(),
+                "env_var": "TOK_THREE", "allowed_clis": ["uname"],
+                "extra_env": { "SHARED_ID": "acc_1" }
+            })
+        )["result"]["isError"],
+        false
+    );
+    assert_eq!(
+        mcp_call(
+            &mut mcp,
+            4,
+            "openpass_run",
+            json!({ "credentials": ["c-one", "c-two"], "binary": "uname", "args": ["-s"] })
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        mcp_call(
+            &mut mcp,
+            5,
+            "openpass_run",
+            json!({ "credentials": ["c-one", "c-three"], "binary": "uname", "args": ["-s"] })
+        )["result"]["isError"],
+        false
+    );
+
+    // 3. openpass_reveal supports field: "sudo_password" without exposing value to agent
+    let revealed = mcp_call(
+        &mut mcp,
+        6,
+        "openpass_reveal",
+        json!({ "name": "vps-home", "field": "sudo_password" }),
+    );
+    assert_eq!(revealed["result"]["isError"], false);
+    assert_eq!(
+        revealed["result"]["structuredContent"]["name"],
+        "vps-home (sudo password)"
+    );
+    assert!(!revealed.to_string().contains("vps_sudo_reveal_pw_123"));
+
+    // Requesting sudo_password on a credential without one fails cleanly
+    let no_sudo = mcp_call(
+        &mut mcp,
+        7,
+        "openpass_reveal",
+        json!({ "name": "c-one", "field": "sudo_password" }),
+    );
+    assert_eq!(no_sudo["result"]["isError"], true);
+}

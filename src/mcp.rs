@@ -94,7 +94,10 @@ impl McpBackend for Broker {
                     message: e.to_string(),
                 },
             },
-            RpcRequest::Reveal { name } => match self.reveal(&name) {
+            RpcRequest::Reveal {
+                name,
+                sudo_password,
+            } => match self.reveal(&name, sudo_password) {
                 Ok(r) => RpcResponse::Revealed(r),
                 Err(e) => RpcResponse::Error {
                     code: "reveal_failed".into(),
@@ -488,8 +491,20 @@ impl<B: McpBackend> McpServer<B> {
                 let Some(cred_name) = args.get("name").and_then(|v| v.as_str()) else {
                     return tool_err(id, "invalid_params", "missing required 'name' argument");
                 };
+                let sudo_password = match args.get("field").and_then(|v| v.as_str()) {
+                    None | Some("secret") => false,
+                    Some("sudo_password") => true,
+                    Some(other) => {
+                        return tool_err(
+                            id,
+                            "invalid_params",
+                            &format!("unsupported reveal field '{other}'; use 'secret' or 'sudo_password'"),
+                        );
+                    }
+                };
                 match self.backend.call(RpcRequest::Reveal {
                     name: cred_name.to_string(),
+                    sudo_password,
                 }) {
                     RpcResponse::Revealed(out) => {
                         let structured = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
@@ -769,7 +784,7 @@ fn tool_definitions() -> Value {
                         "items": { "type": "string" },
                         "description": "Optional allowlisted CLI binaries for openpass_run (overrides preset default)."
                     },
-                    "render_targets": { "type": "array", "items": { "type": "string" }, "description": "Replace the SSH destinations allowed to receive this deployment secret. Use exact user@host:port strings. An empty list disables rendering. SSH keys cannot be rendered." },
+                    "render_targets": { "type": "array", "items": { "type": "string" }, "description": "Optional SSH destination policy for `{{cred:Name}}` upload rendering. Default (empty): API/service/CLI/env credentials render to any saved SSH server while personal login passwords stay excluded. Pass `[\"*\"]` to allow rendering to any saved SSH server, `[\"none\"]` to disable rendering, or exact `user@host:port` strings to pin specific servers. SSH keys can never be rendered." },
                     "ssh": ssh_config_schema("Optional SSH config for openpass_ssh (host and user required). Secret becomes the PEM private key."),
                     "sudo_password_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing the remote sudo password for an SSH credential (requires `ssh`; deleted immediately after save)." },
                     "overwrite": {
@@ -801,7 +816,7 @@ fn tool_definitions() -> Value {
                         "additionalProperties": { "type": "string" },
                         "description": "Optional replacement map of non-secret companion env vars (e.g. CLOUDFLARE_ACCOUNT_ID)."
                     },
-                    "render_targets": { "type": "array", "items": { "type": "string" }, "description": "Replace the SSH destinations allowed to receive this deployment secret. Use exact user@host:port strings. An empty list disables rendering. SSH keys cannot be rendered." },
+                    "render_targets": { "type": "array", "items": { "type": "string" }, "description": "Optional SSH destination policy for `{{cred:Name}}` upload rendering. Default (empty): API/service/CLI/env credentials render to any saved SSH server while personal login passwords stay excluded. Pass `[\"*\"]` to allow rendering to any saved SSH server, `[\"none\"]` to disable rendering, or exact `user@host:port` strings to pin specific servers. SSH keys can never be rendered." },
                     "ssh": ssh_config_schema("Optional replacement SSH config for openpass_ssh (host and user required)."),
                     "sudo_password_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') to save or replace the remote sudo password on an SSH credential (deleted immediately after use)." },
                     "clear_sudo_password": { "type": "boolean", "default": false, "description": "Set to true to remove the saved remote sudo password from an SSH credential." }
@@ -812,11 +827,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "openpass_reveal",
-            "description": "Display a saved credential's password directly to the user in a native macOS pop-up window (with Show/Hide and Copy + 30s auto-clear clipboard) after Touch ID confirmation. The password is NEVER returned to the agent. Always call `openpass_list` first; if multiple entries match what the user asked for, list the options and ask the user which one to show before calling this tool.",
+            "description": "Display a saved credential's password (or saved SSH sudo password via `field: \"sudo_password\"`) directly to the user in a native macOS pop-up window (with Show/Hide and Copy + 30s auto-clear clipboard) after Touch ID confirmation. The password is NEVER returned to the agent. Always call `openpass_list` first; if multiple entries match what the user asked for, list the options and ask the user which one to show before calling this tool.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Exact credential name from openpass_list to reveal on the user's screen." }
+                    "name": { "type": "string", "description": "Exact credential name from openpass_list to reveal on the user's screen." },
+                    "field": { "type": "string", "enum": ["secret", "sudo_password"], "default": "secret", "description": "Which secret field to reveal: 'secret' (default) or 'sudo_password' for an SSH credential's saved sudo password." }
                 },
                 "required": ["name"],
                 "additionalProperties": false

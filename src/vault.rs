@@ -84,12 +84,20 @@ impl SshConfig {
 fn normalize_render_targets(targets: Vec<String>) -> Result<Vec<String>> {
     let mut result = Vec::new();
     for target in targets {
+        let trimmed = target.trim();
+        if trimmed == "*" {
+            return Ok(vec!["*".into()]);
+        }
+        if trimmed.eq_ignore_ascii_case("none") {
+            return Ok(vec!["none".into()]);
+        }
         let invalid = || {
             OpenPassError::InvalidArgument(
-                "render_targets must contain SSH destinations in user@host:port format".into(),
+                "render_targets must contain '*', 'none', or SSH destinations in user@host:port format"
+                    .into(),
             )
         };
-        let (user, address) = target.split_once('@').ok_or_else(invalid)?;
+        let (user, address) = trimmed.split_once('@').ok_or_else(invalid)?;
         let (host, port) = address.rsplit_once(':').ok_or_else(invalid)?;
         let port = port
             .parse::<u16>()
@@ -107,18 +115,52 @@ fn normalize_render_targets(targets: Vec<String>) -> Result<Vec<String>> {
     Ok(result)
 }
 
+fn is_private_key_secret(secret: &str) -> bool {
+    secret
+        .lines()
+        .any(|line| pem_private_key_footer(line.trim()).is_some())
+}
+
 fn validate_render_policy(targets: &[String], ssh: bool, secret: &str) -> Result<()> {
-    if !targets.is_empty()
-        && (ssh
-            || secret
-                .lines()
-                .any(|line| pem_private_key_footer(line.trim()).is_some()))
-    {
+    let allows_any = !targets.is_empty() && targets != ["none"];
+    if allows_any && (ssh || is_private_key_secret(secret)) {
         return Err(OpenPassError::InvalidArgument(
             "SSH credentials and private keys cannot be rendered".into(),
         ));
     }
     Ok(())
+}
+
+/// Returns true for service/API/CLI/env credentials (eligible for `{{cred:Name}}`
+/// rendering by default), and false for personal reveal-only login passwords and SSH keys.
+fn is_deployment_credential(entry: &CredentialEntry) -> bool {
+    if entry.ssh.is_some()
+        || entry.preset.as_deref() == Some("ssh")
+        || is_private_key_secret(&entry.secret)
+    {
+        return false;
+    }
+    entry.preset.is_some()
+        || !entry.origins.is_empty()
+        || !entry.allowed_clis.is_empty()
+        || entry.env_var.is_some()
+        || !entry.query_params.is_empty()
+}
+
+fn entry_can_render_to(entry: &CredentialEntry, target: &str) -> bool {
+    if entry.ssh.is_some()
+        || entry.preset.as_deref() == Some("ssh")
+        || is_private_key_secret(&entry.secret)
+    {
+        return false;
+    }
+    if entry.render_targets.is_empty() {
+        return is_deployment_credential(entry);
+    }
+    if entry.render_targets.iter().any(|t| t == "none") {
+        return false;
+    }
+    entry.render_targets.iter().any(|t| t == "*" || t == target)
 }
 
 fn default_ssh_port() -> u16 {
@@ -658,14 +700,8 @@ impl VaultManager {
             .iter()
             .filter(|(_, v)| {
                 target
-                    .as_ref()
-                    .is_some_and(|t| v.render_targets.contains(t))
-                    && validate_render_policy(
-                        &v.render_targets,
-                        v.ssh.is_some() || v.preset.as_deref() == Some("ssh"),
-                        &v.secret,
-                    )
-                    .is_ok()
+                    .as_deref()
+                    .is_some_and(|t| entry_can_render_to(v, t))
             })
             .map(|(k, v)| (k.clone(), v.secret.clone()))
             .collect();
@@ -1078,7 +1114,15 @@ impl VaultManager {
             format!("update metadata for credential '{old_name}' in OpenPass")
         };
         let reason = match &render_targets {
-            Some(targets) if targets.is_empty() => format!("disable secret uploads and {reason}"),
+            Some(targets) if targets.as_slice() == ["none"] => {
+                format!("disable secret uploads and {reason}")
+            }
+            Some(targets) if targets.is_empty() => {
+                format!("reset secret upload scope to default and {reason}")
+            }
+            Some(targets) if targets.as_slice() == ["*"] => {
+                format!("allow secret uploads to any saved SSH server and {reason}")
+            }
             Some(targets) => format!(
                 "allow secret uploads to {} and {reason}",
                 targets.join(", ")
@@ -1126,10 +1170,15 @@ impl VaultManager {
     }
 
     /// Looks up a credential for local on-screen reveal ONLY after fresh Touch ID / owner auth.
-    pub(crate) fn reveal_credential(&self, name: &str) -> Result<CredentialEntry> {
+    /// When `sudo_password` is true, prepares the entry to reveal its saved SSH `sudo_password`.
+    pub(crate) fn reveal_credential(
+        &self,
+        name: &str,
+        sudo_password: bool,
+    ) -> Result<CredentialEntry> {
         let name = validate_credential_name(name)?;
         let data = self.load()?;
-        let entry = data
+        let mut entry = data
             .credentials
             .get(&name)
             .cloned()
@@ -1138,9 +1187,22 @@ impl VaultManager {
             Some(u) if !u.is_empty() => format!("'{name}' ({u})"),
             _ => format!("'{name}'"),
         };
-        let reason = format!("reveal password for {label} on your screen");
-        self.authenticator.authenticate(&reason)?;
-        Ok(entry)
+        if sudo_password {
+            let Some(pw) = entry.sudo_password.clone() else {
+                return Err(OpenPassError::InvalidArgument(format!(
+                    "credential '{name}' has no saved sudo_password"
+                )));
+            };
+            let reason = format!("reveal sudo password for {label} on your screen");
+            self.authenticator.authenticate(&reason)?;
+            entry.secret = pw;
+            entry.name = format!("{name} (sudo password)");
+            Ok(entry)
+        } else {
+            let reason = format!("reveal password for {label} on your screen");
+            self.authenticator.authenticate(&reason)?;
+            Ok(entry)
+        }
     }
 
     /// Deletes a credential by name. Always requires owner authentication.
@@ -1544,15 +1606,30 @@ mod tests {
             secret: Zeroizing::new("mock-deployment-value".into()),
             ..Default::default()
         };
+        let api_token = |name: &str| SaveCredentialInput {
+            name: name.into(),
+            description: "API token".into(),
+            preset: Some("cloudflare".into()),
+            secret: Zeroizing::new("cf_mock_api_token_1234".into()),
+            ..Default::default()
+        };
         vault.save_credential(plain("login")).unwrap();
-        vault.save_credential(plain("token")).unwrap();
+        vault.save_credential(plain("plain-secret")).unwrap();
+        vault.save_credential(api_token("cf-token")).unwrap();
         let lookup = |name| vault.get_with_secret_lookup(name).unwrap().1;
-        assert!(lookup("prod").is_empty());
+        // API/service credentials are eligible by default; personal logins and SSH keys are excluded.
+        assert_eq!(lookup("prod").keys().collect::<Vec<_>>(), vec!["cf-token"]);
+        assert_eq!(
+            lookup("other-host").keys().collect::<Vec<_>>(),
+            vec!["cf-token"]
+        );
+
         let allow = |name: &str, targets| UpdateCredentialInput {
             name: name.into(),
             render_targets: Some(targets),
             ..Default::default()
         };
+        // SSH keys and PEM private keys can never be enabled for rendering.
         assert!(
             vault
                 .update_credential(allow("prod", approved.clone()))
@@ -1560,7 +1637,7 @@ mod tests {
         );
         assert!(
             vault
-                .update_credential(allow("token", vec!["*".into()]))
+                .update_credential(allow("prod", vec!["*".into()]))
                 .is_err()
         );
         assert!(
@@ -1572,12 +1649,30 @@ mod tests {
                 })
                 .is_err()
         );
-        vault.update_credential(allow("token", approved)).unwrap();
-        assert_eq!(lookup("prod").keys().collect::<Vec<_>>(), vec!["token"]);
+        // Wildcard `*` opts a plain secret into rendering on any saved SSH host.
+        vault
+            .update_credential(allow("plain-secret", vec!["*".into()]))
+            .unwrap();
+        assert!(lookup("prod").contains_key("plain-secret"));
+        assert!(lookup("other-host").contains_key("plain-secret"));
+        // Exact user@host:port restricts rendering strictly to that destination.
+        vault
+            .update_credential(allow("plain-secret", approved))
+            .unwrap();
+        assert!(lookup("prod").contains_key("plain-secret"));
         for name in ["other-port", "other-user", "other-host"] {
-            assert!(lookup(name).is_empty());
+            assert!(!lookup(name).contains_key("plain-secret"));
         }
-        vault.update_credential(allow("token", vec![])).unwrap();
-        assert!(lookup("prod").is_empty());
+        // `none` explicitly disables rendering even for an API credential.
+        vault
+            .update_credential(allow("cf-token", vec!["none".into()]))
+            .unwrap();
+        assert!(!lookup("prod").contains_key("cf-token"));
+        // Clearing back to empty restores default behavior (blocked for plain, allowed for API).
+        vault
+            .update_credential(allow("plain-secret", vec![]))
+            .unwrap();
+        vault.update_credential(allow("cf-token", vec![])).unwrap();
+        assert_eq!(lookup("prod").keys().collect::<Vec<_>>(), vec!["cf-token"]);
     }
 }

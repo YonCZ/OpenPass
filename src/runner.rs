@@ -168,6 +168,13 @@ pub fn execute_credentials_cli(
         }
         secret_envs.push((env_var, entry.secret.as_str()));
         for (k, v) in &entry.extra_env {
+            if let Some(prev) = merged_extra.get(k)
+                && prev != v
+            {
+                return Err(OpenPassError::InvalidArgument(format!(
+                    "conflicting extra_env '{k}' across selected credentials"
+                )));
+            }
             merged_extra.insert(k.clone(), v.clone());
         }
     }

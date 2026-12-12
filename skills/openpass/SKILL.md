@@ -110,7 +110,7 @@ openpass_ssh({
 
 File transfers require an SSH credential with empty `allowed_commands`. Check `openpass_list` for an unrestricted credential on the intended host. Both tools support `sudo: true` and files up to 20 MiB.
 
-Before rendering a deployment secret, check that its `render_targets` includes the exact SSH `user@host:port`. To authorize a destination, include it in `openpass_save_from_file` or use `openpass_update` with the full replacement list. Preserve existing destinations unless the user wants them removed. Touch ID approves the change once. SSH credentials and PEM private keys cannot be rendered.
+API, CLI, and env-var credentials (anything with a preset, origin, CLI, query param, or env var) are automatically eligible for `{{cred:Name}}` rendering to any saved SSH server. Personal reveal-only login passwords are excluded by default, and SSH/PEM private keys can never be rendered. To opt a plain secret in, pass `render_targets: ["*"]` (any saved SSH server) or exact `user@host:port` destinations via `openpass_save_from_file` / `openpass_update` (Touch ID approves once). Pass `render_targets: ["none"]` to explicitly block rendering. Leading `~/` in `remote_path` expands to the remote user's home directory.
 
 Use `render_secrets: true` to fill placeholders on upload. The remote file defaults to mode `0600`.
 
@@ -149,6 +149,12 @@ If exactly one entry matches, reveal it:
 
 ```
 openpass_reveal({"name": "google-personal"})
+```
+
+For an SSH credential's saved remote `sudo` password (instead of its SSH private key), pass `"field": "sudo_password"`:
+
+```
+openpass_reveal({"name": "vps-deploy", "field": "sudo_password"})
 ```
 
 If several entries match, do not guess. List the candidates with their `name`, `description`, `username`, and `url`, then ask which one to show. Call `openpass_reveal` only after the user picks.
