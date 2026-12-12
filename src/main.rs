@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
 use openpass::auth::{default_authenticator, default_home_dir, default_key_store};
-use openpass::broker::{Broker, SshExecRequest};
+use openpass::broker::{Broker, SshDownloadRequest, SshExecRequest, SshUploadRequest};
 use openpass::daemon::{DaemonClient, RpcRequest, RpcResponse, run_daemon};
 use openpass::mcp::McpServer;
 use openpass::presets::builtin_presets;
@@ -70,6 +70,9 @@ enum Commands {
         /// Allowed HTTPS origin (repeatable, e.g. https://api.cloudflare.com)
         #[arg(long = "origin")]
         origins: Vec<String>,
+        /// Auth query parameter template KEY=TEMPLATE (repeatable, e.g. key={{secret}})
+        #[arg(long = "query-param")]
+        query_params: Vec<String>,
         /// Project/scope tag (repeatable; defaults to 'global')
         #[arg(long = "tag")]
         tags: Vec<String>,
@@ -123,6 +126,42 @@ enum Commands {
         #[arg(long)]
         sudo: bool,
         /// Timeout in seconds (1-300, default 30)
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+    /// Upload a local file to a remote host over SSH (optionally rendering {{cred:Name}} placeholders and installing with sudo)
+    SshUpload {
+        /// Credential name that has an ssh config
+        credential: String,
+        /// Local source file path
+        local_path: String,
+        /// Remote destination file path
+        remote_path: String,
+        /// Substitute {{cred:Name}} placeholders from the vault before uploading
+        #[arg(long)]
+        render_secrets: bool,
+        /// Octal file mode (e.g. 0600 or 0644)
+        #[arg(long)]
+        mode: Option<String>,
+        /// Install as root using the credential's saved sudo password
+        #[arg(long)]
+        sudo: bool,
+        /// Timeout in seconds (1-300, default 60)
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+    /// Download a remote file over SSH to a local path
+    SshDownload {
+        /// Credential name that has an ssh config
+        credential: String,
+        /// Remote source file path
+        remote_path: String,
+        /// Local destination file path
+        local_path: String,
+        /// Read as root using the credential's saved sudo password
+        #[arg(long)]
+        sudo: bool,
+        /// Timeout in seconds (1-300, default 60)
         #[arg(long)]
         timeout: Option<u64>,
     },
@@ -265,6 +304,9 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                             if !item.origins.is_empty() {
                                 println!("    origins: {}", item.origins.join(", "));
                             }
+                            if !item.query_param_names.is_empty() {
+                                println!("    query_params: {}", item.query_param_names.join(", "));
+                            }
                             if !item.allowed_clis.is_empty() {
                                 println!(
                                     "    clis: {} (env: {})",
@@ -336,6 +378,81 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 )),
             }
         }
+        Commands::SshUpload {
+            credential,
+            local_path,
+            remote_path,
+            render_secrets,
+            mode,
+            sudo,
+            timeout,
+        } => {
+            let client = DaemonClient::new(home_dir);
+            match client.call(&RpcRequest::SshUpload(SshUploadRequest {
+                credential,
+                remote_path,
+                local_path: Some(local_path),
+                content: None,
+                render_secrets,
+                mode,
+                sudo,
+                one_time_sudo_file: None,
+                timeout_secs: timeout,
+            }))? {
+                RpcResponse::SshTransfer(out) => {
+                    println!(
+                        "exit_code: {} (uploaded {} bytes to {})",
+                        out.exit_code, out.bytes_transferred, out.remote_path
+                    );
+                    if !out.stderr.is_empty() {
+                        println!("--- stderr ---\n{}", out.stderr.trim_end_matches('\n'));
+                    }
+                    Ok(())
+                }
+                RpcResponse::Error { code, message } => Err(
+                    openpass::error::OpenPassError::Daemon(format!("{code}: {message}")),
+                ),
+                _ => Err(openpass::error::OpenPassError::Daemon(
+                    "unexpected response".into(),
+                )),
+            }
+        }
+        Commands::SshDownload {
+            credential,
+            remote_path,
+            local_path,
+            sudo,
+            timeout,
+        } => {
+            let client = DaemonClient::new(home_dir);
+            match client.call(&RpcRequest::SshDownload(SshDownloadRequest {
+                credential,
+                remote_path,
+                local_path,
+                sudo,
+                one_time_sudo_file: None,
+                timeout_secs: timeout,
+            }))? {
+                RpcResponse::SshTransfer(out) => {
+                    println!(
+                        "exit_code: {} (downloaded {} bytes to {})",
+                        out.exit_code,
+                        out.bytes_transferred,
+                        out.local_path.as_deref().unwrap_or("")
+                    );
+                    if !out.stderr.is_empty() {
+                        println!("--- stderr ---\n{}", out.stderr.trim_end_matches('\n'));
+                    }
+                    Ok(())
+                }
+                RpcResponse::Error { code, message } => Err(
+                    openpass::error::OpenPassError::Daemon(format!("{code}: {message}")),
+                ),
+                _ => Err(openpass::error::OpenPassError::Daemon(
+                    "unexpected response".into(),
+                )),
+            }
+        }
         Commands::Presets => {
             for p in builtin_presets() {
                 println!("{:<18} {}", p.id, p.description);
@@ -357,6 +474,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             url,
             preset,
             origins,
+            query_params,
             tags,
             env_var,
             clis,
@@ -381,6 +499,20 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 };
                 parsed_extra.insert(k.to_string(), v.to_string());
             }
+            let parsed_query_params = if query_params.is_empty() {
+                None
+            } else {
+                let mut map = BTreeMap::new();
+                for pair in query_params {
+                    let Some((k, v)) = pair.split_once('=') else {
+                        return Err(openpass::error::OpenPassError::InvalidArgument(format!(
+                            "--query-param must be KEY=TEMPLATE, got '{pair}'"
+                        )));
+                    };
+                    map.insert(k.to_string(), v.to_string());
+                }
+                Some(map)
+            };
 
             let ssh = match ssh_host {
                 Some(host) => {
@@ -486,6 +618,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 tags,
                 origins,
                 headers: None,
+                query_params: parsed_query_params,
                 env_var,
                 extra_env: parsed_extra,
                 allowed_clis: if clis.is_empty() { None } else { Some(clis) },

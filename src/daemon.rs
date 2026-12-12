@@ -12,17 +12,18 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::broker::{
-    Broker, CliProxyRequest, HttpProxyRequest, SaveFromFilesRequest, SshExecRequest, StatusOutput,
-    UpdateCredentialRequest,
+    Broker, CliProxyRequest, HttpProxyRequest, SaveFromFilesRequest, SshDownloadRequest,
+    SshExecRequest, SshUploadRequest, StatusOutput, UpdateCredentialRequest,
 };
 use crate::error::{OpenPassError, Result};
 use crate::http::HttpResponseOutput;
 use crate::presets::ServicePreset;
 use crate::reveal::RevealOutput;
 use crate::runner::RunCliOutput;
+use crate::ssh::SshTransferOutput;
 use crate::vault::{CredentialSummary, ensure_private_dir};
 
-const MAX_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RPC_LINE_BYTES: usize = 24 * 1024 * 1024;
 const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,6 +47,8 @@ pub enum RpcRequest {
     Http(HttpProxyRequest),
     RunCli(CliProxyRequest),
     Ssh(SshExecRequest),
+    SshUpload(SshUploadRequest),
+    SshDownload(SshDownloadRequest),
     Shutdown,
 }
 
@@ -63,6 +66,7 @@ pub enum RpcResponse {
     Http(HttpResponseOutput),
     Cli(RunCliOutput),
     Ssh(RunCliOutput),
+    SshTransfer(SshTransferOutput),
     Stopping,
     Error { code: String, message: String },
 }
@@ -191,6 +195,10 @@ fn dispatch(req: RpcRequest, broker: &Broker, shutdown: &AtomicBool) -> RpcRespo
         RpcRequest::Http(input) => wrap(broker.http_request(input), RpcResponse::Http),
         RpcRequest::RunCli(input) => wrap(broker.run_cli(input), RpcResponse::Cli),
         RpcRequest::Ssh(input) => wrap(broker.ssh_exec(input), RpcResponse::Ssh),
+        RpcRequest::SshUpload(input) => wrap(broker.ssh_upload(input), RpcResponse::SshTransfer),
+        RpcRequest::SshDownload(input) => {
+            wrap(broker.ssh_download(input), RpcResponse::SshTransfer)
+        }
         RpcRequest::Shutdown => {
             shutdown.store(true, Ordering::Release);
             RpcResponse::Stopping

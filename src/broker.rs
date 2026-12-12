@@ -1,23 +1,77 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use rand::RngCore;
+use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::{OpenPassError, Result};
 use crate::http::{
     HttpRequestInput, HttpResponseOutput, execute_credential_http, execute_one_time_http,
 };
-use crate::presets::{ServicePreset, builtin_presets, find_preset, validate_header_map};
+use crate::presets::{
+    ServicePreset, builtin_presets, find_preset, validate_header_map, validate_query_param_map,
+};
 use crate::reveal::{NativeMacOsRevealer, RevealOutput, SecretRevealer};
-use crate::runner::{RunCliInput, RunCliOutput, execute_credential_cli, execute_one_time_cli};
+use crate::runner::{
+    RunCliInput, RunCliOutput, execute_credential_cli, execute_credentials_cli,
+    execute_one_time_cli,
+};
 use crate::secret_file::{read_and_delete_field_file, read_and_delete_secret_file};
-use crate::ssh::{SshExecInput, execute_credential_ssh};
+use crate::ssh::{
+    SshDownloadInput, SshExecInput, SshTransferOutput, SshUploadInput, execute_credential_ssh,
+    execute_credential_ssh_download, execute_credential_ssh_upload,
+};
 use crate::vault::{
     CredentialSummary, SaveCredentialInput, SshConfig, UpdateCredentialInput, VaultManager,
     validate_sudo_password,
 };
+
+const PENDING_SAVE_TTL: Duration = Duration::from_secs(120);
+const MAX_PENDING_SAVES: usize = 4;
+
+fn deserialize_string_map_lenient<'de, D>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(d)?;
+    parse_string_map_value(val).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_opt_string_map_lenient<'de, D>(
+    d: D,
+) -> std::result::Result<Option<BTreeMap<String, String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(d)?;
+    match opt {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(val) => parse_string_map_value(val)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn parse_string_map_value(val: serde_json::Value) -> std::result::Result<BTreeMap<String, String>, String> {
+    let val = match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            serde_json::from_str::<serde_json::Value>(trimmed)
+                .map_err(|e| format!("expected object or JSON-encoded object string: {e}"))?
+        }
+        other => other,
+    };
+    serde_json::from_value::<BTreeMap<String, String>>(val)
+        .map_err(|e| format!("expected map of string keys to string values: {e}"))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusOutput {
@@ -45,18 +99,25 @@ pub struct SaveFromFilesRequest {
     pub url: Option<String>,
     #[serde(default)]
     pub url_file: Option<String>,
-    pub secret_file: String,
+    #[serde(default)]
+    pub secret_file: Option<String>,
+    /// One-time token returned after a retriable save error (e.g. duplicate name)
+    /// so the caller can retry without asking the user to re-enter the secret.
+    #[serde(default)]
+    pub retry_token: Option<String>,
     #[serde(default)]
     pub preset: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub origins: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_map_lenient")]
     pub headers: Option<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_map_lenient")]
+    pub query_params: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub env_var: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_map_lenient")]
     pub extra_env: BTreeMap<String, String>,
     #[serde(default)]
     pub allowed_clis: Option<Vec<String>>,
@@ -79,7 +140,7 @@ pub struct UpdateCredentialRequest {
     pub username: Option<String>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_map_lenient")]
     pub extra_env: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub ssh: Option<SshConfig>,
@@ -92,7 +153,7 @@ pub struct UpdateCredentialRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpProxyRequest {
     /// Saved credential name (mutually exclusive with `one_time_secret_file`).
-    #[serde(default)]
+    #[serde(default, alias = "name")]
     pub credential: Option<String>,
     /// One-time secret file from T3 `request_secret(delivery: "file")`.
     #[serde(default)]
@@ -100,16 +161,19 @@ pub struct HttpProxyRequest {
     /// Required for one-time mode unless `preset` supplies an origin.
     #[serde(default)]
     pub origin: Option<String>,
-    /// Optional preset for one-time mode (supplies default origin & auth headers).
+    /// Optional preset for one-time mode (supplies default origin & auth headers/query_params).
     #[serde(default)]
     pub preset: Option<String>,
     /// Optional auth header template for one-time mode (default: `Authorization: Bearer {{secret}}`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_map_lenient")]
     pub auth_headers: Option<BTreeMap<String, String>>,
+    /// Optional auth query-parameter templates for one-time mode (e.g. `{"key": "{{secret}}"}`).
+    #[serde(default, deserialize_with = "deserialize_opt_string_map_lenient")]
+    pub auth_query_params: Option<BTreeMap<String, String>>,
     pub url_or_path: String,
     #[serde(default = "default_get")]
     pub method: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_map_lenient")]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub body: Option<String>,
@@ -121,9 +185,12 @@ fn default_get() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CliProxyRequest {
-    /// Saved credential name (mutually exclusive with `one_time_secret_file`).
-    #[serde(default)]
+    /// Saved credential name (mutually exclusive with `credentials` and `one_time_secret_file`).
+    #[serde(default, alias = "name")]
     pub credential: Option<String>,
+    /// Multiple saved credential names to inject together into an allowlisted CLI.
+    #[serde(default)]
+    pub credentials: Vec<String>,
     /// One-time secret file from T3 `request_secret(delivery: "file")`.
     #[serde(default)]
     pub one_time_secret_file: Option<String>,
@@ -133,7 +200,7 @@ pub struct CliProxyRequest {
     /// Optional preset for one-time mode.
     #[serde(default)]
     pub preset: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_map_lenient")]
     pub extra_env: BTreeMap<String, String>,
     pub binary: String,
     #[serde(default)]
@@ -146,6 +213,7 @@ pub struct CliProxyRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SshExecRequest {
+    #[serde(alias = "name")]
     pub credential: String,
     pub command: String,
     #[serde(default)]
@@ -156,10 +224,52 @@ pub struct SshExecRequest {
     pub timeout_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshUploadRequest {
+    #[serde(alias = "name")]
+    pub credential: String,
+    pub remote_path: String,
+    #[serde(default)]
+    pub local_path: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub render_secrets: bool,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub sudo: bool,
+    #[serde(default)]
+    pub one_time_sudo_file: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshDownloadRequest {
+    #[serde(alias = "name")]
+    pub credential: String,
+    pub remote_path: String,
+    pub local_path: String,
+    #[serde(default)]
+    pub sudo: bool,
+    #[serde(default)]
+    pub one_time_sudo_file: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+struct PendingSave {
+    secret: Zeroizing<String>,
+    sudo_password: Option<Zeroizing<String>>,
+    expires_at: Instant,
+}
+
 /// Core OpenPass broker service. Holds no plaintext-getter APIs.
 pub struct Broker {
     vault: Mutex<VaultManager>,
     revealer: Box<dyn SecretRevealer>,
+    pending_saves: Mutex<BTreeMap<String, PendingSave>>,
 }
 
 impl Broker {
@@ -171,7 +281,59 @@ impl Broker {
         Self {
             vault: Mutex::new(vault),
             revealer,
+            pending_saves: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn stash_pending_save(
+        &self,
+        secret: Zeroizing<String>,
+        sudo_password: Option<Zeroizing<String>>,
+    ) -> Option<String> {
+        let mut map = self.pending_saves.lock().ok()?;
+        let now = Instant::now();
+        map.retain(|_, v| v.expires_at > now);
+        while map.len() >= MAX_PENDING_SAVES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        let mut raw = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut raw);
+        let mut token = String::with_capacity(32);
+        for b in raw {
+            use std::fmt::Write;
+            let _ = write!(&mut token, "{b:02x}");
+        }
+        map.insert(
+            token.clone(),
+            PendingSave {
+                secret,
+                sudo_password,
+                expires_at: now + PENDING_SAVE_TTL,
+            },
+        );
+        Some(token)
+    }
+
+    fn take_pending_save(&self, token: &str) -> Result<PendingSave> {
+        let mut map = self
+            .pending_saves
+            .lock()
+            .map_err(|_| OpenPassError::Daemon("pending save lock poisoned".into()))?;
+        let now = Instant::now();
+        map.retain(|_, v| v.expires_at > now);
+        map.remove(token.trim()).ok_or_else(|| {
+            OpenPassError::InvalidArgument(
+                "retry_token is invalid or expired; request the secret again".into(),
+            )
+        })
     }
 
     pub fn status(&self) -> Result<StatusOutput> {
@@ -221,10 +383,31 @@ impl Broker {
             Some(p) if !p.is_empty() => Some(read_and_delete_field_file(Path::new(p))),
             _ => None,
         };
-        let secret_res = read_and_delete_secret_file(Path::new(&req.secret_file));
+        let secret_from_file = match req.secret_file.as_deref() {
+            Some(p) if !p.is_empty() => Some(read_and_delete_secret_file(Path::new(p))),
+            _ => None,
+        };
         let sudo_from_file = match req.sudo_password_file.as_deref() {
             Some(p) if !p.is_empty() => Some(read_and_delete_secret_file(Path::new(p))),
             _ => None,
+        };
+
+        let (secret, pending_sudo) = match (secret_from_file, req.retry_token.as_deref()) {
+            (Some(res), None) => (res?, None),
+            (None, Some(tok)) if !tok.trim().is_empty() => {
+                let staged = self.take_pending_save(tok)?;
+                (staged.secret, staged.sudo_password)
+            }
+            (Some(_), Some(_)) => {
+                return Err(OpenPassError::InvalidArgument(
+                    "specify either 'secret_file' or 'retry_token', not both".into(),
+                ));
+            }
+            (None, _) => {
+                return Err(OpenPassError::InvalidArgument(
+                    "specify either 'secret_file' or 'retry_token'".into(),
+                ));
+            }
         };
 
         let name = match name_from_file {
@@ -243,11 +426,13 @@ impl Broker {
             Some(res) => Some(res?),
             None => req.url,
         };
-        let secret = secret_res?;
         let sudo_password = match sudo_from_file {
             Some(res) => Some(res?),
-            None => None,
+            None => pending_sudo,
         };
+
+        let secret_backup = secret.clone();
+        let sudo_backup = sudo_password.clone();
 
         let input = SaveCredentialInput {
             name,
@@ -258,6 +443,7 @@ impl Broker {
             tags: req.tags,
             origins: req.origins,
             headers: req.headers,
+            query_params: req.query_params,
             env_var: req.env_var,
             extra_env: req.extra_env,
             allowed_clis: req.allowed_clis,
@@ -270,7 +456,28 @@ impl Broker {
             .vault
             .lock()
             .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
-        mgr.save_credential(input)
+        match mgr.save_credential(input) {
+            Ok(summary) => Ok(summary),
+            Err(OpenPassError::AlreadyExists(msg)) => {
+                if let Some(tok) = self.stash_pending_save(secret_backup, sudo_backup) {
+                    Err(OpenPassError::AlreadyExists(format!(
+                        "{msg} [retry_token: {tok} — pass retry_token instead of secret_file to retry without asking the user to re-enter the password]"
+                    )))
+                } else {
+                    Err(OpenPassError::AlreadyExists(msg))
+                }
+            }
+            Err(OpenPassError::InvalidArgument(msg)) => {
+                if let Some(tok) = self.stash_pending_save(secret_backup, sudo_backup) {
+                    Err(OpenPassError::InvalidArgument(format!(
+                        "{msg} [retry_token: {tok} — pass retry_token instead of secret_file to retry without asking the user to re-enter the password]"
+                    )))
+                } else {
+                    Err(OpenPassError::InvalidArgument(msg))
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Direct save for interactive CLI `openpass add`.
@@ -378,11 +585,20 @@ impl Broker {
                             "one-time HTTP request requires 'origin' (e.g. 'https://api.cloudflare.com') or a preset with a default origin".into(),
                         )
                     })?;
+                let auth_query_params = req
+                    .auth_query_params
+                    .or_else(|| preset_spec.as_ref().map(|p| p.query_params.clone()))
+                    .unwrap_or_default();
+                validate_query_param_map(&auth_query_params)?;
                 let auth_headers = req
                     .auth_headers
                     .or_else(|| preset_spec.as_ref().map(|p| p.headers.clone()))
                     .unwrap_or_else(|| {
-                        BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())])
+                        if !auth_query_params.is_empty() {
+                            BTreeMap::new()
+                        } else {
+                            BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())])
+                        }
                     });
                 validate_header_map(&auth_headers)?;
                 let all_secrets = {
@@ -392,7 +608,14 @@ impl Broker {
                         .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
                     mgr.all_secrets_for_scrubbing().unwrap_or_default()
                 };
-                execute_one_time_http(&origin, &auth_headers, &secret, &http_in, &all_secrets)
+                execute_one_time_http(
+                    &origin,
+                    &auth_headers,
+                    &auth_query_params,
+                    &secret,
+                    &http_in,
+                    &all_secrets,
+                )
             }
             (Some(_), Some(_)) => Err(OpenPassError::InvalidArgument(
                 "specify either 'credential' or 'one_time_secret_file', not both".into(),
@@ -437,6 +660,79 @@ impl Broker {
         )
     }
 
+    /// Uploads a local file or inline content to a remote host over SSH, optionally
+    /// rendering `{{cred:Name}}` placeholders from the vault and installing with `sudo`.
+    pub fn ssh_upload(&self, req: SshUploadRequest) -> Result<SshTransferOutput> {
+        let one_time_sudo_res = match req.one_time_sudo_file.as_deref() {
+            Some(p) if !p.is_empty() => Some(read_and_delete_secret_file(Path::new(p))),
+            _ => None,
+        };
+        let one_time_sudo = match one_time_sudo_res {
+            Some(res) => Some(validate_sudo_password(res?)?),
+            None => None,
+        };
+
+        let (entry, lookup, all_secrets, home_dir) = {
+            let mgr = self
+                .vault
+                .lock()
+                .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
+            let (entry, lookup, all_secrets) = mgr.get_with_secret_lookup(&req.credential)?;
+            (entry, lookup, all_secrets, mgr.home_dir().to_path_buf())
+        };
+        let input = SshUploadInput {
+            remote_path: req.remote_path,
+            local_path: req.local_path,
+            content: req.content,
+            render_secrets: req.render_secrets,
+            mode: req.mode,
+            sudo: req.sudo || one_time_sudo.is_some(),
+            timeout_secs: req.timeout_secs,
+        };
+        execute_credential_ssh_upload(
+            &entry,
+            &input,
+            one_time_sudo.as_deref().map(String::as_str),
+            &lookup,
+            &all_secrets,
+            Some(&home_dir),
+        )
+    }
+
+    /// Downloads a remote file from a host over SSH to a local path, optionally using `sudo`.
+    pub fn ssh_download(&self, req: SshDownloadRequest) -> Result<SshTransferOutput> {
+        let one_time_sudo_res = match req.one_time_sudo_file.as_deref() {
+            Some(p) if !p.is_empty() => Some(read_and_delete_secret_file(Path::new(p))),
+            _ => None,
+        };
+        let one_time_sudo = match one_time_sudo_res {
+            Some(res) => Some(validate_sudo_password(res?)?),
+            None => None,
+        };
+
+        let (entry, all_secrets, home_dir) = {
+            let mgr = self
+                .vault
+                .lock()
+                .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
+            let (entry, all_secrets) = mgr.get_with_all_secrets(&req.credential)?;
+            (entry, all_secrets, mgr.home_dir().to_path_buf())
+        };
+        let input = SshDownloadInput {
+            remote_path: req.remote_path,
+            local_path: req.local_path,
+            sudo: req.sudo || one_time_sudo.is_some(),
+            timeout_secs: req.timeout_secs,
+        };
+        execute_credential_ssh_download(
+            &entry,
+            &input,
+            one_time_sudo.as_deref().map(String::as_str),
+            &all_secrets,
+            Some(&home_dir),
+        )
+    }
+
     pub fn run_cli(&self, req: CliProxyRequest) -> Result<RunCliOutput> {
         let cli_in = RunCliInput {
             binary: req.binary,
@@ -445,49 +741,67 @@ impl Broker {
             timeout_secs: req.timeout_secs,
         };
 
-        match (req.credential, req.one_time_secret_file) {
-            (Some(cred_name), None) => {
-                let (entry, all_secrets) = {
-                    let mgr = self
-                        .vault
-                        .lock()
-                        .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
-                    mgr.get_with_all_secrets(&cred_name)?
-                };
-                execute_credential_cli(&entry, &cli_in, &all_secrets)
+        let has_single = req.credential.is_some();
+        let has_multi = !req.credentials.is_empty();
+        let has_one_time = req.one_time_secret_file.is_some();
+        let mode_count = usize::from(has_single) + usize::from(has_multi) + usize::from(has_one_time);
+        if mode_count > 1 {
+            if let Some(ref p) = req.one_time_secret_file {
+                let _ = read_and_delete_secret_file(Path::new(p));
             }
-            (None, Some(secret_file)) => {
-                let secret: Zeroizing<String> =
-                    read_and_delete_secret_file(Path::new(&secret_file))?;
-                let preset_spec = match req.preset.as_deref() {
-                    Some(p) if !p.trim().is_empty() => Some(find_preset(p).ok_or_else(|| {
-                        OpenPassError::InvalidArgument(format!("unknown preset '{p}'"))
-                    })?),
-                    _ => None,
-                };
-                let env_var = req
-                    .env_var
-                    .or_else(|| preset_spec.as_ref().and_then(|p| p.env_var.clone()))
-                    .ok_or_else(|| {
-                        OpenPassError::InvalidArgument(
-                            "one-time CLI run requires 'env_var' or a preset with a default env_var".into(),
-                        )
-                    })?;
-                let all_secrets = {
-                    let mgr = self
-                        .vault
-                        .lock()
-                        .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
-                    mgr.all_secrets_for_scrubbing().unwrap_or_default()
-                };
-                execute_one_time_cli(&env_var, &secret, &req.extra_env, &cli_in, &all_secrets)
-            }
-            (Some(_), Some(_)) => Err(OpenPassError::InvalidArgument(
-                "specify either 'credential' or 'one_time_secret_file', not both".into(),
-            )),
-            (None, None) => Err(OpenPassError::InvalidArgument(
-                "specify either 'credential' or 'one_time_secret_file'".into(),
-            )),
+            return Err(OpenPassError::InvalidArgument(
+                "specify exactly one of 'credential', 'credentials', or 'one_time_secret_file'"
+                    .into(),
+            ));
+        }
+
+        if let Some(cred_name) = req.credential {
+            let (entry, all_secrets) = {
+                let mgr = self
+                    .vault
+                    .lock()
+                    .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
+                mgr.get_with_all_secrets(&cred_name)?
+            };
+            execute_credential_cli(&entry, &cli_in, &all_secrets)
+        } else if !req.credentials.is_empty() {
+            let (entries, all_secrets) = {
+                let mgr = self
+                    .vault
+                    .lock()
+                    .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
+                mgr.get_many_with_all_secrets(&req.credentials)?
+            };
+            execute_credentials_cli(&entries, &cli_in, &all_secrets)
+        } else if let Some(secret_file) = req.one_time_secret_file {
+            let secret: Zeroizing<String> = read_and_delete_secret_file(Path::new(&secret_file))?;
+            let preset_spec = match req.preset.as_deref() {
+                Some(p) if !p.trim().is_empty() => Some(find_preset(p).ok_or_else(|| {
+                    OpenPassError::InvalidArgument(format!("unknown preset '{p}'"))
+                })?),
+                _ => None,
+            };
+            let env_var = req
+                .env_var
+                .or_else(|| preset_spec.as_ref().and_then(|p| p.env_var.clone()))
+                .ok_or_else(|| {
+                    OpenPassError::InvalidArgument(
+                        "one-time CLI run requires 'env_var' or a preset with a default env_var"
+                            .into(),
+                    )
+                })?;
+            let all_secrets = {
+                let mgr = self
+                    .vault
+                    .lock()
+                    .map_err(|_| OpenPassError::Daemon("lock poisoned".into()))?;
+                mgr.all_secrets_for_scrubbing().unwrap_or_default()
+            };
+            execute_one_time_cli(&env_var, &secret, &req.extra_env, &cli_in, &all_secrets)
+        } else {
+            Err(OpenPassError::InvalidArgument(
+                "specify one of 'credential', 'credentials', or 'one_time_secret_file'".into(),
+            ))
         }
     }
 }

@@ -3,8 +3,8 @@ use std::io::{BufRead, Write};
 use serde_json::{Value, json};
 
 use crate::broker::{
-    Broker, CliProxyRequest, HttpProxyRequest, SaveFromFilesRequest, SshExecRequest,
-    UpdateCredentialRequest,
+    Broker, CliProxyRequest, HttpProxyRequest, SaveFromFilesRequest, SshDownloadRequest,
+    SshExecRequest, SshUploadRequest, UpdateCredentialRequest,
 };
 use crate::daemon::{DaemonClient, RpcRequest, RpcResponse};
 
@@ -13,7 +13,7 @@ OpenPass is the user's local encrypted credential vault and API/CLI proxy. \
 Agents NEVER see raw secrets — OpenPass injects them internally and scrubs all outputs.\n\
 Workflow:\n\
 1. Always call `openpass_list` first when a task needs external credentials or when the user asks to find/show one of their own passwords.\n\
-2. Use `openpass_http` for HTTPS API calls, `openpass_run` for allowlisted CLIs (wrangler, supabase, gh, etc.), and `openpass_ssh` for commands on a VPS or server with a saved SSH private key. Pass `sudo: true` to `openpass_ssh` when the credential has `has_sudo_password: true` (or supply `one_time_sudo_file` from `request_secret(delivery: \"file\")`) to run root commands without exposing the sudo password. Only `openpass_ssh` can run `ssh`; `openpass_run` always blocks ssh, scp, and rsync.\n\
+2. Use `openpass_http` for HTTPS API calls (supports header and query-string auth templates), `openpass_run` for allowlisted CLIs (supports one `credential` or multiple `credentials`), `openpass_ssh` for remote commands (pass `sudo: true` when `has_sudo_password: true`, or `one_time_sudo_file`), and `openpass_ssh_upload` / `openpass_ssh_download` to transfer files to/from a VPS (with optional `sudo: true` and `render_secrets: true` to substitute `{{cred:Name}}` placeholders into remote `.env`/config files without exposing secrets). Only `openpass_ssh*` tools can use SSH; `openpass_run` always blocks ssh, scp, and rsync.\n\
 3. If the user asks to find or see one of their passwords (e.g. 'find my Google password'):\n\
    - Call `openpass_list` with a `query`.\n\
    - If multiple entries match, list the options (name, description, username) and ask the user which one to show.\n\
@@ -31,6 +31,7 @@ The user confirms with Touch ID and OpenPass deletes the temp files automaticall
    - `openpass_save_from_file` refuses to overwrite an existing credential unless `overwrite: true` is set.\n\
    - Before replacing an existing credential or calling `openpass_delete`, ALWAYS ask the user an explicit Yes/No question naming the exact entry (and email/username if present), e.g. \"An entry named 'X' (user@example.com) already exists. Are you sure you want to replace its password with a new one? (Yes / No)\".\n\
    - Only pass `overwrite: true` (or call `openpass_delete`) after the user explicitly replies Yes.\n\
+   - If `openpass_save_from_file` returns a `retry_token` on a duplicate-name or validation error, pass `retry_token` instead of `secret_file` when retrying (after confirming overwrite or fixing the name) so the user does not have to re-type their password.\n\
 Never ask the user to paste secrets into chat or `.env`.";
 
 pub trait McpBackend {
@@ -138,6 +139,44 @@ impl McpBackend for Broker {
                 },
                 Err(e) => RpcResponse::Error {
                     code: "ssh_failed".into(),
+                    message: e.to_string(),
+                },
+            },
+            RpcRequest::SshUpload(input) => match self.ssh_upload(input) {
+                Ok(r) => RpcResponse::SshTransfer(r),
+                Err(crate::error::OpenPassError::SshNotAllowed(msg)) => RpcResponse::Error {
+                    code: "ssh_not_allowed".into(),
+                    message: msg,
+                },
+                Err(crate::error::OpenPassError::HostKeyMismatch(msg)) => RpcResponse::Error {
+                    code: "host_key_mismatch".into(),
+                    message: msg,
+                },
+                Err(crate::error::OpenPassError::NotFound(msg)) => RpcResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("credential not found: {msg}"),
+                },
+                Err(e) => RpcResponse::Error {
+                    code: "ssh_upload_failed".into(),
+                    message: e.to_string(),
+                },
+            },
+            RpcRequest::SshDownload(input) => match self.ssh_download(input) {
+                Ok(r) => RpcResponse::SshTransfer(r),
+                Err(crate::error::OpenPassError::SshNotAllowed(msg)) => RpcResponse::Error {
+                    code: "ssh_not_allowed".into(),
+                    message: msg,
+                },
+                Err(crate::error::OpenPassError::HostKeyMismatch(msg)) => RpcResponse::Error {
+                    code: "host_key_mismatch".into(),
+                    message: msg,
+                },
+                Err(crate::error::OpenPassError::NotFound(msg)) => RpcResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("credential not found: {msg}"),
+                },
+                Err(e) => RpcResponse::Error {
+                    code: "ssh_download_failed".into(),
                     message: e.to_string(),
                 },
             },
@@ -356,6 +395,61 @@ impl<B: McpBackend> McpServer<B> {
                 },
                 Err(e) => tool_err(id, "invalid_params", &format!("invalid arguments: {e}")),
             },
+            "openpass_ssh_upload" => match serde_json::from_value::<SshUploadRequest>(args) {
+                Ok(req) => match self.backend.call(RpcRequest::SshUpload(req)) {
+                    RpcResponse::SshTransfer(out) => {
+                        let structured = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                        let mut text = format!(
+                            "exit_code: {} (uploaded {} bytes to {}",
+                            out.exit_code, out.bytes_transferred, out.remote_path
+                        );
+                        if out.secrets_rendered > 0 {
+                            text.push_str(&format!(", {} secret(s) rendered", out.secrets_rendered));
+                        }
+                        text.push(')');
+                        if out.timed_out {
+                            text.push_str(" (TIMED OUT)");
+                        }
+                        if !out.stdout.is_empty() {
+                            text.push_str("\n--- stdout ---\n");
+                            text.push_str(&out.stdout);
+                        }
+                        if !out.stderr.is_empty() {
+                            text.push_str("\n--- stderr ---\n");
+                            text.push_str(&out.stderr);
+                        }
+                        tool_ok(id, text, structured)
+                    }
+                    RpcResponse::Error { code, message } => tool_err(id, &code, &message),
+                    _ => tool_err(id, "internal_error", "unexpected daemon reply"),
+                },
+                Err(e) => tool_err(id, "invalid_params", &format!("invalid arguments: {e}")),
+            },
+            "openpass_ssh_download" => match serde_json::from_value::<SshDownloadRequest>(args) {
+                Ok(req) => match self.backend.call(RpcRequest::SshDownload(req)) {
+                    RpcResponse::SshTransfer(out) => {
+                        let structured = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                        let mut text = format!(
+                            "exit_code: {} (downloaded {} bytes from {} to {})",
+                            out.exit_code,
+                            out.bytes_transferred,
+                            out.remote_path,
+                            out.local_path.as_deref().unwrap_or("")
+                        );
+                        if out.timed_out {
+                            text.push_str(" (TIMED OUT)");
+                        }
+                        if !out.stderr.is_empty() {
+                            text.push_str("\n--- stderr ---\n");
+                            text.push_str(&out.stderr);
+                        }
+                        tool_ok(id, text, structured)
+                    }
+                    RpcResponse::Error { code, message } => tool_err(id, &code, &message),
+                    _ => tool_err(id, "internal_error", "unexpected daemon reply"),
+                },
+                Err(e) => tool_err(id, "invalid_params", &format!("invalid arguments: {e}")),
+            },
             "openpass_save_from_file" => {
                 match serde_json::from_value::<SaveFromFilesRequest>(args) {
                     Ok(req) => match self.backend.call(RpcRequest::SaveFromFiles(Box::new(req))) {
@@ -477,7 +571,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "openpass_presets",
-            "description": "List built-in service presets (cloudflare, supabase-project, supabase-account, github, vercel, stripe, openai, anthropic, linear, resend, fly, ssh, custom) and their default HTTPS origins, auth headers, env vars, and allowlisted CLIs. The 'ssh' preset stores a private key for openpass_ssh (not openpass_run).",
+            "description": "List built-in service presets (cloudflare, supabase-project, supabase-account, github, vercel, stripe, openai, anthropic, linear, resend, fly, figma, pixabay, unsplash, hetzner, slack, discord, postmark, sentry, ssh, custom) and their default HTTPS origins, auth headers/query_params, env vars, and allowlisted CLIs. The 'ssh' preset stores a private key for openpass_ssh* tools (not openpass_run).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -486,18 +580,24 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "openpass_http",
-            "description": "Execute an authenticated HTTPS API request (GET, POST, PUT, PATCH, DELETE, HEAD) without seeing the secret. Pass either a saved `credential` name from `openpass_list`, OR a `one_time_secret_file` from T3 `request_secret(delivery: \"file\")` (which is deleted immediately after use). Secrets are injected internally and scrubbed from the response.",
+            "description": "Execute an authenticated HTTPS API request (GET, POST, PUT, PATCH, DELETE, HEAD) without seeing the secret. Supports both auth headers and auth query_params (e.g. Pixabay ?key={{secret}}). Pass either a saved `credential` name from `openpass_list`, OR a `one_time_secret_file` from T3 `request_secret(delivery: \"file\")` (which is deleted immediately after use). Secrets are injected internally and scrubbed from the response.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "credential": { "type": "string", "description": "Saved credential name from openpass_list." },
+                    "name": { "type": "string", "description": "Alias for `credential`." },
                     "one_time_secret_file": { "type": "string", "description": "Temp file path from request_secret(delivery: 'file') for one-time use without saving." },
-                    "preset": { "type": "string", "description": "Optional preset for one-time mode (e.g. 'cloudflare', 'github')." },
+                    "preset": { "type": "string", "description": "Optional preset for one-time mode (e.g. 'cloudflare', 'github', 'figma', 'pixabay')." },
                     "origin": { "type": "string", "description": "HTTPS origin for one-time mode (e.g. 'https://api.cloudflare.com')." },
                     "auth_headers": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
                         "description": "Optional auth header templates for one-time mode using {{secret}}, e.g. {\"Authorization\": \"Bearer {{secret}}\"}."
+                    },
+                    "auth_query_params": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional auth query-parameter templates for one-time mode using {{secret}}, e.g. {\"key\": \"{{secret}}\"}."
                     },
                     "url_or_path": { "type": "string", "description": "Relative path (e.g. '/client/v4/zones') or full https:// URL matching the credential's allowed origin." },
                     "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"], "default": "GET" },
@@ -514,11 +614,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "openpass_run",
-            "description": "Run an allowlisted CLI tool (such as wrangler, supabase, gh, vercel, stripe, flyctl) with the credential injected into its environment and secrets scrubbed from stdout/stderr. Pass either a saved `credential` name or `one_time_secret_file`.",
+            "description": "Run an allowlisted CLI tool (such as wrangler, supabase, gh, vercel, stripe, flyctl, hcloud, sentry-cli) with one or more credentials injected into its environment and secrets scrubbed from stdout/stderr. Pass `credential`, `credentials` (multiple saved names), or `one_time_secret_file`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "credential": { "type": "string", "description": "Saved credential name from openpass_list." },
+                    "name": { "type": "string", "description": "Alias for `credential`." },
+                    "credentials": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Multiple saved credential names to inject together (every credential must allow the binary and use distinct env_var names)."
+                    },
                     "one_time_secret_file": { "type": "string", "description": "Temp file path from request_secret(delivery: 'file') for one-time use." },
                     "preset": { "type": "string", "description": "Optional preset for one-time mode." },
                     "env_var": { "type": "string", "description": "Env var name for one-time mode (e.g. CLOUDFLARE_API_TOKEN)." },
@@ -547,29 +653,70 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "credential": { "type": "string", "description": "Saved credential name from openpass_list that has an ssh config." },
+                    "name": { "type": "string", "description": "Alias for `credential`." },
                     "command": { "type": "string", "description": "Remote shell command, e.g. 'uptime', 'docker ps', or (with sudo: true) 'nginx -t && systemctl reload nginx'. Must match one of allowed_commands when that allowlist is set." },
                     "sudo": { "type": "boolean", "default": false, "description": "Run the remote command as root via `sudo -S` using the credential's saved sudo password (when `has_sudo_password: true` in openpass_list) or `one_time_sudo_file`." },
                     "one_time_sudo_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing a one-time sudo password (implies sudo: true; deleted immediately after use)." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 }
                 },
-                "required": ["credential", "command"],
+                "required": ["command"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "openpass_ssh_upload",
+            "description": "Upload a local file or inline text content to a remote host over SSH (up to 20 MiB) using a saved SSH credential. Supports atomic installation with `sudo: true` (e.g. for /etc/nginx/...) and `render_secrets: true` to substitute `{{cred:Credential Name}}` placeholders from the vault directly in transit (ideal for provisioning remote .env files with zero secrets in chat or local disk).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "credential": { "type": "string", "description": "Saved SSH credential name from openpass_list." },
+                    "name": { "type": "string", "description": "Alias for `credential`." },
+                    "remote_path": { "type": "string", "description": "Destination file path on the remote host (parent directories are created automatically)." },
+                    "local_path": { "type": "string", "description": "Local file path to upload (mutually exclusive with `content`)." },
+                    "content": { "type": "string", "description": "Inline UTF-8 text content to upload (mutually exclusive with `local_path`)." },
+                    "render_secrets": { "type": "boolean", "default": false, "description": "When true, replaces `{{cred:Name}}` placeholders in UTF-8 content with matching secrets from the OpenPass vault before upload (defaults mode to 0600)." },
+                    "mode": { "type": "string", "description": "Optional octal file permissions (e.g. '0600', '0644', '0755'). Defaults to '0600' when render_secrets is true, otherwise '0644'." },
+                    "sudo": { "type": "boolean", "default": false, "description": "Install the uploaded file as root using the credential's saved sudo password or `one_time_sudo_file`." },
+                    "one_time_sudo_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing a one-time sudo password (implies sudo: true; deleted immediately)." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 }
+                },
+                "required": ["remote_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "openpass_ssh_download",
+            "description": "Download a file from a remote host over SSH to a local path (up to 20 MiB) using a saved SSH credential, with optional `sudo: true` for root-owned remote files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "credential": { "type": "string", "description": "Saved SSH credential name from openpass_list." },
+                    "name": { "type": "string", "description": "Alias for `credential`." },
+                    "remote_path": { "type": "string", "description": "Source file path on the remote host." },
+                    "local_path": { "type": "string", "description": "Destination file path on the local machine." },
+                    "sudo": { "type": "boolean", "default": false, "description": "Read the remote file as root using the credential's saved sudo password or `one_time_sudo_file`." },
+                    "one_time_sudo_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing a one-time sudo password (implies sudo: true; deleted immediately)." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 }
+                },
+                "required": ["remote_path", "local_path"],
                 "additionalProperties": false
             }
         },
         {
             "name": "openpass_save_from_file",
-            "description": "Save a new credential (or replace an existing one) in the encrypted OpenPass vault from temporary file(s) produced by T3 `request_secret(delivery: \"file\")`. Refuses to overwrite an existing credential unless `overwrite: true` is passed — ALWAYS ask the user an explicit Yes/No confirmation question before replacing an existing entry. Prompts the user with Touch ID / macOS password, encrypts the secret, and immediately deletes all temporary files.",
+            "description": "Save a new credential (or replace an existing one) in the encrypted OpenPass vault from temporary file(s) produced by T3 `request_secret(delivery: \"file\")`. Refuses to overwrite an existing credential unless `overwrite: true` is passed — ALWAYS ask the user an explicit Yes/No confirmation question before replacing an existing entry. If a save fails due to a duplicate name or validation error, OpenPass returns a short-lived `retry_token` you can pass instead of `secret_file` so the user does not have to re-type the password. Prompts Touch ID / macOS password, encrypts the secret, and immediately deletes all temporary files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "secret_file": { "type": "string", "description": "Path to the temp file containing the secret token/password." },
+                    "secret_file": { "type": "string", "description": "Path to the temp file containing the secret token/password/JSON/PEM key (mutually exclusive with `retry_token`)." },
+                    "retry_token": { "type": "string", "description": "One-time token returned by a previous retriable save error (duplicate name / validation error) so you can retry without re-prompting the user." },
                     "name": { "type": "string", "description": "Credential name (e.g. 'Acme Gmail' or 'cloudflare-personal') if not supplied via name_file." },
                     "name_file": { "type": "string", "description": "Path to temp file containing the credential name (from request_secret fields)." },
                     "description": { "type": "string", "description": "Human-readable description so other agents know what this credential grants access to." },
                     "description_file": { "type": "string", "description": "Path to temp file containing the description (from request_secret fields)." },
                     "username": { "type": "string", "description": "Optional username or login email (non-secret metadata, useful for personal account passwords)." },
                     "username_file": { "type": "string", "description": "Path to temp file containing the username/email (from request_secret fields)." },
-                    "preset": { "type": "string", "description": "Optional service preset (e.g. 'cloudflare', 'supabase-project', 'supabase-account', 'github', 'custom'). Omit for plain login passwords that agents should not call via HTTP/CLI." },
+                    "preset": { "type": "string", "description": "Optional service preset (e.g. 'cloudflare', 'supabase-project', 'supabase-account', 'github', 'figma', 'pixabay', 'unsplash', 'hetzner', 'slack', 'discord', 'postmark', 'sentry', 'ssh', 'custom'). Omit for plain login passwords or multiline JSON secrets." },
                     "tags": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -584,6 +731,11 @@ fn tool_definitions() -> Value {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
                         "description": "Optional auth header templates using {{secret}} (overrides preset default)."
+                    },
+                    "query_params": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional auth query-parameter templates using {{secret}} (e.g. {\"key\": \"{{secret}}\"}; overrides preset default)."
                     },
                     "env_var": { "type": "string", "description": "Optional env var name for openpass_run (overrides preset default)." },
                     "extra_env": {
@@ -604,7 +756,6 @@ fn tool_definitions() -> Value {
                         "description": "Must be false (default) for new credentials. ONLY set to true after explicitly asking the user a Yes/No confirmation question ('Are you sure you want to replace the existing password for ...?') and receiving Yes."
                     }
                 },
-                "required": ["secret_file"],
                 "additionalProperties": false
             }
         },

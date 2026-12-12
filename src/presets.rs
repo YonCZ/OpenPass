@@ -12,6 +12,8 @@ pub struct ServicePreset {
     pub description: String,
     pub origins: Vec<String>,
     pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub query_params: BTreeMap<String, String>,
     pub env_var: Option<String>,
     pub allowed_clis: Vec<String>,
     pub origin_hint: Option<String>,
@@ -27,6 +29,7 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
             description: "Cloudflare API & Wrangler CLI (Workers, Pages, DNS, R2, D1, KV)".into(),
             origins: vec!["https://api.cloudflare.com".into()],
             headers: BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())]),
+            query_params: BTreeMap::new(),
             env_var: Some("CLOUDFLARE_API_TOKEN".into()),
             allowed_clis: vec!["wrangler".into()],
             origin_hint: None,
@@ -40,6 +43,7 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
                 ("apikey".into(), "{{secret}}".into()),
                 ("Authorization".into(), "Bearer {{secret}}".into()),
             ]),
+            query_params: BTreeMap::new(),
             env_var: Some("SUPABASE_SERVICE_ROLE_KEY".into()),
             allowed_clis: vec![],
             origin_hint: Some("https://<project-ref>.supabase.co".into()),
@@ -50,6 +54,7 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
             description: "Supabase Management API & Supabase CLI (projects, DB, migrations, edge functions)".into(),
             origins: vec!["https://api.supabase.com".into()],
             headers: BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())]),
+            query_params: BTreeMap::new(),
             env_var: Some("SUPABASE_ACCESS_TOKEN".into()),
             allowed_clis: vec!["supabase".into()],
             origin_hint: None,
@@ -65,6 +70,7 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
                 ("X-GitHub-Api-Version".into(), "2022-11-28".into()),
                 ("User-Agent".into(), "openpass".into()),
             ]),
+            query_params: BTreeMap::new(),
             env_var: Some("GH_TOKEN".into()),
             allowed_clis: vec!["gh".into()],
             origin_hint: None,
@@ -75,6 +81,7 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
             description: "Vercel REST API & vercel CLI".into(),
             origins: vec!["https://api.vercel.com".into()],
             headers: BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())]),
+            query_params: BTreeMap::new(),
             env_var: Some("VERCEL_TOKEN".into()),
             allowed_clis: vec!["vercel".into()],
             origin_hint: None,
@@ -85,6 +92,7 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
             description: "Stripe API".into(),
             origins: vec!["https://api.stripe.com".into()],
             headers: BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())]),
+            query_params: BTreeMap::new(),
             env_var: Some("STRIPE_API_KEY".into()),
             allowed_clis: vec!["stripe".into()],
             origin_hint: None,
@@ -95,6 +103,7 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
             description: "OpenAI API".into(),
             origins: vec!["https://api.openai.com".into()],
             headers: BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())]),
+            query_params: BTreeMap::new(),
             env_var: Some("OPENAI_API_KEY".into()),
             allowed_clis: vec![],
             origin_hint: None,
@@ -108,6 +117,7 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
                 ("x-api-key".into(), "{{secret}}".into()),
                 ("anthropic-version".into(), "2023-06-01".into()),
             ]),
+            query_params: BTreeMap::new(),
             env_var: Some("ANTHROPIC_API_KEY".into()),
             allowed_clis: vec![],
             origin_hint: None,
@@ -118,6 +128,7 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
             description: "Linear GraphQL API".into(),
             origins: vec!["https://api.linear.app".into()],
             headers: BTreeMap::from([("Authorization".into(), "{{secret}}".into())]),
+            query_params: BTreeMap::new(),
             env_var: Some("LINEAR_API_KEY".into()),
             allowed_clis: vec![],
             origin_hint: None,
@@ -128,6 +139,7 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
             description: "Resend Email API".into(),
             origins: vec!["https://api.resend.com".into()],
             headers: BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())]),
+            query_params: BTreeMap::new(),
             env_var: Some("RESEND_API_KEY".into()),
             allowed_clis: vec![],
             origin_hint: None,
@@ -138,16 +150,106 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
             description: "Fly Machines API & flyctl CLI".into(),
             origins: vec!["https://api.machines.dev".into()],
             headers: BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())]),
+            query_params: BTreeMap::new(),
             env_var: Some("FLY_API_TOKEN".into()),
             allowed_clis: vec!["flyctl".into(), "fly".into()],
             origin_hint: None,
         },
         ServicePreset {
+            id: "figma".into(),
+            label: "Figma".into(),
+            description: "Figma REST API".into(),
+            origins: vec!["https://api.figma.com".into()],
+            headers: BTreeMap::from([("X-Figma-Token".into(), "{{secret}}".into())]),
+            query_params: BTreeMap::new(),
+            env_var: Some("FIGMA_TOKEN".into()),
+            allowed_clis: vec![],
+            origin_hint: None,
+        },
+        ServicePreset {
+            id: "pixabay".into(),
+            label: "Pixabay".into(),
+            description: "Pixabay Search API (injects ?key={{secret}} query parameter)".into(),
+            origins: vec!["https://pixabay.com".into()],
+            headers: BTreeMap::new(),
+            query_params: BTreeMap::from([("key".into(), "{{secret}}".into())]),
+            env_var: Some("PIXABAY_API_KEY".into()),
+            allowed_clis: vec![],
+            origin_hint: None,
+        },
+        ServicePreset {
+            id: "unsplash".into(),
+            label: "Unsplash".into(),
+            description: "Unsplash Photos API".into(),
+            origins: vec!["https://api.unsplash.com".into()],
+            headers: BTreeMap::from([("Authorization".into(), "Client-ID {{secret}}".into())]),
+            query_params: BTreeMap::new(),
+            env_var: Some("UNSPLASH_ACCESS_KEY".into()),
+            allowed_clis: vec![],
+            origin_hint: None,
+        },
+        ServicePreset {
+            id: "hetzner".into(),
+            label: "Hetzner Cloud".into(),
+            description: "Hetzner Cloud API & hcloud CLI".into(),
+            origins: vec!["https://api.hetzner.cloud".into()],
+            headers: BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())]),
+            query_params: BTreeMap::new(),
+            env_var: Some("HCLOUD_TOKEN".into()),
+            allowed_clis: vec!["hcloud".into()],
+            origin_hint: None,
+        },
+        ServicePreset {
+            id: "slack".into(),
+            label: "Slack".into(),
+            description: "Slack Web API".into(),
+            origins: vec!["https://slack.com".into()],
+            headers: BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())]),
+            query_params: BTreeMap::new(),
+            env_var: Some("SLACK_BOT_TOKEN".into()),
+            allowed_clis: vec![],
+            origin_hint: None,
+        },
+        ServicePreset {
+            id: "discord".into(),
+            label: "Discord".into(),
+            description: "Discord Bot REST API".into(),
+            origins: vec!["https://discord.com".into()],
+            headers: BTreeMap::from([("Authorization".into(), "Bot {{secret}}".into())]),
+            query_params: BTreeMap::new(),
+            env_var: Some("DISCORD_BOT_TOKEN".into()),
+            allowed_clis: vec![],
+            origin_hint: None,
+        },
+        ServicePreset {
+            id: "postmark".into(),
+            label: "Postmark".into(),
+            description: "Postmark Email API".into(),
+            origins: vec!["https://api.postmarkapp.com".into()],
+            headers: BTreeMap::from([("X-Postmark-Server-Token".into(), "{{secret}}".into())]),
+            query_params: BTreeMap::new(),
+            env_var: Some("POSTMARK_SERVER_TOKEN".into()),
+            allowed_clis: vec![],
+            origin_hint: None,
+        },
+        ServicePreset {
+            id: "sentry".into(),
+            label: "Sentry".into(),
+            description: "Sentry REST API & sentry-cli".into(),
+            origins: vec!["https://sentry.io".into()],
+            headers: BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())]),
+            query_params: BTreeMap::new(),
+            env_var: Some("SENTRY_AUTH_TOKEN".into()),
+            allowed_clis: vec!["sentry-cli".into()],
+            origin_hint: None,
+        },
+        ServicePreset {
             id: "ssh".into(),
             label: "SSH Private Key".into(),
-            description: "SSH private key for remote command execution with `openpass_ssh` (save an ssh object with host and user; optional known_hosts, pinned host_key, and allowed_commands). Not usable with `openpass_run`.".into(),
+            description: "SSH private key for remote command execution and file transfer with `openpass_ssh`, `openpass_ssh_upload`, and `openpass_ssh_download` (save an ssh object with host and user; optional known_hosts, pinned host_key, allowed_commands, and sudo_password). Not usable with `openpass_run`.".into(),
             origins: vec![],
             headers: BTreeMap::new(),
+            query_params: BTreeMap::new(),
             env_var: None,
             allowed_clis: vec![],
             origin_hint: None,
@@ -155,9 +257,10 @@ pub fn builtin_presets() -> Vec<ServicePreset> {
         ServicePreset {
             id: "custom".into(),
             label: "Custom HTTPS / CLI Service".into(),
-            description: "Any custom HTTPS API origin, auth header template, and optional allowlisted CLI".into(),
+            description: "Any custom HTTPS API origin, auth header or query_params template, and optional allowlisted CLI".into(),
             origins: vec![],
             headers: BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())]),
+            query_params: BTreeMap::new(),
             env_var: None,
             allowed_clis: vec![],
             origin_hint: Some("https://api.example.com".into()),
@@ -347,6 +450,32 @@ pub fn validate_header_map(headers: &BTreeMap<String, String>) -> Result<()> {
         if v.len() > 1024 || v.bytes().any(|b| !(b' '..=b'~').contains(&b)) {
             return Err(OpenPassError::InvalidArgument(format!(
                 "invalid header template for '{k}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_query_param_map(params: &BTreeMap<String, String>) -> Result<()> {
+    if params.len() > 16 {
+        return Err(OpenPassError::InvalidArgument(
+            "too many query_params (max 16)".into(),
+        ));
+    }
+    for (k, v) in params {
+        if k.is_empty()
+            || k.len() > 64
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(OpenPassError::InvalidArgument(format!(
+                "invalid query_param name '{k}'"
+            )));
+        }
+        if v.len() > 1024 || v.bytes().any(|b| !(b' '..=b'~').contains(&b)) {
+            return Err(OpenPassError::InvalidArgument(format!(
+                "invalid query_param template for '{k}'"
             )));
         }
     }

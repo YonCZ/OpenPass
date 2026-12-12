@@ -16,7 +16,7 @@ use crate::auth::{KeyStore, MASTER_KEY_LEN, OwnerAuthenticator};
 use crate::error::{OpenPassError, Result};
 use crate::presets::{
     find_preset, normalize_origin, validate_cli_name, validate_credential_name,
-    validate_env_var_name, validate_header_map,
+    validate_env_var_name, validate_header_map, validate_query_param_map,
 };
 
 const VAULT_MAGIC: &[u8; 4] = b"OPV1";
@@ -98,6 +98,8 @@ pub struct CredentialEntry {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
+    pub query_params: BTreeMap<String, String>,
+    #[serde(default)]
     pub env_var: Option<String>,
     #[serde(default)]
     pub extra_env: BTreeMap<String, String>,
@@ -152,6 +154,8 @@ pub struct CredentialSummary {
     pub tags: Vec<String>,
     pub origins: Vec<String>,
     pub header_names: Vec<String>,
+    #[serde(default)]
+    pub query_param_names: Vec<String>,
     pub env_var: Option<String>,
     pub extra_env: BTreeMap<String, String>,
     pub allowed_clis: Vec<String>,
@@ -174,6 +178,7 @@ impl From<&CredentialEntry> for CredentialSummary {
             tags: entry.tags.clone(),
             origins: entry.origins.clone(),
             header_names: entry.headers.keys().cloned().collect(),
+            query_param_names: entry.query_params.keys().cloned().collect(),
             env_var: entry.env_var.clone(),
             extra_env: entry.extra_env.clone(),
             allowed_clis: entry.allowed_clis.clone(),
@@ -196,6 +201,7 @@ pub struct SaveCredentialInput {
     pub tags: Vec<String>,
     pub origins: Vec<String>,
     pub headers: Option<BTreeMap<String, String>>,
+    pub query_params: Option<BTreeMap<String, String>>,
     pub env_var: Option<String>,
     pub extra_env: BTreeMap<String, String>,
     pub allowed_clis: Option<Vec<String>>,
@@ -401,6 +407,8 @@ pub fn decrypt_portable_backup(bytes: &[u8], passphrase: &str) -> Result<VaultDa
         .map_err(|e| OpenPassError::Crypto(format!("corrupt backup payload: {e}")))
 }
 
+pub(crate) type SecretLookup = BTreeMap<String, Zeroizing<String>>;
+
 /// Manages the encrypted vault file on disk, Keychain master key, and Touch ID mutations.
 pub struct VaultManager {
     home_dir: PathBuf,
@@ -560,6 +568,45 @@ impl VaultManager {
         Ok((entry, all_secrets))
     }
 
+    /// Loads multiple named credentials and all vault secrets in a single vault read.
+    pub(crate) fn get_many_with_all_secrets(
+        &self,
+        names: &[String],
+    ) -> Result<(Vec<CredentialEntry>, Vec<Zeroizing<String>>)> {
+        let data = self.load()?;
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            let entry = data
+                .credentials
+                .get(name)
+                .cloned()
+                .ok_or_else(|| OpenPassError::NotFound(name.to_string()))?;
+            entries.push(entry);
+        }
+        let all_secrets = collect_all_secrets(&data);
+        Ok((entries, all_secrets))
+    }
+
+    /// Loads a named credential plus a name->secret lookup map for `{{cred:Name}}` rendering.
+    pub(crate) fn get_with_secret_lookup(
+        &self,
+        name: &str,
+    ) -> Result<(CredentialEntry, SecretLookup, Vec<Zeroizing<String>>)> {
+        let data = self.load()?;
+        let entry = data
+            .credentials
+            .get(name)
+            .cloned()
+            .ok_or_else(|| OpenPassError::NotFound(name.to_string()))?;
+        let all_secrets = collect_all_secrets(&data);
+        let lookup = data
+            .credentials
+            .iter()
+            .map(|(k, v)| (k.clone(), v.secret.clone()))
+            .collect();
+        Ok((entry, lookup, all_secrets))
+    }
+
     /// Collects all secret strings in the vault (for defense-in-depth scrubbing).
     pub(crate) fn all_secrets_for_scrubbing(&self) -> Result<Vec<Zeroizing<String>>> {
         let data = self.load()?;
@@ -592,37 +639,6 @@ impl VaultManager {
             _ => None,
         };
 
-        let is_ssh = input.ssh.is_some() || preset_spec.as_ref().is_some_and(|p| p.id == "ssh");
-        let secret = if is_ssh {
-            normalize_ssh_private_key(&input.secret)?
-        } else {
-            if input
-                .secret
-                .bytes()
-                .any(|b| b == 0 || b == b'\r' || b == b'\n')
-            {
-                return Err(OpenPassError::InvalidArgument(
-                    "secret must be a single line with no NUL or newline characters".into(),
-                ));
-            }
-            std::mem::take(&mut input.secret)
-        };
-        let ssh = match input.ssh.take() {
-            Some(cfg) => Some(validate_ssh_config(&cfg)?),
-            None => None,
-        };
-        let sudo_password = match input.sudo_password.take() {
-            Some(pw) => {
-                if ssh.is_none() {
-                    return Err(OpenPassError::InvalidArgument(
-                        "sudo_password requires an ssh config".into(),
-                    ));
-                }
-                Some(validate_sudo_password(pw)?)
-            }
-            None => None,
-        };
-
         let raw_origins = if !input.origins.is_empty() {
             input.origins
         } else if let Some(ref p) = preset_spec {
@@ -639,16 +655,54 @@ impl VaultManager {
             }
         }
 
+        let query_params = match input.query_params {
+            Some(q) => q,
+            None => preset_spec
+                .as_ref()
+                .map(|p| p.query_params.clone())
+                .unwrap_or_default(),
+        };
+        validate_query_param_map(&query_params)?;
+
         let headers = match input.headers {
             Some(h) => h,
             None => preset_spec
                 .as_ref()
                 .map(|p| p.headers.clone())
                 .unwrap_or_else(|| {
-                    BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())])
+                    if !query_params.is_empty() {
+                        BTreeMap::new()
+                    } else {
+                        BTreeMap::from([("Authorization".into(), "Bearer {{secret}}".into())])
+                    }
                 }),
         };
         validate_header_map(&headers)?;
+
+        let is_ssh = input.ssh.is_some() || preset_spec.as_ref().is_some_and(|p| p.id == "ssh");
+        let secret = if is_ssh {
+            normalize_ssh_private_key(&input.secret)?
+        } else {
+            normalize_general_secret(
+                std::mem::take(&mut input.secret),
+                preset_spec.is_some() || !origins.is_empty(),
+            )?
+        };
+        let ssh = match input.ssh.take() {
+            Some(cfg) => Some(validate_ssh_config(&cfg)?),
+            None => None,
+        };
+        let sudo_password = match input.sudo_password.take() {
+            Some(pw) => {
+                if ssh.is_none() {
+                    return Err(OpenPassError::InvalidArgument(
+                        "sudo_password requires an ssh config".into(),
+                    ));
+                }
+                Some(validate_sudo_password(pw)?)
+            }
+            None => None,
+        };
 
         let env_var = match input.env_var {
             Some(ref v) if !v.trim().is_empty() => Some(validate_env_var_name(v)?),
@@ -770,6 +824,7 @@ impl VaultManager {
             tags,
             origins,
             headers,
+            query_params,
             env_var,
             extra_env,
             allowed_clis,
@@ -1074,6 +1129,39 @@ pub(crate) fn validate_sudo_password(pw: Zeroizing<String>) -> Result<Zeroizing<
         ));
     }
     Ok(pw)
+}
+
+/// Validates a non-SSH secret. Allows multiline valid JSON objects/arrays (e.g. GCP
+/// service account keys) and multiline plain/non-HTTP secrets, while rejecting newlines
+/// on non-JSON API token entries to prevent HTTP header/query injection.
+fn normalize_general_secret(
+    secret: Zeroizing<String>,
+    require_single_line_unless_json: bool,
+) -> Result<Zeroizing<String>> {
+    if secret.bytes().any(|b| b == 0) {
+        return Err(OpenPassError::InvalidArgument(
+            "secret must not contain NUL bytes".into(),
+        ));
+    }
+    if !secret.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Ok(secret);
+    }
+    let normalized = Zeroizing::new(secret.replace("\r\n", "\n"));
+    if normalized.bytes().any(|b| b == b'\r') {
+        return Err(OpenPassError::InvalidArgument(
+            "secret must not contain bare CR characters".into(),
+        ));
+    }
+    let trimmed = normalized.trim();
+    let is_json_container = (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok();
+    if require_single_line_unless_json && !is_json_container {
+        return Err(OpenPassError::InvalidArgument(
+            "secret must be a single line with no NUL or newline characters (or valid multiline JSON)"
+                .into(),
+        ));
+    }
+    Ok(normalized)
 }
 
 /// Normalizes and validates an SSH private key secret for storage.

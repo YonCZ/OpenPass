@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -9,12 +10,14 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::{OpenPassError, Result};
-use crate::runner::{MAX_OUTPUT_BYTES, RunCliOutput, run_child_capped};
+use crate::runner::{MAX_OUTPUT_BYTES, RunCliOutput, run_child_capped, run_child_with_caps};
 use crate::scrub::scrub_text;
 use crate::vault::CredentialEntry;
 
 const MAX_COMMAND_BYTES: usize = 8192;
+const MAX_TRANSFER_BYTES: usize = 20 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_TRANSFER_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 300;
 const CONNECT_TIMEOUT_MAX_SECS: u64 = 15;
 
@@ -25,6 +28,47 @@ pub struct SshExecInput {
     pub sudo: bool,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshUploadInput {
+    pub remote_path: String,
+    #[serde(default)]
+    pub local_path: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub render_secrets: bool,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub sudo: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshDownloadInput {
+    pub remote_path: String,
+    pub local_path: String,
+    #[serde(default)]
+    pub sudo: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshTransferOutput {
+    pub exit_code: i32,
+    pub bytes_transferred: usize,
+    pub remote_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    #[serde(default)]
+    pub secrets_rendered: usize,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
 }
 
 /// Runs a command on a remote host with a vault-stored SSH private key,
@@ -199,6 +243,550 @@ pub fn execute_credential_ssh_with_bin(
         stderr,
         timed_out: output.timed_out,
     })
+}
+
+/// Uploads a local file or inline text to a remote host over SSH, optionally
+/// rendering `{{cred:<Name>}}` placeholders from the vault and installing with `sudo`.
+pub fn execute_credential_ssh_upload(
+    entry: &CredentialEntry,
+    input: &SshUploadInput,
+    one_time_sudo_password: Option<&str>,
+    secret_lookup: &BTreeMap<String, Zeroizing<String>>,
+    all_secrets: &[Zeroizing<String>],
+    vault_home_dir: Option<&Path>,
+) -> Result<SshTransferOutput> {
+    execute_credential_ssh_upload_with_bin(
+        "ssh",
+        entry,
+        input,
+        one_time_sudo_password,
+        secret_lookup,
+        all_secrets,
+        vault_home_dir,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_credential_ssh_upload_with_bin(
+    ssh_bin: &str,
+    entry: &CredentialEntry,
+    input: &SshUploadInput,
+    one_time_sudo_password: Option<&str>,
+    secret_lookup: &BTreeMap<String, Zeroizing<String>>,
+    all_secrets: &[Zeroizing<String>],
+    vault_home_dir: Option<&Path>,
+) -> Result<SshTransferOutput> {
+    let cfg = entry.ssh.as_ref().ok_or_else(|| {
+        OpenPassError::SshNotAllowed(format!(
+            "credential '{}' has no ssh config; save it with an ssh object containing host and user",
+            entry.name
+        ))
+    })?;
+
+    let remote_path = validate_path_arg(&input.remote_path, "remote_path")?;
+    let mode = validate_octal_mode(input.mode.as_deref(), input.render_secrets)?;
+    let sudo_password = resolve_sudo_password(entry, input.sudo, one_time_sudo_password)?;
+
+    let (raw_bytes, local_path_used) = match (&input.local_path, &input.content) {
+        (Some(lp), None) => {
+            let clean_lp = validate_path_arg(lp, "local_path")?;
+            let path = Path::new(&clean_lp);
+            reject_vault_home_path(path, vault_home_dir)?;
+            let meta = fs::metadata(path).map_err(|e| {
+                OpenPassError::InvalidArgument(format!("cannot read local_path '{clean_lp}': {e}"))
+            })?;
+            if !meta.is_file() {
+                return Err(OpenPassError::InvalidArgument(format!(
+                    "local_path '{clean_lp}' is not a regular file"
+                )));
+            }
+            if meta.len() > MAX_TRANSFER_BYTES as u64 {
+                return Err(OpenPassError::InvalidArgument(format!(
+                    "local_path exceeds {} MiB upload limit",
+                    MAX_TRANSFER_BYTES / (1024 * 1024)
+                )));
+            }
+            let bytes = Zeroizing::new(fs::read(path).map_err(|e| {
+                OpenPassError::InvalidArgument(format!("cannot read local_path '{clean_lp}': {e}"))
+            })?);
+            (bytes, Some(clean_lp))
+        }
+        (None, Some(text)) => {
+            if text.len() > MAX_TRANSFER_BYTES {
+                return Err(OpenPassError::InvalidArgument(format!(
+                    "content exceeds {} MiB upload limit",
+                    MAX_TRANSFER_BYTES / (1024 * 1024)
+                )));
+            }
+            (Zeroizing::new(text.as_bytes().to_vec()), None)
+        }
+        (Some(_), Some(_)) => {
+            return Err(OpenPassError::InvalidArgument(
+                "specify either 'local_path' or 'content', not both".into(),
+            ));
+        }
+        (None, None) => {
+            return Err(OpenPassError::InvalidArgument(
+                "specify either 'local_path' or 'content'".into(),
+            ));
+        }
+    };
+
+    let (payload, secrets_rendered) = if input.render_secrets {
+        let text = std::str::from_utf8(&raw_bytes).map_err(|_| {
+            OpenPassError::InvalidArgument(
+                "render_secrets requires UTF-8 text input".into(),
+            )
+        })?;
+        render_secret_placeholders(text, secret_lookup)?
+    } else {
+        (raw_bytes, 0)
+    };
+    let bytes_len = payload.len();
+
+    let q_remote = shell_single_quote(&remote_path);
+    let q_mode = shell_single_quote(&mode);
+    let remote_command = if sudo_password.is_some() {
+        format!(
+            "umask 077; IFS= read -r _op_pw || exit 1; _op_stage=$(mktemp \"${{TMPDIR:-/tmp}}/.openpass-up.XXXXXX\") || exit 1; trap 'rm -f \"$_op_stage\"' EXIT; cat > \"$_op_stage\" || exit 1; if sudo -n -- sh -c true </dev/null 2>/dev/null; then unset _op_pw; sudo -n -- sh -c 'dir=$(dirname \"$1\"); mkdir -p \"$dir\" && tmp=$(mktemp \"$dir/.openpass.XXXXXX\") && {{ cat \"$2\" > \"$tmp\" && chmod \"$3\" \"$tmp\" && mv -f \"$tmp\" \"$1\" || {{ rm -f \"$tmp\"; exit 1; }}; }}' _ {q_remote} \"$_op_stage\" {q_mode} </dev/null; else printf '%s\\n' \"$_op_pw\" | sudo -k -S -p '' -- sh -c 'dir=$(dirname \"$1\"); mkdir -p \"$dir\" && tmp=$(mktemp \"$dir/.openpass.XXXXXX\") && {{ cat \"$2\" > \"$tmp\" && chmod \"$3\" \"$tmp\" && mv -f \"$tmp\" \"$1\" || {{ rm -f \"$tmp\"; exit 1; }}; }}' _ {q_remote} \"$_op_stage\" {q_mode}; _rc=$?; unset _op_pw; sudo -k 2>/dev/null; exit $_rc; fi"
+        )
+    } else {
+        format!(
+            "umask 077 && dir=$(dirname {q_remote}) && mkdir -p \"$dir\" && tmp=$(mktemp \"$dir/.openpass.XXXXXX\") && {{ cat > \"$tmp\" && chmod {q_mode} \"$tmp\" && mv -f \"$tmp\" {q_remote} || {{ rm -f \"$tmp\"; exit 1; }}; }}"
+        )
+    };
+
+    let timeout_secs = input
+        .timeout_secs
+        .unwrap_or(DEFAULT_TRANSFER_TIMEOUT_SECS)
+        .clamp(1, MAX_TIMEOUT_SECS);
+    let connect_timeout = timeout_secs.min(CONNECT_TIMEOUT_MAX_SECS);
+
+    let mut temp = TempSshDir::new()?;
+    let mut cmd = build_ssh_command(
+        ssh_bin,
+        cfg,
+        entry.secret.as_bytes(),
+        connect_timeout,
+        &remote_command,
+        true,
+        &mut temp,
+    )?;
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| OpenPassError::Runner(format!("failed to spawn '{ssh_bin}': {e}")))?;
+
+    let stdin_payload = if let Some(pw) = sudo_password {
+        let mut combined = Zeroizing::new(Vec::with_capacity(pw.len() + 1 + payload.len()));
+        combined.extend_from_slice(pw.as_bytes());
+        combined.push(b'\n');
+        combined.extend_from_slice(&payload);
+        combined
+    } else {
+        payload
+    };
+
+    let stdin_writer = child.stdin.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let res = pipe.write_all(&stdin_payload);
+            drop(pipe);
+            res
+        })
+    });
+
+    let output = run_child_capped(child, Duration::from_secs(timeout_secs))?;
+    if let Some(handle) = stdin_writer
+        && let Ok(Err(e)) = handle.join()
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+        && output.exit_code == 0
+    {
+        return Err(OpenPassError::Runner(format!(
+            "failed to stream upload data to ssh stdin: {e}"
+        )));
+    }
+
+    let mut scrub_pool: Vec<&str> = Vec::with_capacity(all_secrets.len() + 3);
+    scrub_pool.push(entry.secret.as_str());
+    if let Some(pw) = sudo_password {
+        scrub_pool.push(pw);
+    }
+    if let Some(ref saved_pw) = entry.sudo_password {
+        scrub_pool.push(saved_pw.as_str());
+    }
+    scrub_pool.extend(all_secrets.iter().map(|s| s.as_str()));
+
+    let stdout = scrub_text(&output.stdout, &scrub_pool, MAX_OUTPUT_BYTES);
+    let stderr = scrub_text(&output.stderr, &scrub_pool, MAX_OUTPUT_BYTES);
+
+    check_host_key_mismatch(cfg, output.exit_code, &stderr)?;
+
+    Ok(SshTransferOutput {
+        exit_code: output.exit_code,
+        bytes_transferred: if output.exit_code == 0 && !output.timed_out {
+            bytes_len
+        } else {
+            0
+        },
+        remote_path,
+        local_path: local_path_used,
+        secrets_rendered,
+        stdout,
+        stderr,
+        timed_out: output.timed_out,
+    })
+}
+
+/// Downloads a remote file from a host over SSH to a local file path, optionally using `sudo`.
+pub fn execute_credential_ssh_download(
+    entry: &CredentialEntry,
+    input: &SshDownloadInput,
+    one_time_sudo_password: Option<&str>,
+    all_secrets: &[Zeroizing<String>],
+    vault_home_dir: Option<&Path>,
+) -> Result<SshTransferOutput> {
+    execute_credential_ssh_download_with_bin(
+        "ssh",
+        entry,
+        input,
+        one_time_sudo_password,
+        all_secrets,
+        vault_home_dir,
+    )
+}
+
+pub fn execute_credential_ssh_download_with_bin(
+    ssh_bin: &str,
+    entry: &CredentialEntry,
+    input: &SshDownloadInput,
+    one_time_sudo_password: Option<&str>,
+    all_secrets: &[Zeroizing<String>],
+    vault_home_dir: Option<&Path>,
+) -> Result<SshTransferOutput> {
+    let cfg = entry.ssh.as_ref().ok_or_else(|| {
+        OpenPassError::SshNotAllowed(format!(
+            "credential '{}' has no ssh config; save it with an ssh object containing host and user",
+            entry.name
+        ))
+    })?;
+
+    let remote_path = validate_path_arg(&input.remote_path, "remote_path")?;
+    let local_path = validate_path_arg(&input.local_path, "local_path")?;
+    let local_dest = Path::new(&local_path);
+    reject_vault_home_path(local_dest, vault_home_dir)?;
+
+    let sudo_password = resolve_sudo_password(entry, input.sudo, one_time_sudo_password)?;
+    let base_cmd = format!("cat -- {}", shell_single_quote(&remote_path));
+    let remote_command = if sudo_password.is_some() {
+        wrap_sudo_command(&base_cmd)
+    } else {
+        base_cmd
+    };
+
+    let timeout_secs = input
+        .timeout_secs
+        .unwrap_or(DEFAULT_TRANSFER_TIMEOUT_SECS)
+        .clamp(1, MAX_TIMEOUT_SECS);
+    let connect_timeout = timeout_secs.min(CONNECT_TIMEOUT_MAX_SECS);
+
+    let mut temp = TempSshDir::new()?;
+    let mut cmd = build_ssh_command(
+        ssh_bin,
+        cfg,
+        entry.secret.as_bytes(),
+        connect_timeout,
+        &remote_command,
+        sudo_password.is_some(),
+        &mut temp,
+    )?;
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| OpenPassError::Runner(format!("failed to spawn '{ssh_bin}': {e}")))?;
+
+    if let Some(pw) = sudo_password
+        && let Some(mut stdin_pipe) = child.stdin.take()
+    {
+        let mut payload = Zeroizing::new(Vec::with_capacity(pw.len() + 1));
+        payload.extend_from_slice(pw.as_bytes());
+        payload.push(b'\n');
+        if let Err(e) = stdin_pipe.write_all(&payload)
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(OpenPassError::Runner(format!(
+                "failed to write sudo password to ssh stdin: {e}"
+            )));
+        }
+    }
+
+    let output = run_child_with_caps(
+        child,
+        Duration::from_secs(timeout_secs),
+        MAX_TRANSFER_BYTES,
+        MAX_OUTPUT_BYTES,
+    )?;
+
+    let mut scrub_pool: Vec<&str> = Vec::with_capacity(all_secrets.len() + 3);
+    scrub_pool.push(entry.secret.as_str());
+    if let Some(pw) = sudo_password {
+        scrub_pool.push(pw);
+    }
+    if let Some(ref saved_pw) = entry.sudo_password {
+        scrub_pool.push(saved_pw.as_str());
+    }
+    scrub_pool.extend(all_secrets.iter().map(|s| s.as_str()));
+    let stderr = scrub_text(&output.stderr, &scrub_pool, MAX_OUTPUT_BYTES);
+
+    check_host_key_mismatch(cfg, output.exit_code, &stderr)?;
+
+    if output.stdout.len() > MAX_TRANSFER_BYTES {
+        return Err(OpenPassError::Runner(format!(
+            "remote file exceeds {} MiB download limit",
+            MAX_TRANSFER_BYTES / (1024 * 1024)
+        )));
+    }
+
+    let bytes_transferred = if output.exit_code == 0 && !output.timed_out {
+        if let Some(parent) = local_dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                OpenPassError::Storage(format!(
+                    "cannot create parent dir for '{}': {e}",
+                    local_dest.display()
+                ))
+            })?;
+        }
+        fs::write(local_dest, output.stdout.as_slice()).map_err(|e| {
+            OpenPassError::Storage(format!(
+                "failed to write downloaded file '{}': {e}",
+                local_dest.display()
+            ))
+        })?;
+        output.stdout.len()
+    } else {
+        0
+    };
+
+    Ok(SshTransferOutput {
+        exit_code: output.exit_code,
+        bytes_transferred,
+        remote_path,
+        local_path: Some(local_path),
+        secrets_rendered: 0,
+        stdout: String::new(),
+        stderr,
+        timed_out: output.timed_out,
+    })
+}
+
+/// Replaces `{{cred:<Credential Name>}}` placeholders with matching vault secrets.
+pub fn render_secret_placeholders(
+    template: &str,
+    lookup: &BTreeMap<String, Zeroizing<String>>,
+) -> Result<(Zeroizing<Vec<u8>>, usize)> {
+    const PREFIX: &str = "{{cred:";
+    let mut out = Zeroizing::new(String::with_capacity(template.len()));
+    let mut rest = template;
+    let mut count = 0usize;
+
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + PREFIX.len()..];
+        let Some(end) = after_prefix.find("}}") else {
+            return Err(OpenPassError::InvalidArgument(
+                "unclosed '{{cred:...}}' placeholder in upload content".into(),
+            ));
+        };
+        let cred_name = after_prefix[..end].trim();
+        if cred_name.is_empty() {
+            return Err(OpenPassError::InvalidArgument(
+                "empty credential name in '{{cred:}}' placeholder".into(),
+            ));
+        }
+        let secret = lookup
+            .get(cred_name)
+            .ok_or_else(|| OpenPassError::NotFound(cred_name.to_string()))?;
+        out.push_str(secret.as_str());
+        if out.len() > MAX_TRANSFER_BYTES {
+            return Err(OpenPassError::InvalidArgument(format!(
+                "rendered content exceeds {} MiB upload limit",
+                MAX_TRANSFER_BYTES / (1024 * 1024)
+            )));
+        }
+        count += 1;
+        rest = &after_prefix[end + 2..];
+    }
+    out.push_str(rest);
+    if out.len() > MAX_TRANSFER_BYTES {
+        return Err(OpenPassError::InvalidArgument(format!(
+            "rendered content exceeds {} MiB upload limit",
+            MAX_TRANSFER_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok((Zeroizing::new(out.as_bytes().to_vec()), count))
+}
+
+fn resolve_sudo_password<'a>(
+    entry: &'a CredentialEntry,
+    sudo: bool,
+    one_time_sudo_password: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    let use_sudo = sudo || one_time_sudo_password.is_some();
+    if !use_sudo {
+        return Ok(None);
+    }
+    let pw = one_time_sudo_password
+        .or_else(|| entry.sudo_password.as_deref().map(String::as_str))
+        .ok_or_else(|| {
+            OpenPassError::SshNotAllowed(format!(
+                "credential '{}' has no sudo_password configured; add one with openpass_update / openpass_save_from_file or pass one_time_sudo_file",
+                entry.name
+            ))
+        })?;
+    if pw.is_empty() || pw.len() > 4096 || pw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return Err(OpenPassError::InvalidArgument(
+            "sudo_password must be a single line (1-4096 bytes) with no NUL or newline characters"
+                .into(),
+        ));
+    }
+    Ok(Some(pw))
+}
+
+fn build_ssh_command(
+    ssh_bin: &str,
+    cfg: &crate::vault::SshConfig,
+    key_bytes: &[u8],
+    connect_timeout: u64,
+    remote_command: &str,
+    pipe_stdin: bool,
+    temp: &mut TempSshDir,
+) -> Result<Command> {
+    let key_path = temp.write_file("id", key_bytes)?;
+    let known_hosts_path = match cfg.host_key.as_deref() {
+        Some(line) => Some(temp.write_file("known_hosts", format!("{line}\n").as_bytes())?),
+        None => cfg.known_hosts.as_deref().map(PathBuf::from),
+    };
+
+    let mut cmd = Command::new(ssh_bin);
+    cmd.args(["-i"])
+        .arg(&key_path)
+        .args(["-p", &cfg.port.to_string(), "-F", "/dev/null"])
+        .args([
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+        ]);
+    if let Some(path) = &known_hosts_path {
+        cmd.args([
+            "-o",
+            &format!(
+                "UserKnownHostsFile={}",
+                quote_ssh_config(&path.display().to_string())
+            ),
+        ]);
+    }
+    cmd.args([
+        "-o",
+        &format!("ConnectTimeout={connect_timeout}"),
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ForwardX11=no",
+        "-T",
+        "--",
+        &format!("{}@{}", cfg.user, cfg.host),
+        remote_command,
+    ])
+    .stdin(if pipe_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
+fn check_host_key_mismatch(
+    cfg: &crate::vault::SshConfig,
+    exit_code: i32,
+    stderr: &str,
+) -> Result<()> {
+    if exit_code != 0
+        && (stderr.contains("Host key verification failed")
+            || stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED"))
+    {
+        return Err(OpenPassError::HostKeyMismatch(format!(
+            "host key verification failed for {}@{}:{}. Verify the host key and add it to ~/.ssh/known_hosts, or set ssh.host_key on the credential. OpenPass never disables StrictHostKeyChecking. Remote stderr: {stderr}",
+            cfg.user, cfg.host, cfg.port
+        )));
+    }
+    Ok(())
+}
+
+fn validate_path_arg(raw: &str, field: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+    {
+        return Err(OpenPassError::InvalidArgument(format!(
+            "{field} must be 1-4096 bytes with no NUL or newline characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_octal_mode(raw: Option<&str>, render_secrets: bool) -> Result<String> {
+    match raw {
+        Some(m) => {
+            let trimmed = m.trim();
+            if !(3..=4).contains(&trimmed.len())
+                || !trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b))
+            {
+                return Err(OpenPassError::InvalidArgument(format!(
+                    "mode must be 3-4 octal digits (e.g. '0600' or '0644'), got '{m}'"
+                )));
+            }
+            Ok(trimmed.to_string())
+        }
+        None => Ok(if render_secrets {
+            "0600".to_string()
+        } else {
+            "0644".to_string()
+        }),
+    }
+}
+
+fn reject_vault_home_path(path: &Path, vault_home_dir: Option<&Path>) -> Result<()> {
+    let Some(home) = vault_home_dir else {
+        return Ok(());
+    };
+    let canon_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let candidate = if path.exists() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else if let Some(parent) = path.parent()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && let Some(file_name) = path.file_name()
+    {
+        canon_parent.join(file_name)
+    } else {
+        path.to_path_buf()
+    };
+    if candidate.starts_with(&canon_home) {
+        return Err(OpenPassError::InvalidArgument(
+            "cannot transfer files inside the OpenPass vault directory".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_remote_command(raw: &str) -> Result<String> {

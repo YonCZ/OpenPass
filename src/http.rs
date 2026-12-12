@@ -39,7 +39,7 @@ pub struct HttpResponseOutput {
 }
 
 /// Executes an HTTPS request on behalf of an agent using a stored credential entry.
-/// Injects configured auth headers, blocks redirects, and scrubs all secrets from output.
+/// Injects configured auth headers/query params, blocks redirects, and scrubs all secrets from output.
 pub fn execute_credential_http(
     entry: &CredentialEntry,
     req: &HttpRequestInput,
@@ -56,6 +56,7 @@ pub fn execute_credential_http(
         &resolved_url,
         &req.method,
         &entry.headers,
+        &entry.query_params,
         &req.headers,
         req.body.as_deref(),
         entry.secret.as_str(),
@@ -67,6 +68,7 @@ pub fn execute_credential_http(
 pub fn execute_one_time_http(
     origin: &str,
     auth_headers: &BTreeMap<String, String>,
+    auth_query_params: &BTreeMap<String, String>,
     secret: &str,
     req: &HttpRequestInput,
     extra_secrets_to_scrub: &[Zeroizing<String>],
@@ -77,6 +79,7 @@ pub fn execute_one_time_http(
         &resolved_url,
         &req.method,
         auth_headers,
+        auth_query_params,
         &req.headers,
         req.body.as_deref(),
         secret,
@@ -145,10 +148,52 @@ pub fn resolve_and_check_url(allowed_origins: &[String], url_or_path: &str) -> R
     Ok(parsed.to_string())
 }
 
+/// Applies configured auth query-parameter templates (e.g. `key={{secret}}`) to
+/// an already origin-validated URL, overriding any caller-supplied param with the
+/// same name while preserving all other query parameters.
+pub fn apply_query_params(
+    resolved_url: &str,
+    credential_query_params: &BTreeMap<String, String>,
+    secret: &str,
+) -> Result<(Zeroizing<String>, Vec<Zeroizing<String>>)> {
+    if credential_query_params.is_empty() {
+        return Ok((Zeroizing::new(resolved_url.to_string()), Vec::new()));
+    }
+    let mut parsed = Url::parse(resolved_url)
+        .map_err(|_| OpenPassError::InvalidArgument("invalid URL".into()))?;
+    let existing: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| !credential_query_params.contains_key(k.as_ref()))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    let mut injected_values = Vec::with_capacity(credential_query_params.len());
+    {
+        let mut pairs = parsed.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in existing {
+            pairs.append_pair(&k, &v);
+        }
+        for (k, template) in credential_query_params {
+            let rendered = Zeroizing::new(template.replace("{{secret}}", secret));
+            if rendered.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                return Err(OpenPassError::InvalidArgument(format!(
+                    "query_param '{k}' contains invalid control characters"
+                )));
+            }
+            pairs.append_pair(k, rendered.as_str());
+            injected_values.push(rendered);
+        }
+    }
+    Ok((Zeroizing::new(parsed.into()), injected_values))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_http_inner(
     full_url: &str,
     method: &str,
     credential_headers: &BTreeMap<String, String>,
+    credential_query_params: &BTreeMap<String, String>,
     caller_headers: &BTreeMap<String, String>,
     body: Option<&str>,
     secret: &str,
@@ -164,12 +209,16 @@ fn execute_http_inner(
         )));
     }
 
-    let body_bytes = body.unwrap_or("").as_bytes();
-    if body_bytes.len() > MAX_REQUEST_BODY_BYTES {
+    if let Some(b) = body
+        && b.len() > MAX_REQUEST_BODY_BYTES
+    {
         return Err(OpenPassError::InvalidArgument(
             "request body exceeds 2 MiB limit".into(),
         ));
     }
+
+    let (final_url, injected_query_values) =
+        apply_query_params(full_url, credential_query_params, secret)?;
 
     // Track injected header names (lowercase) so caller cannot override them
     let mut injected_names = Vec::new();
@@ -177,7 +226,7 @@ fn execute_http_inner(
 
     let mut builder = ureq::http::Request::builder()
         .method(method_upper.as_str())
-        .uri(full_url);
+        .uri(final_url.as_str());
 
     for (name, template) in credential_headers {
         let rendered = Zeroizing::new(template.replace("{{secret}}", secret));
@@ -204,19 +253,18 @@ fn execute_http_inner(
         builder = builder.header(name.as_str(), value.as_str());
     }
 
-    // Build scrub list: primary secret + all rendered auth header values + all other vault secrets
+    // Build scrub list: primary secret + rendered headers/query params + all other vault secrets
     let mut scrub_pool: Vec<&str> = Vec::new();
     scrub_pool.push(secret);
     for v in &injected_values {
         scrub_pool.push(v.as_str());
     }
+    for v in &injected_query_values {
+        scrub_pool.push(v.as_str());
+    }
     for s in extra_secrets_to_scrub {
         scrub_pool.push(s.as_str());
     }
-
-    let wire_req = builder
-        .body(body_bytes.to_vec())
-        .map_err(|_| OpenPassError::Http("failed to construct HTTP request".into()))?;
 
     let config = ureq::Agent::config_builder()
         .https_only(true)
@@ -230,7 +278,20 @@ fn execute_http_inner(
         .build();
     let agent = ureq::Agent::new_with_config(config);
 
-    let mut response = agent.run(wire_req).map_err(|err| {
+    // Avoid sending `Content-Length: 0` on bodiless GET/HEAD/DELETE requests
+    // (some strict APIs like Figma reject GET requests that carry Content-Length: 0).
+    let mut response = if body.is_none() && matches!(method_upper.as_str(), "GET" | "HEAD" | "DELETE") {
+        let wire_req = builder
+            .body(())
+            .map_err(|_| OpenPassError::Http("failed to construct HTTP request".into()))?;
+        agent.run(wire_req)
+    } else {
+        let wire_req = builder
+            .body(body.unwrap_or("").as_bytes().to_vec())
+            .map_err(|_| OpenPassError::Http("failed to construct HTTP request".into()))?;
+        agent.run(wire_req)
+    }
+    .map_err(|err| {
         let scrubbed_err = scrub_text(err.to_string().as_bytes(), &scrub_pool, 512);
         OpenPassError::Http(scrubbed_err)
     })?;

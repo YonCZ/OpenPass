@@ -25,7 +25,18 @@ pub(crate) struct ChildOutput {
 
 /// Drains stdout/stderr with a 1 MiB cap and waits for the child, killing it
 /// once `timeout` elapses.
-pub(crate) fn run_child_capped(mut child: Child, timeout: Duration) -> Result<ChildOutput> {
+pub(crate) fn run_child_capped(child: Child, timeout: Duration) -> Result<ChildOutput> {
+    run_child_with_caps(child, timeout, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES)
+}
+
+/// Drains stdout/stderr with explicit per-stream byte caps and waits for the child,
+/// killing it once `timeout` elapses.
+pub(crate) fn run_child_with_caps(
+    mut child: Child,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<ChildOutput> {
     let mut stdout_pipe = child
         .stdout
         .take()
@@ -39,7 +50,7 @@ pub(crate) fn run_child_capped(mut child: Child, timeout: Duration) -> Result<Ch
         let mut buf = Zeroizing::new(Vec::new());
         let _ = stdout_pipe
             .by_ref()
-            .take(MAX_OUTPUT_BYTES as u64 + 1)
+            .take(max_stdout_bytes as u64 + 1)
             .read_to_end(&mut buf);
         buf
     });
@@ -47,7 +58,7 @@ pub(crate) fn run_child_capped(mut child: Child, timeout: Duration) -> Result<Ch
         let mut buf = Zeroizing::new(Vec::new());
         let _ = stderr_pipe
             .by_ref()
-            .take(MAX_OUTPUT_BYTES as u64 + 1)
+            .take(max_stderr_bytes as u64 + 1)
             .read_to_end(&mut buf);
         buf
     });
@@ -115,27 +126,65 @@ pub fn execute_credential_cli(
     input: &RunCliInput,
     extra_secrets_to_scrub: &[Zeroizing<String>],
 ) -> Result<RunCliOutput> {
-    let bin = validate_cli_name(&input.binary)?;
-    if !entry.allowed_clis.iter().any(|allowed| allowed == &bin) {
-        return Err(OpenPassError::CliNotAllowed(format!(
-            "binary '{}' is not in allowed_clis {:?} for credential '{}'",
-            bin, entry.allowed_clis, entry.name
-        )));
+    execute_credentials_cli(std::slice::from_ref(entry), input, extra_secrets_to_scrub)
+}
+
+/// Runs an allowlisted CLI binary with multiple vault credentials injected into its
+/// environment. Every selected credential must allow the binary and use a distinct env var.
+pub fn execute_credentials_cli(
+    entries: &[CredentialEntry],
+    input: &RunCliInput,
+    extra_secrets_to_scrub: &[Zeroizing<String>],
+) -> Result<RunCliOutput> {
+    if entries.is_empty() {
+        return Err(OpenPassError::InvalidArgument(
+            "at least one credential is required".into(),
+        ));
     }
-    let env_var = entry.env_var.as_deref().ok_or_else(|| {
-        OpenPassError::CliNotAllowed(format!(
-            "credential '{}' has no env_var configured for CLI execution",
-            entry.name
-        ))
-    })?;
+    let bin = validate_cli_name(&input.binary)?;
+
+    let mut secret_envs: Vec<(&str, &str)> = Vec::with_capacity(entries.len());
+    let mut merged_extra: BTreeMap<String, String> = BTreeMap::new();
+
+    for entry in entries {
+        if !entry.allowed_clis.iter().any(|allowed| allowed == &bin) {
+            return Err(OpenPassError::CliNotAllowed(format!(
+                "binary '{}' is not in allowed_clis {:?} for credential '{}'",
+                bin, entry.allowed_clis, entry.name
+            )));
+        }
+        let env_var = entry.env_var.as_deref().ok_or_else(|| {
+            OpenPassError::CliNotAllowed(format!(
+                "credential '{}' has no env_var configured for CLI execution",
+                entry.name
+            ))
+        })?;
+        if secret_envs.iter().any(|(k, _)| *k == env_var) {
+            return Err(OpenPassError::InvalidArgument(format!(
+                "conflicting env_var '{env_var}' across selected credentials"
+            )));
+        }
+        secret_envs.push((env_var, entry.secret.as_str()));
+        for (k, v) in &entry.extra_env {
+            merged_extra.insert(k.clone(), v.clone());
+        }
+    }
+
+    for (secret_var, _) in &secret_envs {
+        if merged_extra.contains_key(*secret_var) {
+            return Err(OpenPassError::InvalidArgument(format!(
+                "extra_env conflicts with secret env_var '{secret_var}'"
+            )));
+        }
+    }
+
     execute_cli_inner(
         &bin,
         &input.args,
         input.cwd.as_deref(),
         input.timeout_secs,
-        env_var,
-        entry.secret.as_str(),
-        &entry.extra_env,
+        &secret_envs,
+        &merged_extra,
         extra_secrets_to_scrub,
     )
 }
@@ -155,8 +204,7 @@ pub fn execute_one_time_cli(
         &input.args,
         input.cwd.as_deref(),
         input.timeout_secs,
-        &env_var,
-        secret,
+        &[(env_var.as_str(), secret)],
         extra_env,
         extra_secrets_to_scrub,
     )
@@ -168,8 +216,7 @@ fn execute_cli_inner(
     args: &[String],
     cwd: Option<&str>,
     timeout_secs: Option<u64>,
-    env_var: &str,
-    secret: &str,
+    secret_envs: &[(&str, &str)],
     extra_env: &BTreeMap<String, String>,
     extra_secrets_to_scrub: &[Zeroizing<String>],
 ) -> Result<RunCliOutput> {
@@ -196,10 +243,12 @@ fn execute_cli_inner(
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env(env_var, secret);
+        .stderr(Stdio::piped());
 
     for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    for (k, v) in secret_envs {
         cmd.env(k, v);
     }
 
@@ -219,8 +268,11 @@ fn execute_cli_inner(
 
     let output = run_child_capped(child, timeout)?;
 
-    let mut scrub_pool: Vec<&str> = Vec::with_capacity(extra_secrets_to_scrub.len() + 1);
-    scrub_pool.push(secret);
+    let mut scrub_pool: Vec<&str> =
+        Vec::with_capacity(extra_secrets_to_scrub.len() + secret_envs.len());
+    for (_, secret) in secret_envs {
+        scrub_pool.push(secret);
+    }
     for s in extra_secrets_to_scrub {
         scrub_pool.push(s.as_str());
     }

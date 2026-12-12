@@ -6,10 +6,10 @@ It runs as one Rust binary with two jobs. `openpass` manages the vault from the 
 
 ## Quick start
 
-Download `openpass-v1.2.0-aarch64-apple-darwin.tar.gz` from [Releases](../../releases/latest), then:
+Download `openpass-v1.3.0-aarch64-apple-darwin.tar.gz` from [Releases](../../releases/latest), then:
 
 ```sh
-tar -xzf openpass-v1.2.0-aarch64-apple-darwin.tar.gz
+tar -xzf openpass-v1.3.0-aarch64-apple-darwin.tar.gz
 install -m 755 openpass ~/.local/bin/openpass
 openpass init
 ```
@@ -60,7 +60,7 @@ Add a stdio MCP server named `openpass`:
 - Command: `openpass`
 - Arguments: `mcp`
 
-The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openpass_run`, `openpass_ssh`, `openpass_save_from_file`, `openpass_update`, `openpass_reveal`, and `openpass_delete`.
+The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openpass_run`, `openpass_ssh`, `openpass_ssh_upload`, `openpass_ssh_download`, `openpass_save_from_file`, `openpass_update`, `openpass_reveal`, and `openpass_delete`.
 
 ## CLI
 
@@ -73,6 +73,8 @@ The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openp
 | `openpass presets` | Show built-in service presets. |
 | `openpass add <name> -d <description> [options]` | Add or update a credential. Prompts for the secret with echo off. |
 | `openpass ssh <credential> <command> [--sudo] [--timeout <secs>]` | Run a remote command with a saved SSH private key (and optional saved sudo password). |
+| `openpass ssh-upload <credential> <local_path> <remote_path> [--render-secrets] [--mode <octal>] [--sudo]` | Upload a file over SSH (optionally rendering `{{cred:Name}}` placeholders and installing with `sudo`). |
+| `openpass ssh-download <credential> <remote_path> <local_path> [--sudo]` | Download a remote file over SSH (optionally reading as root with `sudo`). |
 | `openpass update <name> [--new-name <name>] [-d <text>] [-u <email>] [--tag <tag>] [--sudo-password \| --sudo-password-file <path> \| --clear-sudo-password]` | Rename a credential, edit its metadata, or set/clear an SSH credential's sudo password without re-entering the primary secret. |
 | `openpass reveal <name>` | Show a saved password to you in a native macOS window. |
 | `openpass delete <name>` | Delete a credential. |
@@ -88,6 +90,7 @@ The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openp
 | `--url <url>` | Login website URL. Non-secret metadata. |
 | `-p, --preset <id>` | Start from a built-in preset. |
 | `--origin <url>` | Extra allowed HTTPS origin. Repeatable. |
+| `--query-param KEY=TEMPLATE` | Auth query-parameter template (e.g. `key={{secret}}`). Repeatable. |
 | `--tag <tag>` | Project or scope tag. Repeatable, defaults to `global`. |
 | `--env-var <name>` | Env var used when running a CLI. |
 | `--cli <binary>` | Allowlisted CLI for this credential. Repeatable. |
@@ -144,6 +147,8 @@ The agent calls `openpass_ssh({"credential": "vps-deploy", "command": "uptime"})
 
 To let agents run `sudo` commands on that host unattended, store a sudo password on the SSH credential (via `--sudo-password` / `--sudo-password-file` on `openpass add` or `openpass update`, or via `sudo_password_file` in `openpass_save_from_file` / `openpass_update`). Saving or updating the sudo password requires Touch ID; running `openpass_ssh({"credential": "vps-deploy", "command": "nginx -t && systemctl reload nginx", "sudo": true})` or `openpass ssh vps-deploy --sudo "nginx -t"` needs no prompt. OpenPass pipes the password directly into `sudo -S` and closes stdin before the remote command runs, so neither the command nor the agent can read it. You can also pass `one_time_sudo_file` on `openpass_ssh` for one-time root commands without saving the password.
 
+To upload or download files (up to 20 MiB), agents use `openpass_ssh_upload` and `openpass_ssh_download` (or `openpass ssh-upload` / `openpass ssh-download` from the CLI). Both support `sudo: true` for root-owned paths like `/etc/nginx/...`, and `openpass_ssh_upload` supports `render_secrets: true` to replace `{{cred:Name}}` placeholders with vault secrets in transit — ideal for writing remote `.env` files without secrets touching chat or local disk.
+
 OpenPass writes the key to a private temp directory (mode 0700, key file 0600), runs one command, then overwrites the key, unlinks every temp file, and removes the directory. Host key checking is always strict. Pin one known_hosts line with `--ssh-host-key`, or pass your own file with `--ssh-known-hosts`, or add the host to `~/.ssh/known_hosts` first. Without a matching host key the call fails with `host_key_mismatch`.
 
 `ssh`, `scp`, and `rsync` stay blocked in `openpass_run`. Remote commands go through `openpass_ssh` only.
@@ -180,7 +185,15 @@ A preset fills in the allowed origin, the auth header, the env var name, and the
 | `linear` | GraphQL API | `https://api.linear.app` | `LINEAR_API_KEY` | none |
 | `resend` | Email API | `https://api.resend.com` | `RESEND_API_KEY` | none |
 | `fly` | Machines API | `https://api.machines.dev` | `FLY_API_TOKEN` | `flyctl`, `fly` |
-| `ssh` | Private key for `openpass_ssh` | none | none | none |
+| `figma` | Figma REST API | `https://api.figma.com` | `FIGMA_TOKEN` | none |
+| `pixabay` | Pixabay API (`?key={{secret}}`) | `https://pixabay.com` | `PIXABAY_API_KEY` | none |
+| `unsplash` | Unsplash API | `https://api.unsplash.com` | `UNSPLASH_ACCESS_KEY` | none |
+| `hetzner` | Hetzner Cloud API & CLI | `https://api.hetzner.cloud` | `HCLOUD_TOKEN` | `hcloud` |
+| `slack` | Slack Web API | `https://slack.com` | `SLACK_BOT_TOKEN` | none |
+| `discord` | Discord Bot API | `https://discord.com` | `DISCORD_BOT_TOKEN` | none |
+| `postmark` | Postmark Email API | `https://api.postmarkapp.com` | `POSTMARK_SERVER_TOKEN` | none |
+| `sentry` | Sentry API & CLI | `https://sentry.io` | `SENTRY_AUTH_TOKEN` | `sentry-cli` |
+| `ssh` | Private key for `openpass_ssh*` | none | none | none |
 | `custom` | Any HTTPS API or CLI | required | none | optional |
 
 ## Using it from T3 Code

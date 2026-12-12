@@ -1,6 +1,6 @@
 ---
 name: openpass
-description: Use the OpenPass MCP server whenever a task needs external service credentials or API keys (Cloudflare, Supabase, GitHub, Vercel, Stripe, Fly, OpenAI, Anthropic, Linear, Resend, any custom HTTPS API or CLI), an SSH private key for a VPS or server, when the user asks to save, store, or use a token or password, when the user asks to rename a credential or edit its metadata, or when the user asks to find or see one of their own passwords. Covers openpass_list, openpass_presets, openpass_http, openpass_run, openpass_ssh, openpass_save_from_file, openpass_update, openpass_reveal, and the request_secret save-vs-use-once flow.
+description: Use the OpenPass MCP server whenever a task needs external service credentials or API keys (Cloudflare, Supabase, GitHub, Vercel, Stripe, Fly, Figma, Pixabay, Unsplash, Hetzner, Slack, Discord, Postmark, Sentry, OpenAI, Anthropic, Linear, Resend, any custom HTTPS API or CLI), an SSH private key for a VPS or server (commands, sudo, and file upload/download with secret templating), when the user asks to save, store, or use a token or password, when the user asks to rename a credential or edit its metadata, or when the user asks to find or see one of their own passwords. Covers openpass_list, openpass_presets, openpass_http, openpass_run, openpass_ssh, openpass_ssh_upload, openpass_ssh_download, openpass_save_from_file, openpass_update, openpass_reveal, and the request_secret save-vs-use-once flow.
 ---
 
 # OpenPass
@@ -66,6 +66,7 @@ openpass_run({
 ```
 
 - `binary` must be in that credential's `allowed_clis`. Otherwise the call fails with `cli_not_allowed`.
+- Pass `credentials: ["cred-a", "cred-b"]` instead of `credential` to inject multiple vault secrets into one CLI call (every listed credential must allow `binary` and use distinct `env_var` names).
 - The secret arrives in the credential's `env_var`, plus any saved `extra_env` values.
 - `timeout_secs` is 1 to 300.
 - Shells and general-purpose interpreters are blocked from env injection, so `sh`, `bash`, `curl`, `cat`, `node`, and `python` cannot be used as `binary`.
@@ -103,7 +104,32 @@ openpass_ssh({
 - `timeout_secs` is 1 to 300 and defaults to 30.
 - OpenPass writes the key to a private temp file, runs the command, then wipes and deletes it. Host key checking is strict.
 - On `host_key_mismatch`, stop and ask the user to verify the host key and add it to `~/.ssh/known_hosts`, or save `ssh.host_key` on the credential. Never suggest `StrictHostKeyChecking=no`.
-- `ssh`, `scp`, and `rsync` are blocked in `openpass_run`. Use `openpass_ssh` for remote work.
+- `ssh`, `scp`, and `rsync` are blocked in `openpass_run`. Use `openpass_ssh`, `openpass_ssh_upload`, and `openpass_ssh_download` for remote work.
+
+### SSH file upload & download (with `.env` secret templating)
+
+Upload a local file or inline text (up to 20 MiB), with optional `sudo: true` for root-owned destinations and `render_secrets: true` to substitute `{{cred:Name}}` placeholders directly from the vault:
+
+```
+openpass_ssh_upload({
+  "credential": "vps-deploy",
+  "remote_path": "/home/servis/.env",
+  "content": "APP_ENV=prod\nGOOGLE_OAUTH_CLIENT_SECRET={{cred:Google OAuth Secret}}\n",
+  "render_secrets": true,
+  "mode": "0600"
+})
+```
+
+Download a remote file to local disk (up to 20 MiB):
+
+```
+openpass_ssh_download({
+  "credential": "vps-deploy",
+  "remote_path": "/etc/nginx/sites-available/app",
+  "local_path": "/tmp/app.nginx.conf",
+  "sudo": true
+})
+```
 
 ## 3. Find or show a password
 
@@ -190,7 +216,8 @@ openpass_save_from_file({
   The secret file must hold the private key in PEM format (`-----BEGIN ... PRIVATE KEY-----`). An `ssh` object, `sudo_password_file`, or `clear_sudo_password: true` are also accepted by `openpass_update` without re-entering the key.
 - `extra_env` holds non-secret companions such as `CLOUDFLARE_ACCOUNT_ID` or `SUPABASE_URL`.
 - The user confirms with Touch ID. OpenPass encrypts the secret and deletes every temp file, including on failure.
-- **Overwrite protection:** `openpass_save_from_file` refuses to replace an existing credential with the same name unless `"overwrite": true` is passed. Before replacing an existing entry, ALWAYS ask the user a clear Yes/No question naming the exact entry (and email/username if present): *"An entry named `'X'` (`user@example.com`) already exists. Are you sure you want to replace its password with a new one? (Yes / No)"*. Only pass `"overwrite": true` after the user explicitly replies Yes (Touch ID will also display `REPLACE existing credential`).
+- **Overwrite protection & retry tokens:** `openpass_save_from_file` refuses to replace an existing credential with the same name unless `"overwrite": true` is passed. Before replacing an existing entry, ALWAYS ask the user a clear Yes/No question naming the exact entry (and email/username if present): *"An entry named `'X'` (`user@example.com`) already exists. Are you sure you want to replace its password with a new one? (Yes / No)"*. If a save fails with a duplicate name or validation error, OpenPass returns a short-lived `retry_token` — pass `"retry_token": "<token>"` instead of `secret_file` when retrying (after confirmation or name fix) so the user doesn't have to re-type the secret.
+- **Query-param APIs & multiline JSON:** Pass `"query_params": {"key": "{{secret}}"}` (or use `"preset": "pixabay"`) for query-string API keys. Multiline JSON secrets (e.g. GCP service account keys) are stored intact without needing to be flattened.
 
 For a plain login password, such as a Google or bank account, leave out `preset`, `origins`, `allowed_clis`, and `env_var`:
 

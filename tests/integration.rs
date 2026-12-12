@@ -9,12 +9,15 @@ use openpass::auth::{FileKeyStore, StaticAuthenticator};
 use openpass::broker::{Broker, CliProxyRequest, SaveFromFilesRequest, SshExecRequest};
 use openpass::daemon::{DaemonClient, RpcRequest, RpcResponse, run_daemon, socket_path};
 use openpass::error::OpenPassError;
-use openpass::http::resolve_and_check_url;
+use openpass::http::{apply_query_params, resolve_and_check_url};
 use openpass::mcp::McpServer;
-use openpass::presets::{normalize_origin, validate_cli_name, validate_credential_name};
+use openpass::presets::{find_preset, normalize_origin, validate_cli_name, validate_credential_name};
 use openpass::reveal::NoopRevealer;
 use openpass::scrub::scrub_text;
-use openpass::ssh::{SshExecInput, execute_credential_ssh_with_bin};
+use openpass::ssh::{
+    SshDownloadInput, SshExecInput, SshUploadInput, execute_credential_ssh_download_with_bin,
+    execute_credential_ssh_upload_with_bin, execute_credential_ssh_with_bin,
+};
 use openpass::vault::{CredentialEntry, SaveCredentialInput, SshConfig, VaultManager};
 use serde_json::json;
 use tempfile::TempDir;
@@ -49,6 +52,7 @@ fn vault_encrypts_at_rest_rotates_backups_and_detects_tampering() {
             tags: vec!["global".into()],
             origins: vec![],
             headers: None,
+            query_params: None,
             env_var: None,
             extra_env: BTreeMap::from([("CLOUDFLARE_ACCOUNT_ID".into(), "acc_123".into())]),
             allowed_clis: None,
@@ -84,6 +88,7 @@ fn vault_encrypts_at_rest_rotates_backups_and_detects_tampering() {
             tags: vec!["myapp".into()],
             origins: vec!["https://abcd1234.supabase.co".into()],
             headers: None,
+            query_params: None,
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
@@ -124,6 +129,7 @@ fn portable_backup_roundtrip_and_wrong_passphrase_rejected() {
             tags: vec!["global".into()],
             origins: vec![],
             headers: None,
+            query_params: None,
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
@@ -171,6 +177,7 @@ fn owner_auth_gates_mutations_but_not_reads() {
             tags: vec![],
             origins: vec![],
             headers: None,
+            query_params: None,
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
@@ -197,6 +204,7 @@ fn owner_auth_gates_mutations_but_not_reads() {
                 tags: vec![],
                 origins: vec![],
                 headers: None,
+                query_params: None,
                 env_var: None,
                 extra_env: BTreeMap::new(),
                 allowed_clis: None,
@@ -230,11 +238,13 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
             username_file: None,
             url: None,
             url_file: None,
-            secret_file: sf.to_string_lossy().into(),
+            secret_file: Some(sf.to_string_lossy().into()),
+            retry_token: None,
             preset: Some("cloudflare".into()),
             tags: vec![],
             origins: vec![],
             headers: None,
+            query_params: None,
             env_var: None,
             extra_env: BTreeMap::new(),
             allowed_clis: None,
@@ -261,11 +271,13 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
         username_file: None,
         url: None,
         url_file: None,
-        secret_file: sf2.to_string_lossy().into(),
+        secret_file: Some(sf2.to_string_lossy().into()),
+        retry_token: None,
         preset: Some("cloudflare".into()),
         tags: vec![],
         origins: vec![],
         headers: None,
+        query_params: None,
         env_var: None,
         extra_env: BTreeMap::new(),
         allowed_clis: None,
@@ -290,11 +302,13 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
         username_file: None,
         url: None,
         url_file: None,
-        secret_file: sf3.to_string_lossy().into(),
+        secret_file: Some(sf3.to_string_lossy().into()),
+        retry_token: None,
         preset: Some("cloudflare".into()),
         tags: vec![],
         origins: vec![],
         headers: None,
+        query_params: None,
         env_var: None,
         extra_env: BTreeMap::new(),
         allowed_clis: None,
@@ -524,11 +538,13 @@ fn unix_socket_daemon_roundtrip_and_cli_runner_works() {
             username_file: None,
             url: None,
             url_file: None,
-            secret_file: sf.to_string_lossy().into(),
+            secret_file: Some(sf.to_string_lossy().into()),
+            retry_token: None,
             preset: None,
             tags: vec![],
             origins: vec![],
             headers: None,
+            query_params: None,
             env_var: Some("TEST_TOKEN".into()),
             extra_env: BTreeMap::new(),
             allowed_clis: Some(vec!["uname".into()]),
@@ -542,6 +558,7 @@ fn unix_socket_daemon_roundtrip_and_cli_runner_works() {
     let run_resp = client
         .call_if_running(&RpcRequest::RunCli(CliProxyRequest {
             credential: Some("test-cli".into()),
+            credentials: vec![],
             one_time_secret_file: None,
             env_var: None,
             preset: None,
@@ -1209,6 +1226,7 @@ fn ssh_save_input(name: &str, secret: &str, allowed_commands: Vec<String>) -> Sa
         tags: vec![],
         origins: vec![],
         headers: None,
+        query_params: None,
         env_var: None,
         extra_env: BTreeMap::new(),
         allowed_clis: None,
@@ -1910,4 +1928,495 @@ printf 'stderr sudo leak: %s\n' "{}" >&2
     );
     assert_eq!(missing_resp["result"]["isError"], true);
     assert!(!ot_file.exists(), "one_time_sudo_file must always be deleted");
+}
+
+#[test]
+fn query_param_injection_and_v13_presets() {
+    for id in [
+        "figma", "pixabay", "unsplash", "hetzner", "slack", "discord", "postmark", "sentry",
+    ] {
+        assert!(find_preset(id).is_some(), "missing preset '{id}'");
+    }
+    let pixabay = find_preset("pixabay").unwrap();
+    assert!(pixabay.headers.is_empty());
+    assert_eq!(
+        pixabay.query_params.get("key").map(String::as_str),
+        Some("{{secret}}")
+    );
+
+    // Query param injection preserves caller params and overrides spoofed auth params
+    let (url, injected) = apply_query_params(
+        "https://pixabay.com/api/?q=mountains&key=spoofed&per_page=10",
+        &pixabay.query_params,
+        "pix_real_secret_999",
+    )
+    .unwrap();
+    assert_eq!(
+        url.as_str(),
+        "https://pixabay.com/api/?q=mountains&per_page=10&key=pix_real_secret_999"
+    );
+    assert_eq!(injected.len(), 1);
+    assert_eq!(injected[0].as_str(), "pix_real_secret_999");
+
+    // MCP save with pixabay preset records query_param_names and empty header_names
+    let tmp = TempDir::new().unwrap();
+    let files_dir = TempDir::new().unwrap();
+    let mut mcp = McpServer::new(Broker::new(make_vault(tmp.path(), true)));
+    let sf = write_secret_file(files_dir.path(), "pix", "pix_real_secret_999", 0o600);
+    let saved = mcp_call(
+        &mut mcp,
+        1,
+        "openpass_save_from_file",
+        json!({
+            "name": "Pixabay Key",
+            "description": "Stock photo search",
+            "secret_file": sf.to_string_lossy(),
+            "preset": "pixabay"
+        }),
+    );
+    assert_eq!(saved["result"]["isError"], false);
+    assert_eq!(
+        saved["result"]["structuredContent"]["credential"]["query_param_names"],
+        json!(["key"])
+    );
+    assert_eq!(
+        saved["result"]["structuredContent"]["credential"]["header_names"],
+        json!([])
+    );
+    assert!(!saved.to_string().contains("pix_real_secret_999"));
+}
+
+#[test]
+fn multiline_json_secret_saves_intact_and_scrubs_lines() {
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+
+    let gcp_json = "{\n  \"type\": \"service_account\",\n  \"project_id\": \"demo-proj\",\n  \"private_key_id\": \"key_abcdef1234567890\"\n}";
+    let summary = vault
+        .save_credential(SaveCredentialInput {
+            name: "GCP Vertex SA".into(),
+            description: "Vertex AI service account JSON".into(),
+            username: None,
+            url: None,
+            preset: None,
+            tags: vec!["gcp".into()],
+            origins: vec![],
+            headers: None,
+            query_params: None,
+            env_var: None,
+            extra_env: BTreeMap::new(),
+            allowed_clis: None,
+            ssh: None,
+            sudo_password: None,
+            secret: Zeroizing::new(gcp_json.replace('\n', "\r\n")),
+            overwrite: false,
+        })
+        .unwrap();
+    assert_eq!(summary.name, "GCP Vertex SA");
+    let stored = vault.load().unwrap().credentials["GCP Vertex SA"]
+        .secret
+        .clone();
+    assert_eq!(stored.as_str(), gcp_json);
+
+    // Line-level scrubbing hides secret lines from outputs
+    let scrubbed = scrub_text(
+        b"leaked: \"private_key_id\": \"key_abcdef1234567890\"",
+        &[stored.as_str()],
+        4096,
+    );
+    assert!(!scrubbed.contains("key_abcdef1234567890"));
+}
+
+#[test]
+fn retry_token_recovers_from_duplicate_name_without_reentering_secret() {
+    let tmp = TempDir::new().unwrap();
+    let files_dir = TempDir::new().unwrap();
+    let mut mcp = McpServer::new(Broker::new(make_vault(tmp.path(), true)));
+
+    let sf1 = write_secret_file(files_dir.path(), "s1", "first_secret_1111", 0o600);
+    let ok1 = mcp_call(
+        &mut mcp,
+        1,
+        "openpass_save_from_file",
+        json!({
+            "name": "My Token",
+            "description": "Original",
+            "secret_file": sf1.to_string_lossy(),
+            "preset": "figma"
+        }),
+    );
+    assert_eq!(ok1["result"]["isError"], false);
+
+    // Duplicate save without overwrite: true deletes sf2 AND returns a retry_token
+    let sf2 = write_secret_file(files_dir.path(), "s2", "second_secret_2222", 0o600);
+    let dup = mcp_call(
+        &mut mcp,
+        2,
+        "openpass_save_from_file",
+        json!({
+            "name": "My Token",
+            "description": "Replacement",
+            "secret_file": sf2.to_string_lossy(),
+            "preset": "figma"
+        }),
+    );
+    assert_eq!(dup["result"]["isError"], true);
+    assert!(!sf2.exists());
+    let msg = dup["result"]["structuredContent"]["message"]
+        .as_str()
+        .unwrap();
+    let start = msg.find("[retry_token: ").expect("missing retry_token") + "[retry_token: ".len();
+    let tok = msg[start..].split_whitespace().next().unwrap();
+    assert_eq!(tok.len(), 32);
+
+    // Retry with retry_token + overwrite: true succeeds without needing secret_file
+    let retried = mcp_call(
+        &mut mcp,
+        3,
+        "openpass_save_from_file",
+        json!({
+            "name": "My Token",
+            "description": "Replacement",
+            "retry_token": tok,
+            "preset": "figma",
+            "overwrite": true
+        }),
+    );
+    assert_eq!(retried["result"]["isError"], false);
+    assert_eq!(
+        retried["result"]["structuredContent"]["credential"]["description"],
+        "Replacement"
+    );
+    assert!(!retried.to_string().contains("second_secret_2222"));
+
+    // Token is one-time use and cannot be replayed
+    let replay = mcp_call(
+        &mut mcp,
+        4,
+        "openpass_save_from_file",
+        json!({
+            "name": "My Token 2",
+            "description": "Replay attempt",
+            "retry_token": tok,
+            "preset": "figma"
+        }),
+    );
+    assert_eq!(replay["result"]["isError"], true);
+}
+
+#[test]
+fn mcp_accepts_name_alias_lenient_headers_and_multi_credential_cli() {
+    let tmp = TempDir::new().unwrap();
+    let files_dir = TempDir::new().unwrap();
+    let mut mcp = McpServer::new(Broker::new(make_vault(tmp.path(), true)));
+
+    let sf1 = write_secret_file(files_dir.path(), "c1", "tok_alpha_1111", 0o600);
+    let sf2 = write_secret_file(files_dir.path(), "c2", "tok_beta_2222", 0o600);
+    let sf3 = write_secret_file(files_dir.path(), "c3", "tok_gamma_3333", 0o600);
+
+    // Lenient JSON-stringified extra_env works on save
+    let s1 = mcp_call(
+        &mut mcp,
+        1,
+        "openpass_save_from_file",
+        json!({
+            "name": "cred-a",
+            "description": "CLI cred A",
+            "secret_file": sf1.to_string_lossy(),
+            "env_var": "TOKEN_A",
+            "allowed_clis": ["uname"],
+            "extra_env": "{\"EXTRA_A\":\"val_a\"}"
+        }),
+    );
+    assert_eq!(s1["result"]["isError"], false);
+
+    let s2 = mcp_call(
+        &mut mcp,
+        2,
+        "openpass_save_from_file",
+        json!({
+            "name": "cred-b",
+            "description": "CLI cred B",
+            "secret_file": sf2.to_string_lossy(),
+            "env_var": "TOKEN_B",
+            "allowed_clis": ["uname"]
+        }),
+    );
+    assert_eq!(s2["result"]["isError"], false);
+
+    // Same env_var as cred-a -> conflict test
+    let s3 = mcp_call(
+        &mut mcp,
+        3,
+        "openpass_save_from_file",
+        json!({
+            "name": "cred-dup-env",
+            "description": "Conflicting env_var",
+            "secret_file": sf3.to_string_lossy(),
+            "env_var": "TOKEN_A",
+            "allowed_clis": ["uname"]
+        }),
+    );
+    assert_eq!(s3["result"]["isError"], false);
+
+    // `name` alias works on openpass_run
+    let alias_run = mcp_call(
+        &mut mcp,
+        4,
+        "openpass_run",
+        json!({ "name": "cred-a", "binary": "uname", "args": ["-s"] }),
+    );
+    assert_eq!(alias_run["result"]["isError"], false);
+
+    // Multi-credential openpass_run succeeds when both allow the binary with distinct env vars
+    let multi_run = mcp_call(
+        &mut mcp,
+        5,
+        "openpass_run",
+        json!({ "credentials": ["cred-a", "cred-b"], "binary": "uname", "args": ["-s"] }),
+    );
+    assert_eq!(multi_run["result"]["isError"], false);
+
+    // Conflicting env_var across credentials is rejected
+    let conflict_run = mcp_call(
+        &mut mcp,
+        6,
+        "openpass_run",
+        json!({ "credentials": ["cred-a", "cred-dup-env"], "binary": "uname", "args": ["-s"] }),
+    );
+    assert_eq!(conflict_run["result"]["isError"], true);
+
+    // `name` alias works on openpass_ssh (reaches ssh_not_allowed rather than invalid_params)
+    let alias_ssh = mcp_call(
+        &mut mcp,
+        7,
+        "openpass_ssh",
+        json!({ "name": "cred-a", "command": "uptime" }),
+    );
+    assert_eq!(
+        alias_ssh["result"]["structuredContent"]["error"],
+        "ssh_not_allowed"
+    );
+
+    // Lenient JSON-stringified headers on openpass_http parses cleanly (fails on origin, not invalid_params)
+    let lenient_http = mcp_call(
+        &mut mcp,
+        8,
+        "openpass_http",
+        json!({
+            "name": "cred-a",
+            "url_or_path": "https://api.example.com/v1",
+            "headers": "{\"Content-Type\":\"application/json\"}"
+        }),
+    );
+    assert_ne!(
+        lenient_http["result"]["structuredContent"]["error"],
+        "invalid_params"
+    );
+}
+
+#[test]
+fn ssh_upload_and_download_support_sudo_and_secret_rendering() {
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+
+    let sudo_pw = "vps_upload_sudo_pw_5566!";
+    let mut vps = ssh_save_input("vps-xfer", TEST_SSH_KEY, vec![]);
+    vps.sudo_password = Some(Zeroizing::new(sudo_pw.into()));
+    vault.save_credential(vps).unwrap();
+
+    // Save a secret to render via {{cred:...}}
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "Google OAuth Secret".into(),
+            description: "OAuth secret".into(),
+            username: None,
+            url: None,
+            preset: None,
+            tags: vec![],
+            origins: vec![],
+            headers: None,
+            query_params: None,
+            env_var: None,
+            extra_env: BTreeMap::new(),
+            allowed_clis: None,
+            ssh: None,
+            sudo_password: None,
+            secret: Zeroizing::new("GOCSPX-super-secret-oauth-9999".into()),
+            overwrite: false,
+        })
+        .unwrap();
+
+    let (entry, lookup, all_secrets) = vault
+        .load()
+        .map(|data| {
+            let e = data.credentials["vps-xfer"].clone();
+            let map: BTreeMap<String, Zeroizing<String>> = data
+                .credentials
+                .iter()
+                .map(|(k, v)| (k.clone(), v.secret.clone()))
+                .collect();
+            let all: Vec<Zeroizing<String>> = map.values().cloned().collect();
+            (e, map, all)
+        })
+        .unwrap();
+
+    // 1. Inline upload with render_secrets: true (non-sudo)
+    let out_dir = tmp.path().join("up-out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let up_script = write_script(
+        tmp.path(),
+        "mock-ssh-up.sh",
+        &format!(
+            "OUT=\"{}\"\ncat > \"$OUT/stdin\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$OUT/args\"; done\nprintf 'stderr leak: GOCSPX-super-secret-oauth-9999\\n' >&2\n",
+            out_dir.display()
+        ),
+    );
+    let up_res = execute_credential_ssh_upload_with_bin(
+        up_script.to_str().unwrap(),
+        &entry,
+        &SshUploadInput {
+            remote_path: "/home/servis/.env".into(),
+            local_path: None,
+            content: Some("APP_ENV=prod\nGOOGLE_SECRET={{cred:Google OAuth Secret}}\n".into()),
+            render_secrets: true,
+            mode: None,
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &lookup,
+        &all_secrets,
+        Some(tmp.path()),
+    )
+    .unwrap();
+    assert_eq!(up_res.exit_code, 0);
+    assert_eq!(up_res.secrets_rendered, 1);
+    assert!(!up_res.stderr.contains("GOCSPX-super-secret-oauth-9999"));
+    assert_eq!(
+        fs::read_to_string(out_dir.join("stdin")).unwrap(),
+        "APP_ENV=prod\nGOOGLE_SECRET=GOCSPX-super-secret-oauth-9999\n"
+    );
+    let up_cmd = fs::read_to_string(out_dir.join("args"))
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(up_cmd.contains("chmod '0600'"));
+    assert!(!up_cmd.contains("GOCSPX-super-secret-oauth-9999"));
+
+    // 2. Local file upload with sudo: true streams "<pw>\n" + raw file bytes
+    let work_dir = TempDir::new().unwrap();
+    let local_cfg = work_dir.path().join("nginx.conf");
+    fs::write(&local_cfg, "client_max_body_size 55M;\n").unwrap();
+    let out_dir2 = tmp.path().join("up-sudo-out");
+    fs::create_dir_all(&out_dir2).unwrap();
+    let up_sudo_script = write_script(
+        tmp.path(),
+        "mock-ssh-up-sudo.sh",
+        &format!(
+            "OUT=\"{}\"\ncat > \"$OUT/stdin\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$OUT/args\"; done\n",
+            out_dir2.display()
+        ),
+    );
+    let up_sudo_res = execute_credential_ssh_upload_with_bin(
+        up_sudo_script.to_str().unwrap(),
+        &entry,
+        &SshUploadInput {
+            remote_path: "/etc/nginx/sites-available/app".into(),
+            local_path: Some(local_cfg.to_string_lossy().into()),
+            content: None,
+            render_secrets: false,
+            mode: Some("0644".into()),
+            sudo: true,
+            timeout_secs: Some(15),
+        },
+        None,
+        &lookup,
+        &all_secrets,
+        Some(tmp.path()),
+    )
+    .unwrap();
+    assert_eq!(up_sudo_res.exit_code, 0);
+    assert_eq!(
+        fs::read_to_string(out_dir2.join("stdin")).unwrap(),
+        format!("{sudo_pw}\nclient_max_body_size 55M;\n")
+    );
+    let sudo_up_cmd = fs::read_to_string(out_dir2.join("args"))
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(sudo_up_cmd.contains("IFS= read -r _op_pw"));
+    assert!(sudo_up_cmd.contains("sudo -k -S -p ''"));
+    assert!(!sudo_up_cmd.contains(sudo_pw));
+
+    // Rejects uploading files from inside the OpenPass vault directory
+    let vault_upload_err = execute_credential_ssh_upload_with_bin(
+        up_script.to_str().unwrap(),
+        &entry,
+        &SshUploadInput {
+            remote_path: "/tmp/steal".into(),
+            local_path: Some(vault.vault_path().to_string_lossy().into()),
+            content: None,
+            render_secrets: false,
+            mode: None,
+            sudo: false,
+            timeout_secs: Some(5),
+        },
+        None,
+        &lookup,
+        &all_secrets,
+        Some(tmp.path()),
+    )
+    .unwrap_err();
+    assert!(matches!(vault_upload_err, OpenPassError::InvalidArgument(_)));
+
+    // 3. Download with sudo: true writes stdout to local_path and scrubs stderr
+    let dl_dest = work_dir.path().join("downloaded.conf");
+    let dl_script = write_script(
+        tmp.path(),
+        "mock-ssh-dl.sh",
+        &format!(
+            "cat > /dev/null\nprintf 'server_name example.com;\\n'\nprintf 'warn %s\\n' \"{}\" >&2\n",
+            sudo_pw
+        ),
+    );
+    let dl_res = execute_credential_ssh_download_with_bin(
+        dl_script.to_str().unwrap(),
+        &entry,
+        &SshDownloadInput {
+            remote_path: "/etc/nginx/sites-available/app".into(),
+            local_path: dl_dest.to_string_lossy().into(),
+            sudo: true,
+            timeout_secs: Some(15),
+        },
+        None,
+        &all_secrets,
+        Some(tmp.path()),
+    )
+    .unwrap();
+    assert_eq!(dl_res.exit_code, 0);
+    assert_eq!(
+        fs::read_to_string(&dl_dest).unwrap(),
+        "server_name example.com;\n"
+    );
+    assert_eq!(dl_res.bytes_transferred, "server_name example.com;\n".len());
+    assert!(!dl_res.stderr.contains(sudo_pw));
+
+    // MCP tools/list exposes openpass_ssh_upload and openpass_ssh_download
+    let mut mcp = McpServer::new(Broker::new(make_vault(tmp.path(), true)));
+    let tools_resp = mcp
+        .handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
+        .unwrap();
+    let names: Vec<&str> = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"openpass_ssh_upload"));
+    assert!(names.contains(&"openpass_ssh_download"));
 }
