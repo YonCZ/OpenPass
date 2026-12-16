@@ -56,14 +56,50 @@ fn deserialize_opt_zeroizing<'de, D: Deserializer<'de>>(
     Ok(raw.map(Zeroizing::new))
 }
 
+/// Authentication method used by `openpass_ssh*` when connecting to a host.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SshAuthMode {
+    /// Authenticate with a vault-stored PEM private key (default).
+    #[default]
+    Key,
+    /// Authenticate with a vault-stored password via `SSH_ASKPASS`.
+    Password,
+}
+
+/// Optional remote Kerberos (`kinit`) auto-refresh configuration for HPC/cluster SSH hosts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KerberosConfig {
+    /// Kerberos principal, e.g. `yoncz@META`.
+    pub principal: String,
+    /// Optional remote ticket cache path (defaults to `/tmp/krb5cc_openpass_<ssh_user>`).
+    #[serde(default)]
+    pub ccache: Option<String>,
+    /// Renewable lifetime passed to `kinit -r`, e.g. `7d` (default `7d`).
+    #[serde(default = "default_kerberos_renewable")]
+    pub renewable: String,
+    /// Optional vault credential name whose secret provides the Kerberos password
+    /// (e.g. `einfra cz`). When omitted, uses the SSH entry's `kinit_password`
+    /// (or primary secret if `auth == password`).
+    #[serde(default)]
+    pub password_credential: Option<String>,
+}
+
+fn default_kerberos_renewable() -> String {
+    "7d".to_string()
+}
+
 /// SSH target and policy for `openpass_ssh` remote command execution.
-/// The private key itself lives in the credential secret, never here.
+/// The private key (or password) itself lives in the credential secret, never here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SshConfig {
     pub host: String,
     #[serde(default = "default_ssh_port")]
     pub port: u16,
     pub user: String,
+    /// SSH authentication mode (`key` or `password`). Defaults to `key`.
+    #[serde(default)]
+    pub auth: SshAuthMode,
     /// Optional path to a known_hosts file used for host key verification.
     #[serde(default)]
     pub known_hosts: Option<String>,
@@ -73,6 +109,12 @@ pub struct SshConfig {
     /// Optional command-prefix allowlist; empty allows any remote command.
     #[serde(default)]
     pub allowed_commands: Vec<String>,
+    /// Optional Kerberos ticket auto-refresh config (for HPC clusters like MetaCentrum).
+    #[serde(default)]
+    pub kerberos: Option<KerberosConfig>,
+    /// Optional OpenSSH `ControlPersist` seconds (0 disables multiplexing; default 300 when daemon-managed).
+    #[serde(default)]
+    pub control_persist_secs: Option<u64>,
 }
 
 impl SshConfig {
@@ -205,6 +247,13 @@ pub struct CredentialEntry {
     )]
     pub sudo_password: Option<Zeroizing<String>>,
     #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_zeroizing",
+        deserialize_with = "deserialize_opt_zeroizing"
+    )]
+    pub kinit_password: Option<Zeroizing<String>>,
+    #[serde(
         serialize_with = "serialize_zeroizing",
         deserialize_with = "deserialize_zeroizing"
     )]
@@ -227,6 +276,7 @@ impl std::fmt::Debug for CredentialEntry {
             .field("allowed_clis", &self.allowed_clis)
             .field("ssh", &self.ssh)
             .field("has_sudo_password", &self.sudo_password.is_some())
+            .field("has_kinit_password", &self.kinit_password.is_some())
             .field("secret", &"<redacted>")
             .finish()
     }
@@ -255,6 +305,8 @@ pub struct CredentialSummary {
     pub ssh: Option<SshConfig>,
     #[serde(default)]
     pub has_sudo_password: bool,
+    #[serde(default)]
+    pub has_kinit_password: bool,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -277,6 +329,7 @@ impl From<&CredentialEntry> for CredentialSummary {
             allowed_clis: entry.allowed_clis.clone(),
             ssh: entry.ssh.clone(),
             has_sudo_password: entry.sudo_password.is_some(),
+            has_kinit_password: entry.kinit_password.is_some(),
             created_at: entry.created_at,
             updated_at: entry.updated_at,
         }
@@ -301,13 +354,13 @@ pub struct SaveCredentialInput {
     pub allowed_clis: Option<Vec<String>>,
     pub ssh: Option<SshConfig>,
     pub sudo_password: Option<Zeroizing<String>>,
+    pub kinit_password: Option<Zeroizing<String>>,
     pub secret: Zeroizing<String>,
     pub overwrite: bool,
 }
 
-/// Input specification for updating non-secret metadata or renaming an existing credential.
-/// Intentionally cannot modify the primary secret or widen allowed origins/CLIs/headers.
-/// Can optionally set, replace, or clear the companion SSH `sudo_password`.
+/// Input specification for updating metadata, rotating the secret, or editing SSH/CLI policy
+/// on an existing credential without re-entering unchanged fields.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateCredentialInput {
     pub name: String,
@@ -317,9 +370,24 @@ pub struct UpdateCredentialInput {
     pub username: Option<String>,
     pub tags: Option<Vec<String>>,
     pub extra_env: Option<BTreeMap<String, String>>,
+    pub allowed_clis: Option<Vec<String>>,
     pub ssh: Option<SshConfig>,
+    pub clear_ssh: bool,
+    /// Optional replacement primary secret (from `secret_file` or CLI prompt).
+    pub secret: Option<Zeroizing<String>>,
     /// `None` = unchanged, `Some(Some(pw))` = set/replace, `Some(None)` = clear.
     pub sudo_password: Option<Option<Zeroizing<String>>>,
+    /// `None` = unchanged, `Some(Some(pw))` = set/replace, `Some(None)` = clear.
+    pub kinit_password: Option<Option<Zeroizing<String>>>,
+}
+
+/// Which secret field to display on the user's screen during `openpass_reveal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RevealField {
+    #[default]
+    Secret,
+    SudoPassword,
+    KinitPassword,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -503,6 +571,11 @@ pub fn decrypt_portable_backup(bytes: &[u8], passphrase: &str) -> Result<VaultDa
 }
 
 pub(crate) type SecretLookup = BTreeMap<String, Zeroizing<String>>;
+pub(crate) type SshExecutionContext = (
+    CredentialEntry,
+    Option<Zeroizing<String>>,
+    Vec<Zeroizing<String>>,
+);
 
 /// Manages the encrypted vault file on disk, Keychain master key, and Touch ID mutations.
 pub struct VaultManager {
@@ -698,14 +771,65 @@ impl VaultManager {
         let lookup = data
             .credentials
             .iter()
-            .filter(|(_, v)| {
-                target
-                    .as_deref()
-                    .is_some_and(|t| entry_can_render_to(v, t))
-            })
+            .filter(|(_, v)| target.as_deref().is_some_and(|t| entry_can_render_to(v, t)))
             .map(|(k, v)| (k.clone(), v.secret.clone()))
             .collect();
         Ok((entry, lookup, all_secrets))
+    }
+
+    /// Single-load helper for SSH execution: returns the target credential,
+    /// an optional resolved Kerberos password (from `kinit_password`, linked
+    /// `password_credential`, or primary password when `auth == Password`), and
+    /// all vault secrets for output scrubbing.
+    pub(crate) fn get_ssh_execution_context(
+        &self,
+        name: &str,
+        resolve_kerberos: bool,
+    ) -> Result<SshExecutionContext> {
+        let data = self.load()?;
+        let entry = data
+            .credentials
+            .get(name)
+            .cloned()
+            .ok_or_else(|| OpenPassError::NotFound(name.to_string()))?;
+        let kinit_pw = if resolve_kerberos {
+            resolve_entry_kinit_password(&entry, &data)?
+        } else {
+            None
+        };
+        let all_secrets = collect_all_secrets(&data);
+        Ok((entry, kinit_pw, all_secrets))
+    }
+
+    /// Loads a single-line password from a named vault credential (rejecting SSH private keys)
+    /// for use by an already owner-authenticated SSH key bootstrap flow.
+    pub(crate) fn get_password_for_bootstrap(
+        &self,
+        name: &str,
+    ) -> Result<(Zeroizing<String>, Vec<Zeroizing<String>>)> {
+        let data = self.load()?;
+        let entry = data
+            .credentials
+            .get(name)
+            .ok_or_else(|| OpenPassError::NotFound(name.to_string()))?;
+        if entry
+            .ssh
+            .as_ref()
+            .is_some_and(|s| s.auth == SshAuthMode::Key)
+            || is_private_key_secret(&entry.secret)
+        {
+            return Err(OpenPassError::InvalidArgument(format!(
+                "credential '{name}' stores a private key, not a login password"
+            )));
+        }
+        let pw = validate_single_line_password(entry.secret.clone(), "password_credential")?;
+        let all_secrets = collect_all_secrets(&data);
+        Ok((pw, all_secrets))
+    }
+
+    /// Runs owner authentication (Touch ID / macOS password) with a descriptive prompt.
+    pub(crate) fn authenticate_owner(&self, reason: &str) -> Result<()> {
+        self.authenticator.authenticate(reason)
     }
 
     /// Collects all secret strings in the vault (for defense-in-depth scrubbing).
@@ -716,6 +840,23 @@ impl VaultManager {
 
     /// Saves or updates a credential. Always requires owner authentication (Touch ID / password).
     pub fn save_credential(&self, input: SaveCredentialInput) -> Result<CredentialSummary> {
+        self.save_credential_inner(input, false)
+    }
+
+    /// Saves a credential when owner authentication has already been performed for this operation
+    /// (e.g. `openpass_ssh_bootstrap`, which authenticates before touching the remote host).
+    pub(crate) fn save_credential_preauthenticated(
+        &self,
+        input: SaveCredentialInput,
+    ) -> Result<CredentialSummary> {
+        self.save_credential_inner(input, true)
+    }
+
+    fn save_credential_inner(
+        &self,
+        input: SaveCredentialInput,
+        preauthenticated: bool,
+    ) -> Result<CredentialSummary> {
         let mut input = input;
         let name = validate_credential_name(&input.name)?;
         let description = input.description.trim().to_string();
@@ -780,9 +921,26 @@ impl VaultManager {
         };
         validate_header_map(&headers)?;
 
-        let is_ssh = input.ssh.is_some() || preset_spec.as_ref().is_some_and(|p| p.id == "ssh");
-        let secret = if is_ssh {
+        let ssh = match input.ssh.take() {
+            Some(cfg) => Some(validate_ssh_config(&cfg)?),
+            None => None,
+        };
+        let is_ssh_password = ssh
+            .as_ref()
+            .is_some_and(|cfg| cfg.auth == SshAuthMode::Password);
+        let is_ssh_key = ssh.as_ref().is_some_and(|cfg| cfg.auth == SshAuthMode::Key)
+            || (ssh.is_none() && preset_spec.as_ref().is_some_and(|p| p.id == "ssh"));
+        let is_ssh = ssh.is_some() || is_ssh_key;
+        let secret = if is_ssh_key {
             normalize_ssh_private_key(&input.secret)?
+        } else if is_ssh_password {
+            if is_private_key_secret(&input.secret) {
+                return Err(OpenPassError::InvalidArgument(
+                    "SSH password auth expects a login password, not a PEM private key (use auth: 'key' for private keys)"
+                        .into(),
+                ));
+            }
+            validate_single_line_password(std::mem::take(&mut input.secret), "SSH password")?
         } else {
             normalize_general_secret(
                 std::mem::take(&mut input.secret),
@@ -791,10 +949,6 @@ impl VaultManager {
         };
         let render_targets = normalize_render_targets(input.render_targets)?;
         validate_render_policy(&render_targets, is_ssh, &secret)?;
-        let ssh = match input.ssh.take() {
-            Some(cfg) => Some(validate_ssh_config(&cfg)?),
-            None => None,
-        };
         let sudo_password = match input.sudo_password.take() {
             Some(pw) => {
                 if ssh.is_none() {
@@ -803,6 +957,17 @@ impl VaultManager {
                     ));
                 }
                 Some(validate_sudo_password(pw)?)
+            }
+            None => None,
+        };
+        let kinit_password = match input.kinit_password.take() {
+            Some(pw) => {
+                if ssh.is_none() {
+                    return Err(OpenPassError::InvalidArgument(
+                        "kinit_password requires an ssh config".into(),
+                    ));
+                }
+                Some(validate_kinit_password(pw)?)
             }
             None => None,
         };
@@ -871,6 +1036,9 @@ impl VaultManager {
         }
 
         let mut data = self.load()?;
+        if let Some(ref cfg) = ssh {
+            validate_kerberos_credential_link(cfg, &name, &data)?;
+        }
         let is_overwrite = if let Some(prev) = data.credentials.get(&name) {
             if !input.overwrite {
                 let prev_label = match prev.username.as_deref() {
@@ -886,38 +1054,50 @@ impl VaultManager {
             false
         };
 
-        // Build clear Touch ID reason showing exact name + targets so rogue edits can't hide
-        let target_desc = if let Some(ref s) = ssh {
-            if sudo_password.is_some() {
-                format!("ssh: {}@{}:{} + sudo", s.user, s.host, s.port)
+        if !preauthenticated {
+            // Build clear Touch ID reason showing exact name + targets so rogue edits can't hide
+            let target_desc = if let Some(ref s) = ssh {
+                let auth_tag = match s.auth {
+                    SshAuthMode::Key => "ssh",
+                    SshAuthMode::Password => "ssh password",
+                };
+                let mut desc = format!("{auth_tag}: {}@{}:{}", s.user, s.host, s.port);
+                if sudo_password.is_some() {
+                    desc.push_str(" + sudo");
+                }
+                if let Some(ref krb) = s.kerberos {
+                    desc.push_str(&format!(" + kerberos {}", krb.principal));
+                    if let Some(ref linked) = krb.password_credential {
+                        desc.push_str(&format!(" via '{linked}'"));
+                    }
+                }
+                desc
+            } else if !origins.is_empty() {
+                origins.join(", ")
+            } else if !allowed_clis.is_empty() {
+                format!("CLI: {}", allowed_clis.join(", "))
+            } else if let Some(ref u) = username {
+                u.clone()
+            } else if let Some(ref u) = url {
+                u.clone()
             } else {
-                format!("ssh: {}@{}:{}", s.user, s.host, s.port)
-            }
-        } else if !origins.is_empty() {
-            origins.join(", ")
-        } else if !allowed_clis.is_empty() {
-            format!("CLI: {}", allowed_clis.join(", "))
-        } else if let Some(ref u) = username {
-            u.clone()
-        } else if let Some(ref u) = url {
-            u.clone()
-        } else {
-            "password".to_string()
-        };
-        let reason = if is_overwrite {
-            format!("REPLACE existing credential '{name}' ({target_desc}) in OpenPass")
-        } else {
-            format!("save credential '{name}' ({target_desc}) to OpenPass")
-        };
-        let reason = if render_targets.is_empty() {
-            reason
-        } else {
-            format!(
-                "allow secret uploads to {} and {reason}",
-                render_targets.join(", ")
-            )
-        };
-        self.authenticator.authenticate(&reason)?;
+                "password".to_string()
+            };
+            let reason = if is_overwrite {
+                format!("REPLACE existing credential '{name}' ({target_desc}) in OpenPass")
+            } else {
+                format!("save credential '{name}' ({target_desc}) to OpenPass")
+            };
+            let reason = if render_targets.is_empty() {
+                reason
+            } else {
+                format!(
+                    "allow secret uploads to {} and {reason}",
+                    render_targets.join(", ")
+                )
+            };
+            self.authenticator.authenticate(&reason)?;
+        }
 
         let now = now_epoch();
         let created_at = data
@@ -942,31 +1122,46 @@ impl VaultManager {
             allowed_clis,
             ssh,
             sudo_password,
+            kinit_password,
             secret,
             created_at,
             updated_at: now,
         };
         let summary = CredentialSummary::from(&entry);
+        if is_overwrite {
+            // Full credential replacement behaves like delete+create for inbound Kerberos links
+            // so replacing a login password with an unrelated secret never grants it to old SSH hosts.
+            clear_inbound_kerberos_links(&mut data, &name);
+        }
         data.credentials.insert(name, entry);
         self.persist(&data)?;
         Ok(summary)
     }
 
-    /// Renames or updates non-secret metadata on an existing credential without
-    /// touching or exposing its secret. Always requires owner authentication.
+    /// Renames or updates metadata, secret, SSH/Kerberos config, or CLI allowlist on an
+    /// existing credential. Always requires owner authentication.
     pub fn update_credential(&self, input: UpdateCredentialInput) -> Result<CredentialSummary> {
         let old_name = validate_credential_name(&input.name)?;
+        if input.ssh.is_some() && input.clear_ssh {
+            return Err(OpenPassError::InvalidArgument(
+                "specify either 'ssh' or 'clear_ssh', not both".into(),
+            ));
+        }
         if input.new_name.is_none()
             && input.render_targets.is_none()
             && input.description.is_none()
             && input.username.is_none()
             && input.tags.is_none()
             && input.extra_env.is_none()
+            && input.allowed_clis.is_none()
             && input.ssh.is_none()
+            && !input.clear_ssh
+            && input.secret.is_none()
             && input.sudo_password.is_none()
+            && input.kinit_password.is_none()
         {
             return Err(OpenPassError::InvalidArgument(
-                "provide at least one field to update (new_name, description, username, tags, extra_env, render_targets, ssh, or sudo_password)"
+                "provide at least one field to update (new_name, description, username, tags, extra_env, allowed_clis, render_targets, ssh, clear_ssh, secret, sudo_password, or kinit_password)"
                     .into(),
             ));
         }
@@ -978,6 +1173,24 @@ impl VaultManager {
         let new_sudo_password = match input.sudo_password {
             Some(Some(pw)) => Some(Some(validate_sudo_password(pw)?)),
             Some(None) => Some(None),
+            None => None,
+        };
+        let new_kinit_password = match input.kinit_password {
+            Some(Some(pw)) => Some(Some(validate_kinit_password(pw)?)),
+            Some(None) => Some(None),
+            None => None,
+        };
+        let new_allowed_clis = match input.allowed_clis {
+            Some(raw) => {
+                let mut clis = Vec::new();
+                for c in &raw {
+                    let vc = validate_cli_name(c)?;
+                    if !clis.contains(&vc) {
+                        clis.push(vc);
+                    }
+                }
+                Some(clis)
+            }
             None => None,
         };
 
@@ -1049,11 +1262,76 @@ impl VaultManager {
         let Some(existing) = data.credentials.get(&old_name) else {
             return Err(OpenPassError::NotFound(old_name));
         };
-        if matches!(new_sudo_password, Some(Some(_))) && new_ssh.is_none() && existing.ssh.is_none()
-        {
+        let effective_ssh: Option<&SshConfig> = if input.clear_ssh {
+            None
+        } else {
+            new_ssh.as_ref().or(existing.ssh.as_ref())
+        };
+        if matches!(new_sudo_password, Some(Some(_))) && effective_ssh.is_none() {
             return Err(OpenPassError::InvalidArgument(
                 "sudo_password requires an ssh config on the credential".into(),
             ));
+        }
+        if matches!(new_kinit_password, Some(Some(_))) && effective_ssh.is_none() {
+            return Err(OpenPassError::InvalidArgument(
+                "kinit_password requires an ssh config on the credential".into(),
+            ));
+        }
+
+        let effective_is_ssh_password =
+            effective_ssh.is_some_and(|s| s.auth == SshAuthMode::Password);
+        let effective_is_ssh_key = effective_ssh.is_some_and(|s| s.auth == SshAuthMode::Key)
+            || (effective_ssh.is_none()
+                && !input.clear_ssh
+                && existing.preset.as_deref() == Some("ssh"));
+
+        let new_secret = match input.secret {
+            Some(raw_secret) => {
+                if raw_secret.is_empty() || raw_secret.len() > 256 * 1024 {
+                    return Err(OpenPassError::InvalidArgument(
+                        "secret must be 1 byte to 256 KiB".into(),
+                    ));
+                }
+                let validated = if effective_is_ssh_key {
+                    normalize_ssh_private_key(&raw_secret)?
+                } else if effective_is_ssh_password {
+                    if is_private_key_secret(&raw_secret) {
+                        return Err(OpenPassError::InvalidArgument(
+                            "SSH password auth expects a login password, not a PEM private key"
+                                .into(),
+                        ));
+                    }
+                    validate_single_line_password(raw_secret, "SSH password")?
+                } else {
+                    normalize_general_secret(
+                        raw_secret,
+                        existing.preset.is_some() || !existing.origins.is_empty(),
+                    )?
+                };
+                Some(validated)
+            }
+            None => None,
+        };
+        let effective_secret = new_secret.as_ref().unwrap_or(&existing.secret);
+
+        // Validate that attaching or switching SSH auth mode matches the effective secret type.
+        if let Some(ref cfg) = new_ssh {
+            match cfg.auth {
+                SshAuthMode::Key => {
+                    normalize_ssh_private_key(effective_secret)?;
+                }
+                SshAuthMode::Password => {
+                    if is_private_key_secret(effective_secret) {
+                        return Err(OpenPassError::InvalidArgument(
+                            "cannot enable SSH password auth on a credential storing a PEM private key"
+                                .into(),
+                        ));
+                    }
+                    validate_single_line_password(effective_secret.clone(), "SSH password")?;
+                }
+            }
+            let effective_name = target_name.as_deref().unwrap_or(&old_name);
+            validate_kerberos_credential_link(cfg, effective_name, &data)?;
         }
 
         let render_targets = input
@@ -1062,10 +1340,8 @@ impl VaultManager {
             .transpose()?;
         validate_render_policy(
             render_targets.as_ref().unwrap_or(&existing.render_targets),
-            new_ssh.is_some()
-                || existing.ssh.is_some()
-                || existing.preset.as_deref() == Some("ssh"),
-            &existing.secret,
+            effective_ssh.is_some() || effective_is_ssh_key,
+            effective_secret,
         )?;
         let is_rename = match target_name.as_deref() {
             Some(new_n) if new_n != old_name => {
@@ -1091,25 +1367,82 @@ impl VaultManager {
             Some(None) => " (clear sudo password)",
             None => "",
         };
+        let kinit_suffix = match &new_kinit_password {
+            Some(Some(_)) => " (+ kinit password)",
+            Some(None) => " (clear kinit password)",
+            None => "",
+        };
+        let clis_suffix = match &new_allowed_clis {
+            Some(clis) if clis.is_empty() => " (clear allowed CLIs)".to_string(),
+            Some(clis) => format!(" (+ CLIs: {})", clis.join(", ")),
+            None => String::new(),
+        };
+        let secret_prefix = if new_secret.is_some() {
+            "REPLACE secret and "
+        } else {
+            ""
+        };
+        let ssh_desc = |s: &SshConfig| {
+            let mode = match s.auth {
+                SshAuthMode::Key => "ssh",
+                SshAuthMode::Password => "ssh password",
+            };
+            let mut d = format!("{mode}: {}@{}:{}", s.user, s.host, s.port);
+            if let Some(ref krb) = s.kerberos {
+                d.push_str(&format!(" + kerberos {}", krb.principal));
+                if let Some(ref linked) = krb.password_credential {
+                    d.push_str(&format!(" via '{linked}'"));
+                }
+            }
+            d
+        };
         let reason = if is_rename {
             let new_n = target_name.as_deref().unwrap_or(&old_name);
             if let Some(ref s) = new_ssh {
                 format!(
-                    "rename credential '{old_name}' to '{new_n}' (ssh: {}@{}:{}){sudo_suffix} in OpenPass",
-                    s.user, s.host, s.port
+                    "{secret_prefix}rename credential '{old_name}' to '{new_n}' ({}){sudo_suffix}{kinit_suffix}{clis_suffix} in OpenPass",
+                    ssh_desc(s)
                 )
             } else {
-                format!("rename credential '{old_name}' to '{new_n}'{sudo_suffix} in OpenPass")
+                format!(
+                    "{secret_prefix}rename credential '{old_name}' to '{new_n}'{sudo_suffix}{kinit_suffix}{clis_suffix} in OpenPass"
+                )
             }
         } else if let Some(ref s) = new_ssh {
             format!(
-                "update SSH target ({}@{}:{}){sudo_suffix} for credential '{old_name}' in OpenPass",
-                s.user, s.host, s.port
+                "{secret_prefix}update SSH target ({}){sudo_suffix}{kinit_suffix}{clis_suffix} for credential '{old_name}' in OpenPass",
+                ssh_desc(s)
+            )
+        } else if input.clear_ssh {
+            format!(
+                "{secret_prefix}remove SSH config{clis_suffix} for credential '{old_name}' in OpenPass"
+            )
+        } else if new_secret.is_some() {
+            let label = match existing.username.as_deref() {
+                Some(u) if !u.is_empty() => format!("'{old_name}' ({u})"),
+                _ => format!("'{old_name}'"),
+            };
+            format!(
+                "REPLACE secret for credential {label}{sudo_suffix}{kinit_suffix}{clis_suffix} in OpenPass"
             )
         } else if matches!(new_sudo_password, Some(Some(_))) {
-            format!("save sudo password for SSH credential '{old_name}' in OpenPass")
+            format!(
+                "save sudo password for SSH credential '{old_name}'{kinit_suffix}{clis_suffix} in OpenPass"
+            )
         } else if matches!(new_sudo_password, Some(None)) {
-            format!("clear sudo password for SSH credential '{old_name}' in OpenPass")
+            format!(
+                "clear sudo password for SSH credential '{old_name}'{kinit_suffix}{clis_suffix} in OpenPass"
+            )
+        } else if matches!(new_kinit_password, Some(Some(_))) {
+            format!(
+                "save Kerberos password for SSH credential '{old_name}'{clis_suffix} in OpenPass"
+            )
+        } else if matches!(new_kinit_password, Some(None)) {
+            format!(
+                "clear Kerberos password for SSH credential '{old_name}'{clis_suffix} in OpenPass"
+            )
+        } else if new_allowed_clis.is_some() {
+            format!("update allowed CLIs{clis_suffix} for credential '{old_name}' in OpenPass")
         } else {
             format!("update metadata for credential '{old_name}' in OpenPass")
         };
@@ -1128,6 +1461,19 @@ impl VaultManager {
                 targets.join(", ")
             ),
             None => reason,
+        };
+        let reason = if new_secret.is_some() {
+            let linked_ssh = inbound_kerberos_link_descriptions(&data, &old_name);
+            if linked_ssh.is_empty() {
+                reason
+            } else {
+                format!(
+                    "{reason} (also updates Kerberos password for SSH: {})",
+                    linked_ssh.join(", ")
+                )
+            }
+        } else {
+            reason
         };
         self.authenticator.authenticate(&reason)?;
 
@@ -1151,30 +1497,55 @@ impl VaultManager {
         if let Some(extra) = new_extra_env {
             entry.extra_env = extra;
         }
+        if let Some(clis) = new_allowed_clis {
+            entry.allowed_clis = clis;
+        }
         if let Some(targets) = render_targets {
             entry.render_targets = targets;
         }
-        if let Some(ssh) = new_ssh {
+        if input.clear_ssh {
+            entry.ssh = None;
+            entry.sudo_password = None;
+            entry.kinit_password = None;
+        } else if let Some(ssh) = new_ssh {
             entry.ssh = Some(ssh);
+        }
+        if let Some(secret) = new_secret {
+            entry.secret = secret;
         }
         if let Some(sudo_opt) = new_sudo_password {
             entry.sudo_password = sudo_opt;
+        }
+        if let Some(kinit_opt) = new_kinit_password {
+            entry.kinit_password = kinit_opt;
         }
         entry.updated_at = now_epoch();
 
         let summary = CredentialSummary::from(&entry);
         let final_name = entry.name.clone();
-        data.credentials.insert(final_name, entry);
+        data.credentials.insert(final_name.clone(), entry);
+
+        // Keep any Kerberos `password_credential` links pointing to `old_name` intact on rename.
+        if is_rename {
+            for other in data.credentials.values_mut() {
+                if let Some(ref mut ssh) = other.ssh
+                    && let Some(ref mut krb) = ssh.kerberos
+                    && krb.password_credential.as_deref() == Some(old_name.as_str())
+                {
+                    krb.password_credential = Some(final_name.clone());
+                }
+            }
+        }
+
         self.persist(&data)?;
         Ok(summary)
     }
 
     /// Looks up a credential for local on-screen reveal ONLY after fresh Touch ID / owner auth.
-    /// When `sudo_password` is true, prepares the entry to reveal its saved SSH `sudo_password`.
     pub(crate) fn reveal_credential(
         &self,
         name: &str,
-        sudo_password: bool,
+        field: RevealField,
     ) -> Result<CredentialEntry> {
         let name = validate_credential_name(name)?;
         let data = self.load()?;
@@ -1187,21 +1558,36 @@ impl VaultManager {
             Some(u) if !u.is_empty() => format!("'{name}' ({u})"),
             _ => format!("'{name}'"),
         };
-        if sudo_password {
-            let Some(pw) = entry.sudo_password.clone() else {
-                return Err(OpenPassError::InvalidArgument(format!(
-                    "credential '{name}' has no saved sudo_password"
-                )));
-            };
-            let reason = format!("reveal sudo password for {label} on your screen");
-            self.authenticator.authenticate(&reason)?;
-            entry.secret = pw;
-            entry.name = format!("{name} (sudo password)");
-            Ok(entry)
-        } else {
-            let reason = format!("reveal password for {label} on your screen");
-            self.authenticator.authenticate(&reason)?;
-            Ok(entry)
+        match field {
+            RevealField::SudoPassword => {
+                let Some(pw) = entry.sudo_password.clone() else {
+                    return Err(OpenPassError::InvalidArgument(format!(
+                        "credential '{name}' has no saved sudo_password"
+                    )));
+                };
+                let reason = format!("reveal sudo password for {label} on your screen");
+                self.authenticator.authenticate(&reason)?;
+                entry.secret = pw;
+                entry.name = format!("{name} (sudo password)");
+                Ok(entry)
+            }
+            RevealField::KinitPassword => {
+                let Some(pw) = entry.kinit_password.clone() else {
+                    return Err(OpenPassError::InvalidArgument(format!(
+                        "credential '{name}' has no saved kinit_password"
+                    )));
+                };
+                let reason = format!("reveal Kerberos password for {label} on your screen");
+                self.authenticator.authenticate(&reason)?;
+                entry.secret = pw;
+                entry.name = format!("{name} (kinit password)");
+                Ok(entry)
+            }
+            RevealField::Secret => {
+                let reason = format!("reveal password for {label} on your screen");
+                self.authenticator.authenticate(&reason)?;
+                Ok(entry)
+            }
         }
     }
 
@@ -1215,6 +1601,9 @@ impl VaultManager {
         let reason = format!("delete credential '{name}' from OpenPass");
         self.authenticator.authenticate(&reason)?;
         data.credentials.remove(&name);
+        // Clear any inbound Kerberos links so recreating this name later can never
+        // silently send a different secret to an existing SSH host.
+        clear_inbound_kerberos_links(&mut data, &name);
         self.persist(&data)
     }
 
@@ -1279,22 +1668,136 @@ fn collect_all_secrets(data: &VaultData) -> Vec<Zeroizing<String>> {
         {
             out.push(sudo_pw.clone());
         }
+        if let Some(ref kinit_pw) = entry.kinit_password
+            && !kinit_pw.is_empty()
+        {
+            out.push(kinit_pw.clone());
+        }
     }
     out
 }
 
-pub(crate) fn validate_sudo_password(pw: Zeroizing<String>) -> Result<Zeroizing<String>> {
+pub(crate) fn validate_single_line_password(
+    pw: Zeroizing<String>,
+    field: &str,
+) -> Result<Zeroizing<String>> {
     if pw.is_empty() || pw.len() > 4096 {
-        return Err(OpenPassError::InvalidArgument(
-            "sudo_password must be 1-4096 bytes".into(),
-        ));
+        return Err(OpenPassError::InvalidArgument(format!(
+            "{field} must be 1-4096 bytes"
+        )));
     }
     if pw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
-        return Err(OpenPassError::InvalidArgument(
-            "sudo_password must be a single line with no NUL or newline characters".into(),
-        ));
+        return Err(OpenPassError::InvalidArgument(format!(
+            "{field} must be a single line with no NUL or newline characters"
+        )));
     }
     Ok(pw)
+}
+
+pub(crate) fn validate_sudo_password(pw: Zeroizing<String>) -> Result<Zeroizing<String>> {
+    validate_single_line_password(pw, "sudo_password")
+}
+
+pub(crate) fn validate_kinit_password(pw: Zeroizing<String>) -> Result<Zeroizing<String>> {
+    validate_single_line_password(pw, "kinit_password")
+}
+
+fn validate_kerberos_credential_link(
+    cfg: &SshConfig,
+    self_name: &str,
+    data: &VaultData,
+) -> Result<()> {
+    let Some(ref krb) = cfg.kerberos else {
+        return Ok(());
+    };
+    let Some(ref linked_name) = krb.password_credential else {
+        return Ok(());
+    };
+    if linked_name == self_name {
+        return Err(OpenPassError::InvalidArgument(
+            "ssh.kerberos.password_credential cannot reference the same credential (omit it when using auth: 'password' or kinit_password)".into(),
+        ));
+    }
+    let Some(linked) = data.credentials.get(linked_name) else {
+        return Err(OpenPassError::NotFound(format!(
+            "kerberos password_credential '{linked_name}'"
+        )));
+    };
+    if linked
+        .ssh
+        .as_ref()
+        .is_some_and(|s| s.auth == SshAuthMode::Key)
+        || is_private_key_secret(&linked.secret)
+    {
+        return Err(OpenPassError::InvalidArgument(format!(
+            "kerberos password_credential '{linked_name}' stores a private key, not a login password"
+        )));
+    }
+    validate_single_line_password(linked.secret.clone(), "kerberos password_credential")?;
+    Ok(())
+}
+
+fn clear_inbound_kerberos_links(data: &mut VaultData, target_name: &str) {
+    for other in data.credentials.values_mut() {
+        if let Some(ref mut ssh) = other.ssh
+            && let Some(ref mut krb) = ssh.kerberos
+            && krb.password_credential.as_deref() == Some(target_name)
+        {
+            krb.password_credential = None;
+        }
+    }
+}
+
+fn inbound_kerberos_link_descriptions(data: &VaultData, target_name: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for other in data.credentials.values() {
+        if let Some(ref ssh) = other.ssh
+            && let Some(ref krb) = ssh.kerberos
+            && krb.password_credential.as_deref() == Some(target_name)
+        {
+            targets.push(format!(
+                "{} ({}@{}:{})",
+                other.name, ssh.user, ssh.host, ssh.port
+            ));
+        }
+    }
+    targets
+}
+
+fn resolve_entry_kinit_password(
+    entry: &CredentialEntry,
+    data: &VaultData,
+) -> Result<Option<Zeroizing<String>>> {
+    if let Some(ref pw) = entry.kinit_password {
+        return Ok(Some(validate_kinit_password(pw.clone())?));
+    }
+    let Some(ref ssh) = entry.ssh else {
+        return Ok(None);
+    };
+    if let Some(ref krb) = ssh.kerberos
+        && let Some(ref linked_name) = krb.password_credential
+    {
+        let linked = data.credentials.get(linked_name).ok_or_else(|| {
+            OpenPassError::NotFound(format!(
+                "linked kerberos password_credential '{linked_name}'"
+            ))
+        })?;
+        if linked
+            .ssh
+            .as_ref()
+            .is_some_and(|s| s.auth == SshAuthMode::Key)
+            || is_private_key_secret(&linked.secret)
+        {
+            return Err(OpenPassError::InvalidArgument(format!(
+                "linked kerberos password_credential '{linked_name}' stores a private key"
+            )));
+        }
+        return Ok(Some(validate_kinit_password(linked.secret.clone())?));
+    }
+    if ssh.auth == SshAuthMode::Password && !is_private_key_secret(&entry.secret) {
+        return Ok(Some(validate_kinit_password(entry.secret.clone())?));
+    }
+    Ok(None)
 }
 
 /// Validates a non-SSH secret. Allows multiline valid JSON objects/arrays (e.g. GCP
@@ -1416,13 +1919,90 @@ pub fn validate_ssh_config(cfg: &SshConfig) -> Result<SshConfig> {
             allowed_commands.push(trimmed.to_string());
         }
     }
+    let kerberos = match cfg.kerberos.as_ref() {
+        Some(krb) => Some(validate_kerberos_config(krb)?),
+        None => None,
+    };
+    if let Some(persist) = cfg.control_persist_secs
+        && persist > 3600
+    {
+        return Err(OpenPassError::InvalidArgument(
+            "ssh control_persist_secs must be between 0 (disabled) and 3600".into(),
+        ));
+    }
     Ok(SshConfig {
         host,
         port: cfg.port,
         user,
+        auth: cfg.auth,
         known_hosts,
         host_key,
         allowed_commands,
+        kerberos,
+        control_persist_secs: cfg.control_persist_secs,
+    })
+}
+
+pub fn validate_kerberos_config(cfg: &KerberosConfig) -> Result<KerberosConfig> {
+    let principal = cfg.principal.trim();
+    if principal.is_empty()
+        || principal.len() > 256
+        || principal.starts_with('-')
+        || !principal
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '@' | '+' | '-'))
+    {
+        return Err(OpenPassError::InvalidArgument(
+            "kerberos principal must be 1-256 safe chars (e.g. 'user@REALM')".into(),
+        ));
+    }
+    let ccache = match cfg.ccache.as_deref() {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty()
+                || t.len() > 512
+                || t.starts_with('-')
+                || !t
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | ':' | '-'))
+            {
+                return Err(OpenPassError::InvalidArgument(
+                    "kerberos ccache must be a safe path without whitespace or shell characters"
+                        .into(),
+                ));
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+    let renewable = cfg.renewable.trim();
+    let renewable = if renewable.is_empty() {
+        default_kerberos_renewable()
+    } else {
+        let valid_unit = renewable.ends_with(['s', 'm', 'h', 'd']);
+        let digits = renewable
+            .get(..renewable.len().saturating_sub(1))
+            .unwrap_or("");
+        if renewable.len() > 16
+            || !valid_unit
+            || digits.is_empty()
+            || !digits.chars().all(|c| c.is_ascii_digit())
+        {
+            return Err(OpenPassError::InvalidArgument(
+                "kerberos renewable lifetime must look like '10h' or '7d'".into(),
+            ));
+        }
+        renewable.to_string()
+    };
+    let password_credential = match cfg.password_credential.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_credential_name(raw)?),
+        _ => None,
+    };
+    Ok(KerberosConfig {
+        principal: principal.to_string(),
+        ccache,
+        renewable,
+        password_credential,
     })
 }
 
@@ -1585,9 +2165,12 @@ mod tests {
                 host: host.into(),
                 user: user.into(),
                 port,
+                auth: SshAuthMode::Key,
                 known_hosts: None,
                 host_key: None,
                 allowed_commands: vec![],
+                kerberos: None,
+                control_persist_secs: None,
             }),
             ..Default::default()
         };
@@ -1674,5 +2257,70 @@ mod tests {
             .unwrap();
         vault.update_credential(allow("cf-token", vec![])).unwrap();
         assert_eq!(lookup("prod").keys().collect::<Vec<_>>(), vec!["cf-token"]);
+    }
+
+    #[test]
+    fn kerberos_resolution_is_deferred_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = VaultManager::new(
+            dir.path().to_path_buf(),
+            Box::new(FileKeyStore::new(dir.path().join("master.key"))),
+            Box::new(StaticAuthenticator { allow: true }),
+        )
+        .unwrap();
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n";
+        vault
+            .save_credential(SaveCredentialInput {
+                name: "krb-pw".into(),
+                description: "Kerberos password".into(),
+                secret: Zeroizing::new("secret_pw_123".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        vault
+            .save_credential(SaveCredentialInput {
+                name: "hpc".into(),
+                description: "HPC".into(),
+                preset: Some("ssh".into()),
+                ssh: Some(SshConfig {
+                    host: "skirit.metacentrum.cz".into(),
+                    port: 22,
+                    user: "yoncz".into(),
+                    auth: SshAuthMode::Key,
+                    known_hosts: None,
+                    host_key: Some("skirit.metacentrum.cz ssh-ed25519 AAAA".into()),
+                    allowed_commands: vec![],
+                    kerberos: Some(KerberosConfig {
+                        principal: "yoncz@META".into(),
+                        ccache: None,
+                        renewable: "7d".into(),
+                        password_credential: Some("krb-pw".into()),
+                    }),
+                    control_persist_secs: None,
+                }),
+                secret: Zeroizing::new(key.into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Simulate a legacy/corrupted vault with a dangling kerberos password_credential link
+        let mut data = vault.load().unwrap();
+        data.credentials
+            .get_mut("hpc")
+            .unwrap()
+            .ssh
+            .as_mut()
+            .unwrap()
+            .kerberos
+            .as_mut()
+            .unwrap()
+            .password_credential = Some("ghost-missing-cred".into());
+        vault.persist(&data).unwrap();
+
+        assert!(vault.get_ssh_execution_context("hpc", false).is_ok());
+        assert!(matches!(
+            vault.get_ssh_execution_context("hpc", true),
+            Err(OpenPassError::NotFound(_))
+        ));
     }
 }

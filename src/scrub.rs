@@ -16,6 +16,117 @@ pub(crate) fn scrub_with_exact(
     exact: &[&str],
     max_bytes: usize,
 ) -> String {
+    let needles = build_scrub_needles(secrets, exact);
+    let scrubbed = scrub_bytes(input, &needles, max_bytes);
+    String::from_utf8_lossy(&scrubbed).into_owned()
+}
+
+/// Scrubs the safe streaming prefix of `buf` in a single left-to-right pass, returning
+/// `(scrubbed_chunk, consumed_raw_bytes)`.
+///
+/// - Normal text with no trailing needle prefix flushes immediately (`consumed == buf.len()`).
+/// - Trailing proper prefixes of any needle (including multiline secrets with a `>= 16`-byte
+///   first line followed by short lines) are left untouched in `buf[consumed..]`.
+/// - Repeating overlapping matches (e.g. secret `"aaaa"` on `"aaaaaaaa..."`) are redacted
+///   progressively in linear time without stalling the stream or growing `buf` unboundedly.
+pub(crate) fn scrub_streaming_prefix(
+    buf: &[u8],
+    needles: &[Vec<u8>],
+    max_bytes: usize,
+) -> (Vec<u8>, usize) {
+    let hold_back = longest_needle_prefix_suffix(buf, needles);
+    let safe_end = trim_incomplete_utf8_tail(&buf[..buf.len().saturating_sub(hold_back)]);
+    if safe_end == 0 {
+        return (Vec::new(), 0);
+    }
+    if needles.is_empty() {
+        let take = safe_end.min(max_bytes);
+        return (buf[..take].to_vec(), take);
+    }
+
+    let mut out = Vec::with_capacity(safe_end.min(max_bytes));
+    let mut i = 0usize;
+    while i < safe_end {
+        let mut matched_len = None;
+        for needle in needles {
+            if i + needle.len() <= buf.len() && &buf[i..i + needle.len()] == needle.as_slice() {
+                matched_len = Some(needle.len());
+                break;
+            }
+        }
+        if let Some(len) = matched_len {
+            if i + len > safe_end {
+                // Match extends into the retained suffix zone; stop here so the suffix
+                // remains intact and can match a longer needle on the next read.
+                break;
+            }
+            let remaining = max_bytes.saturating_sub(out.len());
+            if remaining == 0 {
+                break;
+            }
+            let r = REDACTED.as_bytes();
+            out.extend_from_slice(&r[..r.len().min(remaining)]);
+            i += len;
+        } else {
+            if out.len() >= max_bytes {
+                break;
+            }
+            out.push(buf[i]);
+            i += 1;
+        }
+    }
+    (out, i)
+}
+
+/// Returns the prefix length of `bytes` excluding any incomplete trailing UTF-8 sequence
+/// (at most 3 bytes) so streaming flushes do not split multi-byte UTF-8 characters.
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    for back in 1..=3.min(len) {
+        let b = bytes[len - back];
+        if b & 0x80 == 0 {
+            return len;
+        }
+        if b & 0xC0 != 0x80 {
+            let expected = if b & 0xE0 == 0xC0 {
+                2
+            } else if b & 0xF0 == 0xE0 {
+                3
+            } else if b & 0xF8 == 0xF0 {
+                4
+            } else {
+                return len;
+            };
+            return if back < expected { len - back } else { len };
+        }
+    }
+    len
+}
+
+/// Returns the longest suffix length of `buf` that is a proper prefix of any needle
+/// in `needles`. Used by streaming scrubbers so normal chunks flush with zero delay while
+/// partial single-line, multiline, or encoded secrets are always held back until completed.
+fn longest_needle_prefix_suffix(buf: &[u8], needles: &[Vec<u8>]) -> usize {
+    let mut best = 0usize;
+    for needle in needles {
+        if needle.len() <= best + 1 || buf.is_empty() {
+            continue;
+        }
+        let max_k = (needle.len() - 1).min(buf.len());
+        let search_start = buf.len() - max_k;
+        let search_end = buf.len() - best;
+        let first = needle[0];
+        for pos in search_start..search_end {
+            if buf[pos] == first && needle.starts_with(&buf[pos..]) {
+                best = buf.len() - pos;
+                break;
+            }
+        }
+    }
+    best
+}
+
+pub(crate) fn build_scrub_needles(secrets: &[&str], exact: &[&str]) -> Vec<Vec<u8>> {
     let mut needles: Vec<Vec<u8>> = exact
         .iter()
         .filter(|s| !s.is_empty())
@@ -42,9 +153,7 @@ pub(crate) fn scrub_with_exact(
     // Longest first so full headers ("Bearer <secret>") are replaced before bare "<secret>"
     needles.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
     needles.dedup();
-
-    let scrubbed = scrub_bytes(input, &needles, max_bytes);
-    String::from_utf8_lossy(&scrubbed).into_owned()
+    needles
 }
 
 fn push_secret_variants(secret: &str, needles: &mut Vec<Vec<u8>>) {
@@ -89,7 +198,7 @@ fn is_pem_boundary(line: &str) -> bool {
     line.starts_with("-----BEGIN ") || line.starts_with("-----END ")
 }
 
-fn scrub_bytes(input: &[u8], needles: &[Vec<u8>], max_bytes: usize) -> Vec<u8> {
+pub(crate) fn scrub_bytes(input: &[u8], needles: &[Vec<u8>], max_bytes: usize) -> Vec<u8> {
     if needles.is_empty() {
         return input[..input.len().min(max_bytes)].to_vec();
     }
@@ -213,5 +322,22 @@ QyNTUxOQAAACDummyKeyBodyLineThatIsLongEnough1234567890abcdef
         let out = scrub_text(format!("dump:\n{SSH_KEY}").as_bytes(), &[SSH_KEY], 8192);
         assert!(!out.contains("b3BlbnNzaC1rZXktdjEAAAAA"));
         assert_eq!(out, "dump:\n[REDACTED]");
+    }
+
+    #[test]
+    fn streaming_scrub_handles_repeating_overlapping_matches_without_stalling() {
+        let needles = build_scrub_needles(&["aaaa"], &[]);
+        let input = vec![b'a'; 100];
+        let (out, consumed) = scrub_streaming_prefix(&input, &needles, 4096);
+        // Must consume almost the entire buffer in one linear pass (leaving only a tiny < 2*4 tail)
+        assert!(
+            consumed >= 92,
+            "streaming scrub stalled on repeating matches: consumed={consumed}"
+        );
+        let retained = input.len() - consumed;
+        assert!(retained <= 7, "retained tail too large: {retained}");
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(!out_str.contains("aaaa"));
+        assert!(out_str.contains("[REDACTED]"));
     }
 }

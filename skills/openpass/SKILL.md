@@ -1,6 +1,6 @@
 ---
 name: openpass
-description: Use the OpenPass MCP server whenever a task needs external service credentials or API keys (Cloudflare, Supabase, GitHub, Vercel, Stripe, Fly, Figma, Pixabay, Unsplash, Hetzner, Slack, Discord, Postmark, Sentry, OpenAI, Anthropic, Linear, Resend, any custom HTTPS API or CLI), an SSH private key for a VPS or server (commands, sudo, and file upload/download with secret templating), when the user asks to save, store, or use a token or password, when the user asks to rename a credential or edit its metadata, or when the user asks to find or see one of their own passwords. Covers openpass_list, openpass_presets, openpass_http, openpass_run, openpass_ssh, openpass_ssh_upload, openpass_ssh_download, openpass_save_from_file, openpass_update, openpass_reveal, and the request_secret save-vs-use-once flow.
+description: Use the OpenPass MCP server whenever a task needs external service credentials or API keys (Cloudflare, Supabase, GitHub, Vercel, Stripe, Fly, Figma, Pixabay, Unsplash, Hetzner, Slack, Discord, Postmark, Sentry, OpenAI, Anthropic, Linear, Resend, any custom HTTPS API or CLI), a local loopback HTTP auth proxy for Python/Node scripts, SSH access (key or password login, Kerberos kinit auto-refresh for HPC clusters, sudo, single-file upload/download with secret templating, whole-directory tar sync, or one-shot SSH key bootstrap), when the user asks to save, store, rotate, or use a token or password, when the user asks to rename a credential or edit its metadata, or when the user asks to find or see one of their own passwords. Covers openpass_list, openpass_presets, openpass_http, openpass_proxy_start, openpass_proxy_stop, openpass_run, openpass_ssh, openpass_ssh_upload, openpass_ssh_download, openpass_ssh_sync, openpass_ssh_bootstrap, openpass_save_from_file, openpass_update, openpass_reveal, and the request_secret save-vs-use-once flow.
 ---
 
 # OpenPass
@@ -53,6 +53,22 @@ openpass_http({
 - `body`: UTF-8 request body.
 - Auth is added from the stored header template. Redirects are refused.
 
+### Local loopback HTTP auth proxy (for Python/Node eval or distillation scripts)
+
+When a local script or SDK (such as an OpenAI/Anthropic client or evaluation harness) needs to call an API credential directly without reading plaintext keys from disk:
+
+```
+openpass_proxy_start({
+  "credential": "einfra-llm",
+  "idle_timeout_secs": 1800
+})
+```
+
+- Binds strictly to `127.0.0.1` and returns `{ proxy_id, base_url, token, origin, idle_timeout_secs }`.
+- Pass `base_url` and the throwaway `token` to the local script (e.g. `OPENAI_BASE_URL=<base_url>/v1 OPENAI_API_KEY=<token> python3 script.py`).
+- OpenPass verifies the throwaway token, injects the real credential headers/query params only to the allowed HTTPS origin, refuses redirects, and scrubs all responses.
+- Call `openpass_proxy_stop({"proxy_id": "..."})` when finished (or let `idle_timeout_secs` stop it automatically).
+
 ### Allowlisted CLI
 
 ```
@@ -74,7 +90,7 @@ openpass_run({
 
 A login password has no origins and no allowed CLIs, so all three calls fail for it. Use `openpass_reveal` instead.
 
-### SSH commands
+### SSH commands (key or password auth, Kerberos auto-refresh, sudo, ControlMaster)
 
 ```
 openpass_ssh({
@@ -95,20 +111,59 @@ openpass_ssh({
 })
 ```
 
-- The credential needs an `ssh` config: `host`, `user`, and optional `port`, `known_hosts`, `host_key`, and `allowed_commands`.
+- The credential needs an `ssh` config: `host`, `user`, and optional `port`, `auth` (`"key"` default, or `"password"` via `SSH_ASKPASS`), `known_hosts`, `host_key`, `allowed_commands`, `kerberos`, and `control_persist_secs` (default `300`, `0` disables ControlMaster reuse).
+- **Password SSH:** You can promote an existing saved login password (such as `einfra cz`) into a host-pinned SSH password credential via `openpass_update({"name": "einfra cz", "ssh": {"host": "skirit.metacentrum.cz", "user": "yoncz", "auth": "password"}})` (Touch ID approves the exact host once). Or better yet, use `openpass_ssh_bootstrap` below to mint a vault-managed ed25519 key automatically.
+- **Kerberos (`kinit`) auto-refresh for HPC clusters:** Set `ssh.kerberos`: `{"principal": "yoncz@META", "password_credential": "einfra cz", "renewable": "7d"}` (or store a dedicated `kinit_password_file` on the SSH entry). Every `openpass_ssh` call (and `openpass ssh` CLI call in background monitor scripts) exports `KRB5CCNAME`, checks `klist -s`, tries `kinit -R`, and transparently re-runs `kinit -f -r <renewable> <principal>` using the vault password if expired — so PBS `qsub`/`qstat` jobs stay authenticated indefinitely. Pass `"kerberos": false` to skip refresh for a single call.
 - `command` is one remote shell command. When `allowed_commands` is set, the command must equal an entry or start with an entry followed by a space or tab.
 - Set `"sudo": true` when `has_sudo_password: true` is shown in `openpass_list` (runs unattended with no Touch ID prompt). OpenPass pipes the saved sudo password directly to `sudo -S` and closes stdin before the command runs, and scrubs it from all output.
 - If `has_sudo_password` is `false` and the task needs remote `sudo`, offer the user the same save-vs-use-once choice:
   - **Save to the SSH credential:** collect the sudo password via `request_secret(delivery: "file")`, then call `openpass_update({"name": "<ssh cred>", "sudo_password_file": files.secret})`.
   - **Use once:** collect via `request_secret(delivery: "file")`, then pass `"one_time_sudo_file": files.secret` to `openpass_ssh` (implies `sudo: true` and deletes the file immediately).
 - `timeout_secs` is 1 to 300 and defaults to 30.
-- OpenPass writes the key to a private temp file, runs the command, then wipes and deletes it. Host key checking is strict.
+- OpenPass writes private keys to a private temp file (or serves passwords over a private Unix socket for `SSH_ASKPASS`), runs the command, then wipes and deletes everything. Host key checking is strict.
 - On `host_key_mismatch`, stop and ask the user to verify the host key and add it to `~/.ssh/known_hosts`, or save `ssh.host_key` on the credential. Never suggest `StrictHostKeyChecking=no`.
-- `ssh`, `scp`, and `rsync` are blocked in `openpass_run`. Use `openpass_ssh`, `openpass_ssh_upload`, and `openpass_ssh_download` for remote work.
+- `ssh`, `scp`, and `rsync` are blocked in `openpass_run`. Use `openpass_ssh`, `openpass_ssh_upload`, `openpass_ssh_download`, `openpass_ssh_sync`, and `openpass_ssh_bootstrap` for remote work.
 
-### SSH file upload & download (with `.env` secret templating)
+### One-shot SSH key bootstrap
 
-File transfers require an SSH credential with empty `allowed_commands`. Check `openpass_list` for an unrestricted credential on the intended host. Both tools support `sudo: true` and files up to 20 MiB.
+When you have a saved login password (like `einfra cz`) or a one-time password and want clean key-based SSH access without generating keys in `~/.ssh/` or asking the user to paste `authorized_keys`:
+
+```
+openpass_ssh_bootstrap({
+  "name": "metacentrum-skirit",
+  "description": "MetaCentrum skirit frontend (ed25519 key + Kerberos)",
+  "host": "skirit.metacentrum.cz",
+  "user": "yoncz",
+  "password_credential": "einfra cz",
+  "kerberos": {
+    "principal": "yoncz@META",
+    "password_credential": "einfra cz"
+  }
+})
+```
+
+- OpenPass scans the host key (if not provided), shows the target + SHA256 fingerprint in one Touch ID prompt, generates a fresh ed25519 keypair inside the vault, installs its public key into `~/.ssh/authorized_keys` over password SSH, pins `host_key`, and saves the new key-based SSH credential. No private key is ever left on disk.
+
+### SSH file upload, download, & directory sync
+
+File and directory transfers require an SSH credential with empty `allowed_commands`. Check `openpass_list` for an unrestricted credential on the intended host. All three tools support `sudo: true`.
+
+For whole directories (e.g. syncing a repo folder up to a cluster or pulling back run directories):
+
+```
+openpass_ssh_sync({
+  "credential": "metacentrum-skirit",
+  "direction": "upload",
+  "local_dir": "/Users/me/project/track_d",
+  "remote_dir": "~/runs/track_d",
+  "excludes": [".git", "__pycache__", "*.sif"]
+})
+```
+
+- Streams a gzipped tar archive over OpenPass's SSH transport (default 50 MiB limit, max 100 MiB).
+- Downloads strictly reject absolute paths, `..` traversal, device nodes, and escaping symlinks before extracting.
+
+For single files (up to 20 MiB) with optional `.env` secret templating:
 
 API, CLI, and env-var credentials (anything with a preset, origin, CLI, query param, or env var) are automatically eligible for `{{cred:Name}}` rendering to any saved SSH server. Personal reveal-only login passwords are excluded by default, and SSH/PEM private keys can never be rendered. To opt a plain secret in, pass `render_targets: ["*"]` (any saved SSH server) or exact `user@host:port` destinations via `openpass_save_from_file` / `openpass_update` (Touch ID approves once). Pass `render_targets: ["none"]` to explicitly block rendering. Leading `~/` in `remote_path` expands to the remote user's home directory.
 
@@ -310,9 +365,9 @@ openpass_run({
 
 One-time mode needs an `origin` or a preset that supplies one, and an `env_var` or a preset that supplies one. A one-time secret is consumed by the first call, so request a fresh one for each use.
 
-## 5. Rename or edit metadata
+## 5. Rename, edit metadata, or rotate a password
 
-`openpass_update` renames an entry or edits its non-secret metadata without re-entering or exposing the secret. It asks for Touch ID.
+`openpass_update` renames an entry, edits metadata/SSH/Kerberos/CLIs, OR rotates just the password/secret via `secret_file` without re-entering metadata. It asks for Touch ID.
 
 ```
 openpass_update({
@@ -325,13 +380,17 @@ openpass_update({
 })
 ```
 
-- `name` is the current exact name. Pass at least one of `new_name`, `description`, `username`, `tags`, `extra_env`, `render_targets`, `ssh`, `sudo_password_file`, or `clear_sudo_password`.
-- `new_name` renames the entry and keeps its secret. It fails with `already_exists` rather than overwrite another entry.
-- `description`, `username`, `tags`, and `extra_env` replace the stored values. An empty `username` clears it. Empty `tags` fall back to `global`.
-- `ssh` replaces the stored SSH config (host and user required). The private key is untouched.
-- `sudo_password_file` sets or replaces the remote `sudo` password on an SSH credential without re-entering the private key; `clear_sudo_password: true` removes it.
-- The primary secret, origins, headers, env var, and allowed CLIs are not editable here. To change those or the primary secret itself, save the credential again with `openpass_save_from_file`.
-- Use this to fix a typo in a name or update an email, description, or project tag. No secret file and no re-entry.
+To update ONLY the password on an existing entry (e.g. when the user says "change my einfra password in OpenPass"):
+1. Confirm Yes/No naming the exact entry (and username if present).
+2. Request ONLY the new password via a single-field `request_secret(delivery: "file", fields: [{"name": "secret", "label": "New password", "secret": true}])`.
+3. Call `openpass_update({"name": "einfra cz", "secret_file": files.secret})`. All existing metadata (`description`, `username`, `tags`, `ssh`, `origins`, `allowed_clis`) stays intact.
+
+- `name` is the current exact name. Pass at least one of `new_name`, `description`, `username`, `tags`, `extra_env`, `allowed_clis`, `render_targets`, `ssh`, `clear_ssh`, `secret_file`, `sudo_password_file`, `clear_sudo_password`, `kinit_password_file`, or `clear_kinit_password`.
+- `new_name` renames the entry and keeps its secret (and automatically updates any Kerberos `password_credential` links pointing to it). It fails with `already_exists` rather than overwrite another entry.
+- `description`, `username`, `tags`, `extra_env`, and `allowed_clis` replace the stored values. An empty `username` clears it. Empty `tags` fall back to `global`.
+- `ssh` replaces the stored SSH config (host and user required; supports `auth: "password"` on an existing login password entry and `kerberos` auto-refresh). Pass `clear_ssh: true` to detach SSH.
+- `sudo_password_file` / `kinit_password_file` set or replace companion SSH passwords without re-entering the primary secret; `clear_sudo_password: true` / `clear_kinit_password: true` remove them.
+- Origins and auth headers are not editable here; to change those, save the credential again with `openpass_save_from_file`.
 
 ## 6. Deleting
 

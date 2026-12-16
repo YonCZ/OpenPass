@@ -61,6 +61,7 @@ fn vault_encrypts_at_rest_rotates_backups_and_detects_tampering() {
             allowed_clis: None,
             ssh: None,
             sudo_password: None,
+            kinit_password: None,
             secret: Zeroizing::new(secret_val.into()),
             overwrite: false,
         })
@@ -98,6 +99,7 @@ fn vault_encrypts_at_rest_rotates_backups_and_detects_tampering() {
             allowed_clis: None,
             ssh: None,
             sudo_password: None,
+            kinit_password: None,
             secret: Zeroizing::new("sbp_secret_key_xyz".into()),
             overwrite: false,
         })
@@ -140,6 +142,7 @@ fn portable_backup_roundtrip_and_wrong_passphrase_rejected() {
             allowed_clis: None,
             ssh: None,
             sudo_password: None,
+            kinit_password: None,
             secret: Zeroizing::new("ghp_1234567890abcdef".into()),
             overwrite: false,
         })
@@ -189,6 +192,7 @@ fn owner_auth_gates_mutations_but_not_reads() {
             allowed_clis: None,
             ssh: None,
             sudo_password: None,
+            kinit_password: None,
             secret: Zeroizing::new("cf_secret_value".into()),
             overwrite: false,
         })
@@ -217,6 +221,7 @@ fn owner_auth_gates_mutations_but_not_reads() {
                 allowed_clis: None,
                 ssh: None,
                 sudo_password: None,
+                kinit_password: None,
                 secret: Zeroizing::new("tok_1234".into()),
                 overwrite: false,
             })
@@ -258,6 +263,7 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
             allowed_clis: None,
             ssh: None,
             sudo_password_file: None,
+            kinit_password_file: None,
             overwrite: false,
         })
         .expect("save from files");
@@ -292,6 +298,7 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
         allowed_clis: None,
         ssh: None,
         sudo_password_file: None,
+        kinit_password_file: None,
         overwrite: false,
     });
     assert!(err.is_err());
@@ -324,6 +331,7 @@ fn save_from_files_cleans_up_on_success_failure_and_unsafe_mode() {
         allowed_clis: None,
         ssh: None,
         sudo_password_file: None,
+        kinit_password_file: None,
         overwrite: false,
     });
     assert!(err3.is_err());
@@ -561,6 +569,7 @@ fn unix_socket_daemon_roundtrip_and_cli_runner_works() {
             allowed_clis: Some(vec!["uname".into()]),
             ssh: None,
             sudo_password_file: None,
+            kinit_password_file: None,
             overwrite: false,
         })))
         .unwrap();
@@ -596,6 +605,7 @@ fn unix_socket_daemon_roundtrip_and_cli_runner_works() {
             command: "uptime".into(),
             sudo: false,
             one_time_sudo_file: None,
+            kerberos: None,
             timeout_secs: Some(5),
         }))
         .unwrap();
@@ -1283,11 +1293,15 @@ fn ssh_save_input(name: &str, secret: &str, allowed_commands: Vec<String>) -> Sa
             host: "185.32.162.110".into(),
             port: 2222,
             user: "deploy".into(),
+            auth: openpass::vault::SshAuthMode::Key,
             known_hosts: None,
             host_key: None,
             allowed_commands,
+            kerberos: None,
+            control_persist_secs: None,
         }),
         sudo_password: None,
+        kinit_password: None,
         secret: Zeroizing::new(secret.to_string()),
         overwrite: false,
     }
@@ -2064,6 +2078,7 @@ fn multiline_json_secret_saves_intact_and_scrubs_lines() {
             allowed_clis: None,
             ssh: None,
             sudo_password: None,
+            kinit_password: None,
             secret: Zeroizing::new(gcp_json.replace('\n', "\r\n")),
             overwrite: false,
         })
@@ -2307,6 +2322,7 @@ fn ssh_upload_and_download_support_sudo_and_secret_rendering() {
             allowed_clis: None,
             ssh: None,
             sudo_password: None,
+            kinit_password: None,
             secret: Zeroizing::new("GOCSPX-super-secret-oauth-9999".into()),
             overwrite: false,
         })
@@ -2905,4 +2921,2669 @@ fn ssh_tilde_paths_extra_env_conflicts_and_sudo_password_reveal() {
         json!({ "name": "c-one", "field": "sudo_password" }),
     );
     assert_eq!(no_sudo["result"]["isError"], true);
+}
+
+#[test]
+fn update_rotates_secret_updates_clis_and_propagates_kerberos_links() {
+    let tmp = TempDir::new().unwrap();
+    let files_dir = TempDir::new().unwrap();
+    let reasons = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    struct CaptureAuth {
+        reasons: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl openpass::auth::OwnerAuthenticator for CaptureAuth {
+        fn authenticate(&self, reason: &str) -> openpass::error::Result<()> {
+            self.reasons.lock().unwrap().push(reason.to_string());
+            Ok(())
+        }
+    }
+
+    let make_cap_vault = || {
+        VaultManager::new(
+            tmp.path().to_path_buf(),
+            Box::new(FileKeyStore::new(tmp.path().join("test-master.key"))),
+            Box::new(CaptureAuth {
+                reasons: Arc::clone(&reasons),
+            }),
+        )
+        .unwrap()
+    };
+
+    let mut mcp = McpServer::new(Broker::with_revealer(
+        make_cap_vault(),
+        Box::new(NoopRevealer),
+    ));
+
+    // Save plain login credential `einfra cz`
+    let f1 = write_secret_file(files_dir.path(), "pw1", "old_einfra_pw_111\n", 0o600);
+    let saved = mcp_call(
+        &mut mcp,
+        1,
+        "openpass_save_from_file",
+        json!({
+            "name": "einfra cz",
+            "description": "e-INFRA CZ and MetaCentrum login",
+            "username": "yoncz",
+            "tags": ["global", "hpc"],
+            "secret_file": f1.to_string_lossy()
+        }),
+    );
+    assert_eq!(saved["result"]["isError"], false);
+
+    // 1. One-field password rotation via openpass_update keeps all metadata untouched
+    let f2 = write_secret_file(files_dir.path(), "pw2", "new_einfra_pw_222\n", 0o600);
+    let rotated = mcp_call(
+        &mut mcp,
+        2,
+        "openpass_update",
+        json!({
+            "name": "einfra cz",
+            "secret_file": f2.to_string_lossy()
+        }),
+    );
+    assert_eq!(rotated["result"]["isError"], false);
+    assert!(!f2.exists(), "secret_file must be deleted after update");
+    assert!(!rotated.to_string().contains("new_einfra_pw_222"));
+    assert_eq!(
+        rotated["result"]["structuredContent"]["credential"]["description"],
+        "e-INFRA CZ and MetaCentrum login"
+    );
+    assert_eq!(
+        rotated["result"]["structuredContent"]["credential"]["username"],
+        "yoncz"
+    );
+    assert_eq!(
+        rotated["result"]["structuredContent"]["credential"]["tags"],
+        json!(["global", "hpc"])
+    );
+    let last_reason = reasons.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        last_reason.contains("REPLACE secret") && last_reason.contains("einfra cz"),
+        "expected REPLACE secret in Touch ID prompt, got: {last_reason}"
+    );
+    let loaded = make_cap_vault().load().unwrap();
+    assert_eq!(
+        loaded.credentials["einfra cz"].secret.as_str(),
+        "new_einfra_pw_222"
+    );
+
+    // 2. Promote `einfra cz` to SSH password auth with one update call (no password re-entry)
+    let promoted = mcp_call(
+        &mut mcp,
+        3,
+        "openpass_update",
+        json!({
+            "name": "einfra cz",
+            "ssh": {
+                "host": "skirit.metacentrum.cz",
+                "user": "yoncz",
+                "auth": "password"
+            }
+        }),
+    );
+    assert_eq!(promoted["result"]["isError"], false);
+    assert_eq!(
+        promoted["result"]["structuredContent"]["credential"]["ssh"]["auth"],
+        "password"
+    );
+
+    // Reject switching a login password entry to key auth (secret isn't a PEM key)
+    let bad_key_switch = mcp_call(
+        &mut mcp,
+        4,
+        "openpass_update",
+        json!({
+            "name": "einfra cz",
+            "ssh": {
+                "host": "skirit.metacentrum.cz",
+                "user": "yoncz",
+                "auth": "key"
+            }
+        }),
+    );
+    assert_eq!(bad_key_switch["result"]["isError"], true);
+
+    // 3. Save a key-based SSH credential linked via kerberos.password_credential to `einfra cz`
+    let kf = write_secret_file(files_dir.path(), "sshkey", TEST_SSH_KEY, 0o600);
+    let meta_saved = mcp_call(
+        &mut mcp,
+        5,
+        "openpass_save_from_file",
+        json!({
+            "name": "meta-skirit",
+            "description": "MetaCentrum skirit key + Kerberos",
+            "preset": "ssh",
+            "secret_file": kf.to_string_lossy(),
+            "ssh": {
+                "host": "skirit.metacentrum.cz",
+                "user": "yoncz",
+                "auth": "key",
+                "kerberos": {
+                    "principal": "yoncz@META",
+                    "renewable": "7d",
+                    "password_credential": "einfra cz"
+                }
+            }
+        }),
+    );
+    assert_eq!(meta_saved["result"]["isError"], false);
+
+    // Renaming `einfra cz` -> `e-INFRA CZ` updates the Kerberos link automatically!
+    let renamed = mcp_call(
+        &mut mcp,
+        6,
+        "openpass_update",
+        json!({ "name": "einfra cz", "new_name": "e-INFRA CZ", "allowed_clis": ["uname"] }),
+    );
+    assert_eq!(renamed["result"]["isError"], false);
+    assert_eq!(
+        renamed["result"]["structuredContent"]["credential"]["allowed_clis"],
+        json!(["uname"])
+    );
+    let refreshed = make_cap_vault().load().unwrap();
+    assert_eq!(
+        refreshed.credentials["meta-skirit"]
+            .ssh
+            .as_ref()
+            .unwrap()
+            .kerberos
+            .as_ref()
+            .unwrap()
+            .password_credential
+            .as_deref(),
+        Some("e-INFRA CZ")
+    );
+}
+
+#[test]
+fn ssh_password_auth_uses_askpass_socket_without_secret_on_disk_or_env() {
+    use openpass::ssh::{SshRuntimeOptions, execute_credential_ssh_with_options};
+    use openpass::vault::SshAuthMode;
+
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+    let pw = "einfra_ultra_secret_pw_4242!";
+
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "einfra-pw".into(),
+            description: "MetaCentrum password SSH".into(),
+            ssh: Some(SshConfig {
+                host: "skirit.metacentrum.cz".into(),
+                port: 22,
+                user: "yoncz".into(),
+                auth: SshAuthMode::Password,
+                known_hosts: None,
+                host_key: Some(
+                    "skirit.metacentrum.cz ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+                ),
+                allowed_commands: vec![],
+                kerberos: None,
+                control_persist_secs: Some(0),
+            }),
+            secret: Zeroizing::new(pw.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let entry = vault.load().unwrap().credentials["einfra-pw"].clone();
+    let out_dir = tmp.path().join("askpass-out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Mock ssh script verifies env/wrapper contain NO secret, invokes $SSH_ASKPASS (real `openpass __askpass`),
+    // and writes what askpass returned so we can assert the Unix socket transport worked end-to-end.
+    let script = format!(
+        r#"OUT="{}"
+for a in "$@"; do printf '%s\n' "$a" >> "$OUT/args"; done
+env > "$OUT/env"
+cp "$SSH_ASKPASS" "$OUT/wrapper_copy"
+printf '%s' "$SSH_ASKPASS" > "$OUT/wrapper_path"
+printf '%s' "$OPENPASS_ASKPASS_SOCK" > "$OUT/sock_path"
+ASKED=$("$SSH_ASKPASS" "yoncz@skirit's password: ")
+printf '%s' "$ASKED" > "$OUT/asked_pw"
+printf 'leaked in stdout: %s\n' "$ASKED"
+"#,
+        out_dir.display()
+    );
+    let mock_ssh = write_script(tmp.path(), "mock-ssh-pw.sh", &script);
+    let openpass_bin = Path::new(env!("CARGO_BIN_EXE_openpass"));
+
+    let out = execute_credential_ssh_with_options(
+        mock_ssh.to_str().unwrap(),
+        &entry,
+        &SshExecInput {
+            command: "hostname".into(),
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        SshRuntimeOptions {
+            kinit_password: None,
+            kerberos: Some(false),
+            control_dir: None,
+            askpass_bin: Some(openpass_bin),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(out.exit_code, 0);
+    assert!(!out.stdout.contains(pw) && out.stdout.contains("[REDACTED]"));
+    assert_eq!(fs::read_to_string(out_dir.join("asked_pw")).unwrap(), pw);
+
+    // Password must NEVER appear in env or wrapper script on disk
+    assert!(
+        !fs::read_to_string(out_dir.join("env"))
+            .unwrap()
+            .contains(pw)
+    );
+    assert!(
+        !fs::read_to_string(out_dir.join("wrapper_copy"))
+            .unwrap()
+            .contains(pw)
+    );
+    let args_raw = fs::read_to_string(out_dir.join("args")).unwrap();
+    assert!(args_raw.contains("BatchMode=no"));
+    assert!(args_raw.contains("StrictHostKeyChecking=yes"));
+    assert!(args_raw.contains("PreferredAuthentications=password,keyboard-interactive"));
+
+    // Askpass socket and wrapper must be cleaned up immediately after command exits
+    let wrapper_path = fs::read_to_string(out_dir.join("wrapper_path")).unwrap();
+    let sock_path = fs::read_to_string(out_dir.join("sock_path")).unwrap();
+    assert!(!Path::new(&wrapper_path).exists());
+    assert!(!Path::new(&sock_path).exists());
+}
+
+#[test]
+fn ssh_kerberos_auto_refresh_control_master_and_linked_credential() {
+    use openpass::ssh::{SshRuntimeOptions, execute_credential_ssh_with_options};
+    use openpass::vault::{KerberosConfig, SshAuthMode};
+
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+    let krb_pw = "meta_kerberos_secret_7788!";
+
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "einfra cz".into(),
+            description: "e-INFRA login".into(),
+            username: Some("yoncz".into()),
+            secret: Zeroizing::new(krb_pw.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "meta-skirit".into(),
+            description: "MetaCentrum SSH key + Kerberos".into(),
+            preset: Some("ssh".into()),
+            ssh: Some(SshConfig {
+                host: "skirit.metacentrum.cz".into(),
+                port: 22,
+                user: "yoncz".into(),
+                auth: SshAuthMode::Key,
+                known_hosts: None,
+                host_key: Some(
+                    "skirit.metacentrum.cz ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+                ),
+                allowed_commands: vec![],
+                kerberos: Some(KerberosConfig {
+                    principal: "yoncz@META".into(),
+                    ccache: None,
+                    renewable: "7d".into(),
+                    password_credential: Some("einfra cz".into()),
+                }),
+                control_persist_secs: Some(180),
+            }),
+            secret: Zeroizing::new(TEST_SSH_KEY.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let entry = vault.load().unwrap().credentials["meta-skirit"].clone();
+    let linked_pw = vault.load().unwrap().credentials["einfra cz"]
+        .secret
+        .clone();
+
+    let fake_bin = tmp.path().join("fake-krb-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let state_dir = tmp.path().join("krb-state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Mock `klist`: succeeds only if `$STATE/valid` exists and prints the cached principal when not `-s`
+    write_script(
+        &fake_bin,
+        "klist",
+        &format!(
+            r#"printf '%s' "$KRB5CCNAME" > "{0}/ccache"
+if [ ! -f "{0}/valid" ]; then exit 1; fi
+if [ "${{1:-}}" != "-s" ]; then
+    printf 'Default principal: %s\n' "$(cat "{0}/principal")"
+fi
+exit 0
+"#,
+            state_dir.display()
+        ),
+    );
+    // Mock `kinit`: fails on `-R`, succeeds on `-f -r 7d yoncz@META` and records stdin password + principal
+    write_script(
+        &fake_bin,
+        "kinit",
+        &format!(
+            r#"if [ "$1" = "-R" ]; then exit 1; fi
+printf '%s\n' "$*" > "{0}/kinit_args"
+for a in "$@"; do last_arg="$a"; done
+printf '%s' "$last_arg" > "{0}/principal"
+IFS= read -r pw
+printf '%s' "$pw" > "{0}/kinit_pw"
+touch "{0}/valid"
+printf 'kinit echo: %s\n' "$pw"
+"#,
+            state_dir.display()
+        ),
+    );
+
+    // Mock `ssh`: records argv and executes the remote command (last arg) with fake_bin in PATH
+    let mock_ssh = write_script(
+        tmp.path(),
+        "mock-ssh-krb.sh",
+        &format!(
+            r#"for a in "$@"; do printf '%s\n' "$a" >> "{0}/ssh_args"; last="$a"; done
+PATH="{1}:$PATH" sh -c "$last"
+"#,
+            state_dir.display(),
+            fake_bin.display()
+        ),
+    );
+
+    let mux_dir = tmp.path().join("mux");
+
+    // 1. Expired ticket: runs kinit with linked password, exports KRB5CCNAME, and gives inner cmd EOF on stdin
+    let out1 = execute_credential_ssh_with_options(
+        mock_ssh.to_str().unwrap(),
+        &entry,
+        &SshExecInput {
+            command: "echo ccache=$KRB5CCNAME stdin=$(cat | wc -c | tr -d ' ')".into(),
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        std::slice::from_ref(&linked_pw),
+        SshRuntimeOptions {
+            kinit_password: Some(linked_pw.as_str()),
+            kerberos: None,
+            control_dir: Some(&mux_dir),
+            askpass_bin: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(out1.exit_code, 0, "stderr: {}", out1.stderr);
+    let expected_ccache = openpass::ssh::default_kerberos_ccache("yoncz", "yoncz@META");
+    assert!(
+        out1.stdout.contains(&format!("ccache={expected_ccache}")),
+        "expected principal-scoped ccache {expected_ccache}, got: {}",
+        out1.stdout
+    );
+    assert!(out1.stdout.contains("stdin=0"));
+    assert!(!out1.stdout.contains(krb_pw));
+    assert_eq!(
+        fs::read_to_string(state_dir.join("kinit_args"))
+            .unwrap()
+            .trim(),
+        "-f -r 7d yoncz@META"
+    );
+    assert_eq!(
+        fs::read_to_string(state_dir.join("kinit_pw")).unwrap(),
+        krb_pw
+    );
+
+    // Verify ControlMaster flags were passed
+    let ssh_args = fs::read_to_string(state_dir.join("ssh_args")).unwrap();
+    assert!(ssh_args.contains("ControlMaster=auto"));
+    assert!(ssh_args.contains("ControlPersist=180"));
+    assert!(ssh_args.contains("ControlPath="));
+
+    // 2. Ticket now valid (`$STATE/valid` exists): kinit is NOT re-invoked and inner cmd still sees EOF
+    let _ = fs::remove_file(state_dir.join("kinit_args"));
+    let out2 = execute_credential_ssh_with_options(
+        mock_ssh.to_str().unwrap(),
+        &entry,
+        &SshExecInput {
+            command: "echo ok stdin=$(cat | wc -c | tr -d ' ')".into(),
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        std::slice::from_ref(&linked_pw),
+        SshRuntimeOptions {
+            kinit_password: Some(linked_pw.as_str()),
+            kerberos: None,
+            control_dir: None,
+            askpass_bin: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(out2.exit_code, 0);
+    assert!(out2.stdout.contains("ok stdin=0"));
+    assert!(
+        !state_dir.join("kinit_args").exists(),
+        "kinit should be skipped when klist -s succeeds"
+    );
+}
+
+#[test]
+fn ssh_directory_sync_upload_download_excludes_and_rejects_traversal() {
+    use openpass::ssh::{
+        SshRuntimeOptions, SshSyncDirection, SshSyncInput, execute_credential_ssh_sync_with_options,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let vault_home = tmp.path().join("vault-home");
+    let vault = make_vault(&vault_home, true);
+    vault
+        .save_credential(ssh_save_input("sync-vps", TEST_SSH_KEY, vec![]))
+        .unwrap();
+    let entry = vault.load().unwrap().credentials["sync-vps"].clone();
+
+    // Local source tree with nested files and excluded patterns
+    let local_src = tmp.path().join("local-src");
+    fs::create_dir_all(local_src.join("sub")).unwrap();
+    fs::create_dir_all(local_src.join(".git")).unwrap();
+    fs::write(local_src.join("train.py"), "print('hello path d')\n").unwrap();
+    fs::write(local_src.join("sub/config.json"), "{\"rank\": 32}\n").unwrap();
+    fs::write(local_src.join("huge.sif"), "excluded container").unwrap();
+    fs::write(local_src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    let remote_dir = tmp.path().join("remote-dir");
+    // Mock ssh that executes the remote command (last arg) directly via `sh -c`
+    let mock_ssh = write_script(
+        tmp.path(),
+        "mock-ssh-sync.sh",
+        "for a in \"$@\"; do last=\"$a\"; done\nexec sh -c \"$last\"\n",
+    );
+
+    // 1. Upload with excludes
+    let up = execute_credential_ssh_sync_with_options(
+        mock_ssh.to_str().unwrap(),
+        &entry,
+        &SshSyncInput {
+            direction: SshSyncDirection::Upload,
+            local_dir: local_src.display().to_string(),
+            remote_dir: remote_dir.display().to_string(),
+            excludes: vec![".git".into(), "*.sif".into()],
+            max_bytes: None,
+            sudo: false,
+            timeout_secs: Some(30),
+        },
+        None,
+        &[],
+        Some(&vault_home),
+        SshRuntimeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(up.exit_code, 0, "stderr: {}", up.stderr);
+    assert!(up.bytes_transferred > 0);
+    assert!(up.files_transferred >= 2);
+    assert_eq!(
+        fs::read_to_string(remote_dir.join("train.py")).unwrap(),
+        "print('hello path d')\n"
+    );
+    assert_eq!(
+        fs::read_to_string(remote_dir.join("sub/config.json")).unwrap(),
+        "{\"rank\": 32}\n"
+    );
+    assert!(!remote_dir.join("huge.sif").exists());
+    assert!(!remote_dir.join(".git").exists());
+
+    // 2. Download back to a fresh local directory
+    let local_dst = tmp.path().join("local-dst");
+    let down = execute_credential_ssh_sync_with_options(
+        mock_ssh.to_str().unwrap(),
+        &entry,
+        &SshSyncInput {
+            direction: SshSyncDirection::Download,
+            local_dir: local_dst.display().to_string(),
+            remote_dir: remote_dir.display().to_string(),
+            excludes: vec![],
+            max_bytes: None,
+            sudo: false,
+            timeout_secs: Some(30),
+        },
+        None,
+        &[],
+        Some(&vault_home),
+        SshRuntimeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(down.exit_code, 0, "stderr: {}", down.stderr);
+    assert_eq!(
+        fs::read_to_string(local_dst.join("sub/config.json")).unwrap(),
+        "{\"rank\": 32}\n"
+    );
+
+    // 3. Reject syncing into vault_home_dir
+    let bad_vault = execute_credential_ssh_sync_with_options(
+        mock_ssh.to_str().unwrap(),
+        &entry,
+        &SshSyncInput {
+            direction: SshSyncDirection::Download,
+            local_dir: vault_home.join("evil").display().to_string(),
+            remote_dir: remote_dir.display().to_string(),
+            excludes: vec![],
+            max_bytes: None,
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        Some(&vault_home),
+        SshRuntimeOptions::default(),
+    );
+    assert!(matches!(bad_vault, Err(OpenPassError::InvalidArgument(_))));
+
+    // 4. Reject malicious tar archive containing `../escape.txt`
+    let evil_tar_path = tmp.path().join("evil.tar.gz");
+    let status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            "import tarfile, io; tf=tarfile.open({:?}, 'w:gz'); ti=tarfile.TarInfo('../escape.txt'); data=b'pwn'; ti.size=len(data); tf.addfile(ti, io.BytesIO(data)); tf.close()",
+            evil_tar_path
+        ))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let evil_ssh = write_script(
+        tmp.path(),
+        "evil-ssh-sync.sh",
+        &format!("cat '{}'\n", evil_tar_path.display()),
+    );
+    let safe_dst = tmp.path().join("safe-dst");
+    let err = execute_credential_ssh_sync_with_options(
+        evil_ssh.to_str().unwrap(),
+        &entry,
+        &SshSyncInput {
+            direction: SshSyncDirection::Download,
+            local_dir: safe_dst.display().to_string(),
+            remote_dir: "/remote".into(),
+            excludes: vec![],
+            max_bytes: None,
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        Some(&vault_home),
+        SshRuntimeOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("path traversal"),
+        "expected path traversal refusal, got: {err}"
+    );
+    assert!(!tmp.path().join("escape.txt").exists());
+}
+
+#[test]
+fn ssh_bootstrap_generates_key_installs_via_askpass_and_gates_on_touch_id() {
+    use openpass::broker::SshBootstrapRequest;
+    use openpass::vault::{KerberosConfig, SshAuthMode};
+
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+    let login_pw = "bootstrap_einfra_pw_9876!";
+
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "einfra cz".into(),
+            description: "e-INFRA login".into(),
+            username: Some("yoncz".into()),
+            secret: Zeroizing::new(login_pw.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Generate a real ed25519 host pubkey to return from mock ssh-keyscan
+    let host_key_base = tmp.path().join("host_ed25519");
+    assert!(
+        std::process::Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-f"])
+            .arg(&host_key_base)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let host_pub = fs::read_to_string(tmp.path().join("host_ed25519.pub")).unwrap();
+    let host_parts: Vec<&str> = host_pub.split_whitespace().collect();
+    let scanned_line = format!("skirit.metacentrum.cz {} {}", host_parts[0], host_parts[1]);
+
+    let mock_keyscan = write_script(
+        tmp.path(),
+        "mock-keyscan.sh",
+        &format!("printf '%s\\n' '{}'\n", scanned_line),
+    );
+    let fake_remote_home = tmp.path().join("remote-home");
+    fs::create_dir_all(fake_remote_home.join(".ssh")).unwrap();
+    // Pre-populate authorized_keys WITHOUT a trailing newline to test P2 newline preservation
+    let existing_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExistingKeyWithoutNewline user@host";
+    fs::write(fake_remote_home.join(".ssh/authorized_keys"), existing_key).unwrap();
+    let marker = tmp.path().join("ssh_called");
+    let verified_marker = tmp.path().join("ssh_key_verified");
+    let mock_ssh = write_script(
+        tmp.path(),
+        "mock-bootstrap-ssh.sh",
+        &format!(
+            r#"touch "{0}"
+if [ -n "${{SSH_ASKPASS:-}}" ]; then
+    ASKED=$("$SSH_ASKPASS" "password:")
+    [ "$ASKED" = "{1}" ] || {{ echo "wrong password" >&2; exit 255; }}
+    for a in "$@"; do last="$a"; done
+    HOME="{2}" sh -c "$last"
+else
+    KEY_FILE=""
+    PREV=""
+    for a in "$@"; do
+        if [ "$PREV" = "-i" ]; then KEY_FILE="$a"; fi
+        PREV="$a"
+        last="$a"
+    done
+    [ -n "$KEY_FILE" ] || {{ echo "missing -i key" >&2; exit 255; }}
+    PUB=$(ssh-keygen -y -f "$KEY_FILE")
+    grep -Fq "$PUB" "{2}/.ssh/authorized_keys" || {{ echo "key not authorized" >&2; exit 255; }}
+    touch "{3}"
+    HOME="{2}" sh -c "$last"
+fi
+"#,
+            marker.display(),
+            login_pw,
+            fake_remote_home.display(),
+            verified_marker.display()
+        ),
+    );
+
+    let openpass_bin = Path::new(env!("CARGO_BIN_EXE_openpass"));
+
+    // 1. Denied Touch ID must fail BEFORE touching mock_ssh!
+    let denied_broker = Broker::new(make_vault(tmp.path(), false));
+    let denied = denied_broker.ssh_bootstrap_with_bins(
+        SshBootstrapRequest {
+            name: "meta-key".into(),
+            description: "MetaCentrum key".into(),
+            host: "skirit.metacentrum.cz".into(),
+            user: "yoncz".into(),
+            port: 22,
+            password_credential: Some("einfra cz".into()),
+            one_time_password_file: None,
+            known_hosts: None,
+            host_key: None,
+            allowed_commands: vec![],
+            kerberos: None,
+            control_persist_secs: None,
+            tags: vec![],
+            overwrite: false,
+            timeout_secs: Some(15),
+        },
+        mock_ssh.to_str().unwrap(),
+        "ssh-keygen",
+        mock_keyscan.to_str().unwrap(),
+        Some(openpass_bin),
+    );
+    assert!(matches!(denied, Err(OpenPassError::AuthDenied)));
+    assert!(
+        !marker.exists(),
+        "ssh must not be invoked when Touch ID is denied"
+    );
+
+    // 2. Approved Touch ID installs public key into remote authorized_keys & saves pinned key credential
+    let broker = Broker::new(make_vault(tmp.path(), true));
+    let res = broker
+        .ssh_bootstrap_with_bins(
+            SshBootstrapRequest {
+                name: "meta-key".into(),
+                description: "MetaCentrum ed25519 key + Kerberos".into(),
+                host: "skirit.metacentrum.cz".into(),
+                user: "yoncz".into(),
+                port: 22,
+                password_credential: Some("einfra cz".into()),
+                one_time_password_file: None,
+                known_hosts: None,
+                host_key: None,
+                allowed_commands: vec![],
+                kerberos: Some(KerberosConfig {
+                    principal: "yoncz@META".into(),
+                    ccache: None,
+                    renewable: "7d".into(),
+                    password_credential: Some("einfra cz".into()),
+                }),
+                control_persist_secs: Some(300),
+                tags: vec!["hpc".into()],
+                overwrite: false,
+                timeout_secs: Some(15),
+            },
+            mock_ssh.to_str().unwrap(),
+            "ssh-keygen",
+            mock_keyscan.to_str().unwrap(),
+            Some(openpass_bin),
+        )
+        .unwrap();
+
+    assert!(res.saved);
+    assert!(res.public_key.starts_with("ssh-ed25519 "));
+    assert!(
+        res.host_key_fingerprint
+            .as_deref()
+            .unwrap()
+            .starts_with("SHA256:")
+    );
+
+    let auth_keys_path = fake_remote_home.join(".ssh/authorized_keys");
+    let installed = fs::read_to_string(&auth_keys_path).unwrap();
+    let lines: Vec<&str> = installed.lines().collect();
+    assert_eq!(lines[0], existing_key);
+    assert!(lines.contains(&res.public_key.as_str()));
+    assert!(
+        verified_marker.exists(),
+        "bootstrap must verify key login before succeeding"
+    );
+    assert_eq!(
+        fs::metadata(&auth_keys_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let stored = vault.load().unwrap().credentials["meta-key"].clone();
+    assert!(
+        stored
+            .secret
+            .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+    );
+    let ssh_cfg = stored.ssh.as_ref().unwrap();
+    assert_eq!(ssh_cfg.auth, SshAuthMode::Key);
+    assert_eq!(ssh_cfg.host_key.as_deref(), Some(scanned_line.as_str()));
+    assert_eq!(
+        ssh_cfg
+            .kerberos
+            .as_ref()
+            .unwrap()
+            .password_credential
+            .as_deref(),
+        Some("einfra cz")
+    );
+}
+
+#[test]
+fn loopback_http_proxy_injects_auth_blocks_unauth_and_scrubs_responses() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    use openpass::proxy::{ProxyConfig, RunningProxy};
+
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+    let real_api_key = "sk-einfra-real-secret-99887766";
+
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "einfra-llm".into(),
+            description: "e-INFRA LLM gateway".into(),
+            preset: Some("custom".into()),
+            origins: vec!["https://llm.ai.e-infra.cz".into()],
+            headers: Some(BTreeMap::from([(
+                "Authorization".into(),
+                "Bearer {{secret}}".into(),
+            )])),
+            secret: Zeroizing::new(real_api_key.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Start a tiny local mock upstream HTTP server that verifies the real Authorization header
+    // and intentionally echoes the key back in its JSON body to verify scrubbing!
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_handle = std::thread::spawn(move || {
+        for stream in upstream_listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let cloned = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(cloned);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut auth_hdr = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let t = line.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = t.split_once(':')
+                    && k.eq_ignore_ascii_case("authorization")
+                {
+                    auth_hdr = v.trim().to_string();
+                }
+            }
+            let body = if auth_hdr == format!("Bearer {real_api_key}") {
+                format!(
+                    "{{\"ok\":true,\"path\":\"{}\",\"echo\":\"{real_api_key}\"}}",
+                    req_line.split_whitespace().nth(1).unwrap_or("")
+                )
+            } else {
+                format!("{{\"ok\":false,\"got\":\"{auth_hdr}\"}}")
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let entry = vault.load().unwrap().credentials["einfra-llm"].clone();
+    let mut proxy = RunningProxy::start_with_test_origin(
+        &entry,
+        format!("http://127.0.0.1:{upstream_port}"),
+        vec![entry.secret.clone()],
+        &ProxyConfig {
+            port: 0,
+            origin: None,
+            idle_timeout_secs: Some(60),
+        },
+    )
+    .unwrap();
+
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    // 1. Missing or wrong token gets 401 Unauthorized
+    let unauth = agent
+        .get(&format!("{}/v1/models", proxy.base_url))
+        .header("Authorization", "Bearer wrong_token")
+        .call()
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    // 2. Valid Bearer dummy token injects real key upstream and scrubs echoed real key!
+    let mut ok1 = agent
+        .get(&format!("{}/v1/models", proxy.base_url))
+        .header("Authorization", &format!("Bearer {}", proxy.token))
+        .call()
+        .unwrap();
+    assert_eq!(ok1.status().as_u16(), 200);
+    let body1 = ok1.body_mut().read_to_string().unwrap();
+    assert!(body1.contains("\"ok\":true"), "body1: {body1}");
+    assert!(body1.contains("/v1/models"));
+    assert!(!body1.contains(real_api_key));
+    assert!(body1.contains("[REDACTED]"));
+
+    // 3. Valid x-api-key dummy token also works (e.g. Anthropic SDK style)
+    let mut ok2 = agent
+        .get(&format!("{}/v1/chat", proxy.base_url))
+        .header("x-api-key", &proxy.token)
+        .call()
+        .unwrap();
+    assert_eq!(ok2.status().as_u16(), 200);
+    let body2 = ok2.body_mut().read_to_string().unwrap();
+    assert!(body2.contains("\"ok\":true"));
+    assert!(!body2.contains(real_api_key));
+
+    proxy.stop();
+    upstream_handle.join().unwrap();
+
+    // 4. MCP openpass_proxy_start + openpass_proxy_stop lifecycle
+    let mut mcp = McpServer::new(Broker::new(make_vault(tmp.path(), true)));
+    let started = mcp_call(
+        &mut mcp,
+        1,
+        "openpass_proxy_start",
+        json!({ "credential": "einfra-llm", "idle_timeout_secs": 120 }),
+    );
+    assert_eq!(started["result"]["isError"], false);
+    let proxy_id = started["result"]["structuredContent"]["proxy_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        started["result"]["structuredContent"]["base_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:")
+    );
+    assert!(!started.to_string().contains(real_api_key));
+
+    let stopped = mcp_call(
+        &mut mcp,
+        2,
+        "openpass_proxy_stop",
+        json!({ "proxy_id": proxy_id }),
+    );
+    assert_eq!(stopped["result"]["isError"], false);
+    assert_eq!(stopped["result"]["structuredContent"]["stopped"], true);
+}
+
+#[test]
+fn askpass_rejects_unrelated_process_and_closes_after_first_read() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    use openpass::ssh::{SshRuntimeOptions, execute_credential_ssh_with_options};
+    use openpass::vault::SshAuthMode;
+
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+    let pw = "single_shot_askpass_pw_4242!";
+
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "pw-strict".into(),
+            description: "Password SSH strict askpass".into(),
+            preset: Some("ssh".into()),
+            ssh: Some(SshConfig {
+                host: "skirit.metacentrum.cz".into(),
+                port: 22,
+                user: "yoncz".into(),
+                auth: SshAuthMode::Password,
+                known_hosts: None,
+                host_key: Some(
+                    "skirit.metacentrum.cz ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+                ),
+                allowed_commands: vec![],
+                kerberos: None,
+                control_persist_secs: None,
+            }),
+            secret: Zeroizing::new(pw.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let entry = vault.load().unwrap().credentials["pw-strict"].clone();
+    let sock_file = tmp.path().join("sock_path");
+    let go_file = tmp.path().join("go_flag");
+    let first_read = tmp.path().join("first_read");
+    let second_read = tmp.path().join("second_read");
+
+    let mock_ssh = write_script(
+        tmp.path(),
+        "mock-ssh-askpass-strict.sh",
+        &format!(
+            r#"printf '%s' "$OPENPASS_ASKPASS_SOCK" > "{0}"
+i=0
+while [ ! -f "{1}" ] && [ "$i" -lt 100 ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
+"$SSH_ASKPASS" "password:" > "{2}" 2>/dev/null || true
+"$SSH_ASKPASS" "password:" > "{3}" 2>/dev/null || true
+echo done
+"#,
+            sock_file.display(),
+            go_file.display(),
+            first_read.display(),
+            second_read.display()
+        ),
+    );
+
+    let openpass_bin = Path::new(env!("CARGO_BIN_EXE_openpass")).to_path_buf();
+    let sock_file_t = sock_file.clone();
+    let go_file_t = go_file.clone();
+
+    // Unrelated thread in the parent test process (NOT a descendant of mock_ssh) tries to steal the secret
+    let attacker = std::thread::spawn(move || {
+        for _ in 0..100 {
+            if let Ok(path) = fs::read_to_string(&sock_file_t)
+                && !path.trim().is_empty()
+            {
+                let mut buf = String::new();
+                if let Ok(mut stream) = UnixStream::connect(path.trim()) {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.read_to_string(&mut buf);
+                }
+                fs::write(&go_file_t, "go").unwrap();
+                return buf;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::write(&go_file_t, "go").unwrap();
+        "timed_out".to_string()
+    });
+
+    let out = execute_credential_ssh_with_options(
+        mock_ssh.to_str().unwrap(),
+        &entry,
+        &SshExecInput {
+            command: "id".into(),
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        SshRuntimeOptions {
+            kinit_password: None,
+            kerberos: None,
+            control_dir: None,
+            askpass_bin: Some(&openpass_bin),
+        },
+    )
+    .unwrap();
+    let stolen = attacker.join().unwrap();
+
+    assert_eq!(out.exit_code, 0);
+    #[cfg(target_os = "macos")]
+    assert!(
+        stolen.is_empty(),
+        "unrelated process must not receive askpass password, got: {stolen:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&first_read).unwrap().trim(),
+        pw,
+        "legitimate ssh child must receive password on first read"
+    );
+    assert!(
+        fs::read_to_string(&second_read).unwrap().trim().is_empty(),
+        "askpass socket must close immediately after single password delivery"
+    );
+}
+
+#[test]
+fn delete_clears_kerberos_links_and_kerberos_scoping_and_bypass_work() {
+    use openpass::ssh::{
+        SshRuntimeOptions, default_kerberos_ccache, execute_credential_ssh_with_options,
+    };
+    use openpass::vault::{KerberosConfig, SshAuthMode};
+
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "einfra cz".into(),
+            description: "Original e-INFRA login".into(),
+            secret: Zeroizing::new("old_einfra_pw_1111".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "meta-skirit".into(),
+            description: "MetaCentrum key".into(),
+            preset: Some("ssh".into()),
+            ssh: Some(SshConfig {
+                host: "skirit.metacentrum.cz".into(),
+                port: 22,
+                user: "yoncz".into(),
+                auth: SshAuthMode::Key,
+                known_hosts: None,
+                host_key: Some(
+                    "skirit.metacentrum.cz ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+                ),
+                allowed_commands: vec![],
+                kerberos: Some(KerberosConfig {
+                    principal: "yoncz@META".into(),
+                    ccache: None,
+                    renewable: "7d".into(),
+                    password_credential: Some("einfra cz".into()),
+                }),
+                control_persist_secs: None,
+            }),
+            secret: Zeroizing::new(TEST_SSH_KEY.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // P0 #2: Deleting `einfra cz` clears inbound kerberos.password_credential links
+    vault.delete_credential("einfra cz").unwrap();
+    // Recreating `einfra cz` with a different secret must NOT silently re-link
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "einfra cz".into(),
+            description: "Brand new unrelated token".into(),
+            secret: Zeroizing::new("unrelated_api_secret_9999".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let meta = vault.load().unwrap().credentials["meta-skirit"].clone();
+    assert_eq!(
+        meta.ssh
+            .as_ref()
+            .unwrap()
+            .kerberos
+            .as_ref()
+            .unwrap()
+            .password_credential,
+        None,
+        "deleting a credential must clear inbound kerberos links"
+    );
+
+    // P1 #8: Distinct principals on the same SSH user get distinct default ccaches
+    assert_ne!(
+        default_kerberos_ccache("yoncz", "yoncz@META"),
+        default_kerberos_ccache("yoncz", "yoncz@OTHER")
+    );
+
+    // P0 #2 / P1 #8: Creating a credential with a nonexistent kerberos.password_credential is rejected
+    let bad_link = vault.save_credential(SaveCredentialInput {
+        name: "meta-broken-link".into(),
+        description: "SSH with nonexistent kerberos link".into(),
+        preset: Some("ssh".into()),
+        ssh: Some(SshConfig {
+            host: "skirit.metacentrum.cz".into(),
+            port: 22,
+            user: "yoncz".into(),
+            auth: SshAuthMode::Key,
+            known_hosts: None,
+            host_key: Some(
+                "skirit.metacentrum.cz ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+            ),
+            allowed_commands: vec![],
+            kerberos: Some(KerberosConfig {
+                principal: "yoncz@META".into(),
+                ccache: None,
+                renewable: "7d".into(),
+                password_credential: Some("ghost-missing-cred".into()),
+            }),
+            control_persist_secs: None,
+        }),
+        secret: Zeroizing::new(TEST_SSH_KEY.into()),
+        ..Default::default()
+    });
+    assert!(matches!(bad_link, Err(OpenPassError::NotFound(_))));
+
+    // P1 #8: When cached ticket belongs to a DIFFERENT principal, kinit must refresh
+    let fake_bin = tmp.path().join("fake-krb-wrong-principal");
+    let state_dir = tmp.path().join("krb-wrong-state");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    write_script(
+        &fake_bin,
+        "klist",
+        r#"if [ "${1:-}" = "-s" ]; then exit 0; fi
+printf 'Default principal: someone_else@OTHER\n'
+"#,
+    );
+    write_script(
+        &fake_bin,
+        "kinit",
+        &format!(
+            r#"if [ "$1" = "-R" ]; then exit 1; fi
+printf '%s\n' "$*" > "{0}/kinit_ran"
+cat > /dev/null
+"#,
+            state_dir.display()
+        ),
+    );
+    let mock_ssh = write_script(
+        tmp.path(),
+        "mock-ssh-wrong-princ.sh",
+        &format!(
+            "for a in \"$@\"; do last=\"$a\"; done\nPATH=\"{}:$PATH\" sh -c \"$last\"\n",
+            fake_bin.display()
+        ),
+    );
+    let entry = vault.load().unwrap().credentials["meta-skirit"].clone();
+    let out = execute_credential_ssh_with_options(
+        mock_ssh.to_str().unwrap(),
+        &entry,
+        &SshExecInput {
+            command: "echo ran".into(),
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        SshRuntimeOptions {
+            kinit_password: Some("pw_for_refresh"),
+            kerberos: None,
+            control_dir: None,
+            askpass_bin: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert!(
+        state_dir.join("kinit_ran").exists(),
+        "wrong cached principal must trigger kinit"
+    );
+}
+
+#[test]
+fn ssh_sync_blocks_vault_parent_dir_and_malicious_tar_entries() {
+    use openpass::ssh::{
+        SshRuntimeOptions, SshSyncDirection, SshSyncInput, execute_credential_ssh_sync_with_options,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let parent_containing_vault = tmp.path().join("home-sim");
+    let vault_home = parent_containing_vault.join(".openpass");
+    fs::create_dir_all(&vault_home).unwrap();
+    let vault = make_vault(&vault_home, true);
+    vault
+        .save_credential(ssh_save_input("sync-sec", TEST_SSH_KEY, vec![]))
+        .unwrap();
+    let entry = vault.load().unwrap().credentials["sync-sec"].clone();
+
+    let mock_ssh = write_script(
+        tmp.path(),
+        "mock-ssh-unused.sh",
+        "echo should_not_run >&2\nexit 1\n",
+    );
+
+    // P0 #3: Uploading or downloading a parent dir containing vault_home_dir is refused!
+    for direction in [SshSyncDirection::Upload, SshSyncDirection::Download] {
+        let err = execute_credential_ssh_sync_with_options(
+            mock_ssh.to_str().unwrap(),
+            &entry,
+            &SshSyncInput {
+                direction,
+                local_dir: parent_containing_vault.display().to_string(),
+                remote_dir: "/tmp/remote".into(),
+                excludes: vec![],
+                max_bytes: None,
+                sudo: false,
+                timeout_secs: Some(15),
+            },
+            None,
+            &[],
+            Some(&vault_home),
+            SshRuntimeOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, OpenPassError::InvalidArgument(_)),
+            "expected InvalidArgument for parent of vault, got: {err}"
+        );
+    }
+
+    // P0 #3: Crafted tar.gz with escaping relative symlink (`sub/link -> ../../outside`) is rejected
+    let evil_symlink_tar = tmp.path().join("evil-symlink.tar.gz");
+    let st1 = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            "import tarfile; tf=tarfile.open({:?}, 'w:gz'); ti=tarfile.TarInfo('sub/link'); ti.type=tarfile.SYMTYPE; ti.linkname='../../outside'; tf.addfile(ti); tf.close()",
+            evil_symlink_tar
+        ))
+        .status()
+        .unwrap();
+    assert!(st1.success());
+    let evil_symlink_ssh = write_script(
+        tmp.path(),
+        "evil-symlink-ssh.sh",
+        &format!("cat '{}'\n", evil_symlink_tar.display()),
+    );
+    let dst1 = tmp.path().join("dst-symlink");
+    let err1 = execute_credential_ssh_sync_with_options(
+        evil_symlink_ssh.to_str().unwrap(),
+        &entry,
+        &SshSyncInput {
+            direction: SshSyncDirection::Download,
+            local_dir: dst1.display().to_string(),
+            remote_dir: "/remote".into(),
+            excludes: vec![],
+            max_bytes: None,
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        Some(&vault_home),
+        SshRuntimeOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err1.to_string().contains("escaping destination"),
+        "expected escaping symlink rejection, got: {err1}"
+    );
+
+    // P0 #3: Crafted tar.gz with FIFO special entry is rejected
+    let evil_fifo_tar = tmp.path().join("evil-fifo.tar.gz");
+    let st2 = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            "import tarfile; tf=tarfile.open({:?}, 'w:gz'); ti=tarfile.TarInfo('badpipe'); ti.type=tarfile.FIFOTYPE; tf.addfile(ti); tf.close()",
+            evil_fifo_tar
+        ))
+        .status()
+        .unwrap();
+    assert!(st2.success());
+    let evil_fifo_ssh = write_script(
+        tmp.path(),
+        "evil-fifo-ssh.sh",
+        &format!("cat '{}'\n", evil_fifo_tar.display()),
+    );
+    let dst2 = tmp.path().join("dst-fifo");
+    let err2 = execute_credential_ssh_sync_with_options(
+        evil_fifo_ssh.to_str().unwrap(),
+        &entry,
+        &SshSyncInput {
+            direction: SshSyncDirection::Download,
+            local_dir: dst2.display().to_string(),
+            remote_dir: "/remote".into(),
+            excludes: vec![],
+            max_bytes: None,
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        Some(&vault_home),
+        SshRuntimeOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err2.to_string().contains("unsupported typeflag"),
+        "expected FIFO rejection, got: {err2}"
+    );
+}
+
+#[test]
+fn bootstrap_touch_id_discloses_overwrite_known_hosts_and_kerberos_link() {
+    use std::sync::Mutex;
+
+    use openpass::auth::OwnerAuthenticator;
+    use openpass::broker::SshBootstrapRequest;
+    use openpass::vault::KerberosConfig;
+
+    struct RecordingAuth(Arc<Mutex<Vec<String>>>);
+    impl OwnerAuthenticator for RecordingAuth {
+        fn authenticate(&self, reason: &str) -> openpass::error::Result<()> {
+            self.0.lock().unwrap().push(reason.to_string());
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let reasons = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ks = Box::new(FileKeyStore::new(tmp.path().join("test-master.key")));
+    let vault = VaultManager::new(
+        tmp.path().to_path_buf(),
+        ks,
+        Box::new(RecordingAuth(Arc::clone(&reasons))),
+    )
+    .unwrap();
+
+    let login_pw = "bootstrap_disclose_pw_7777!";
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "einfra cz".into(),
+            description: "e-INFRA login".into(),
+            secret: Zeroizing::new(login_pw.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    vault
+        .save_credential(ssh_save_input("meta-key", TEST_SSH_KEY, vec![]))
+        .unwrap();
+    reasons.lock().unwrap().clear();
+
+    // Generate a real host key and put it in a known_hosts file
+    let host_key_base = tmp.path().join("kh_ed25519");
+    assert!(
+        std::process::Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-f"])
+            .arg(&host_key_base)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let host_pub = fs::read_to_string(tmp.path().join("kh_ed25519.pub")).unwrap();
+    let parts: Vec<&str> = host_pub.split_whitespace().collect();
+    let known_hosts_path = tmp.path().join("known_hosts");
+    fs::write(
+        &known_hosts_path,
+        format!("skirit.metacentrum.cz {} {}\n", parts[0], parts[1]),
+    )
+    .unwrap();
+
+    let fake_remote_home = tmp.path().join("remote-home");
+    fs::create_dir_all(&fake_remote_home).unwrap();
+    let mock_ssh = write_script(
+        tmp.path(),
+        "mock-bootstrap-disclose-ssh.sh",
+        &format!(
+            r#"if [ -n "${{SSH_ASKPASS:-}}" ]; then
+    ASKED=$("$SSH_ASKPASS" "password:")
+    [ "$ASKED" = "{0}" ] || exit 255
+fi
+for a in "$@"; do last="$a"; done
+HOME="{1}" sh -c "$last"
+"#,
+            login_pw,
+            fake_remote_home.display()
+        ),
+    );
+    let openpass_bin = Path::new(env!("CARGO_BIN_EXE_openpass"));
+    let broker = Broker::new(vault);
+
+    broker
+        .ssh_bootstrap_with_bins(
+            SshBootstrapRequest {
+                name: "meta-key".into(),
+                description: "Replaced key".into(),
+                host: "skirit.metacentrum.cz".into(),
+                user: "yoncz".into(),
+                port: 22,
+                password_credential: Some("einfra cz".into()),
+                one_time_password_file: None,
+                known_hosts: Some(known_hosts_path.display().to_string()),
+                host_key: None,
+                allowed_commands: vec![],
+                kerberos: Some(KerberosConfig {
+                    principal: "yoncz@META".into(),
+                    ccache: None,
+                    renewable: "7d".into(),
+                    password_credential: Some("einfra cz".into()),
+                }),
+                control_persist_secs: None,
+                tags: vec![],
+                overwrite: true,
+                timeout_secs: Some(15),
+            },
+            mock_ssh.to_str().unwrap(),
+            "ssh-keygen",
+            "unused-keyscan",
+            Some(openpass_bin),
+        )
+        .unwrap();
+
+    let recorded = reasons.lock().unwrap();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "bootstrap must require exactly one Touch ID prompt"
+    );
+    let prompt = &recorded[0];
+    assert!(
+        prompt.contains("REPLACE existing credential 'meta-key'"),
+        "prompt must disclose overwrite: {prompt}"
+    );
+    assert!(
+        prompt.contains("SHA256:"),
+        "prompt must resolve and disclose known_hosts fingerprint: {prompt}"
+    );
+    assert!(
+        prompt.contains("via 'einfra cz'"),
+        "prompt must disclose linked Kerberos credential: {prompt}"
+    );
+    // P0 #1: The approved known_hosts key must be immutably pinned in `host_key` (with `known_hosts` cleared)
+    let saved_entry = make_vault(tmp.path(), true)
+        .load()
+        .unwrap()
+        .credentials
+        .remove("meta-key")
+        .unwrap();
+    let saved_ssh = saved_entry.ssh.unwrap();
+    assert_eq!(saved_ssh.known_hosts, None);
+    assert_eq!(
+        saved_ssh.host_key.as_deref(),
+        Some(format!("skirit.metacentrum.cz {} {}", parts[0], parts[1]).as_str())
+    );
+}
+
+#[test]
+fn mutation_and_rpc_invalidate_active_proxies_and_version_control_sockets() {
+    use openpass::ssh::{SshRuntimeOptions, execute_credential_ssh_with_options};
+
+    let tmp = TempDir::new().unwrap();
+    let files_dir = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "einfra-llm".into(),
+            description: "LLM gateway".into(),
+            preset: Some("custom".into()),
+            origins: vec!["https://llm.ai.e-infra.cz".into()],
+            headers: Some(BTreeMap::from([(
+                "Authorization".into(),
+                "Bearer {{secret}}".into(),
+            )])),
+            secret: Zeroizing::new("sk-old-secret-111111".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. Overwriting a credential via openpass_save_from_file invalidates its running proxy!
+    let mut mcp = McpServer::new(Broker::new(make_vault(tmp.path(), true)));
+    let started = mcp_call(
+        &mut mcp,
+        1,
+        "openpass_proxy_start",
+        json!({ "credential": "einfra-llm", "idle_timeout_secs": 120 }),
+    );
+    assert_eq!(started["result"]["isError"], false);
+    let proxy_id = started["result"]["structuredContent"]["proxy_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let new_sf = write_secret_file(files_dir.path(), "new_key", "sk-new-secret-222222", 0o600);
+    let saved = mcp_call(
+        &mut mcp,
+        2,
+        "openpass_save_from_file",
+        json!({
+            "name": "einfra-llm",
+            "description": "Rotated LLM gateway",
+            "secret_file": new_sf.to_string_lossy(),
+            "preset": "custom",
+            "origins": ["https://llm.ai.e-infra.cz"],
+            "headers": { "Authorization": "Bearer {{secret}}" },
+            "overwrite": true
+        }),
+    );
+    assert_eq!(saved["result"]["isError"], false);
+
+    // The old proxy should already be stopped & removed!
+    let stopped = mcp_call(
+        &mut mcp,
+        3,
+        "openpass_proxy_stop",
+        json!({ "proxy_id": proxy_id }),
+    );
+    assert_eq!(
+        stopped["result"]["structuredContent"]["stopped"], false,
+        "overwriting a credential must invalidate active proxies immediately"
+    );
+
+    // 2. Daemon RpcRequest::Invalidate stops active proxies started on the daemon
+    let sock_dir = TempDir::new().unwrap();
+    let daemon_home = sock_dir.path().to_path_buf();
+    let daemon_broker = Arc::new(Broker::new(make_vault(tmp.path(), true)));
+    let daemon_home_t = daemon_home.clone();
+    let daemon_handle = std::thread::spawn(move || {
+        let _ = run_daemon(&daemon_home_t, daemon_broker);
+    });
+    let client = DaemonClient::new(daemon_home.clone());
+    let mut ready = false;
+    for _ in 0..50 {
+        if matches!(
+            client.call_if_running(&RpcRequest::Ping),
+            Ok(RpcResponse::Pong)
+        ) {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready, "daemon failed to bind socket");
+    let started_rpc = client
+        .call_if_running(&RpcRequest::ProxyStart(
+            openpass::broker::ProxyStartRequest {
+                credential: "einfra-llm".into(),
+                port: 0,
+                origin: None,
+                idle_timeout_secs: Some(120),
+            },
+        ))
+        .unwrap();
+    let rpc_proxy_id = match started_rpc {
+        RpcResponse::ProxyStarted(r) => r.proxy_id,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    let inv = client
+        .call_if_running(&RpcRequest::Invalidate {
+            name: Some("einfra-llm".into()),
+        })
+        .unwrap();
+    assert!(matches!(inv, RpcResponse::Invalidated));
+    let stop_rpc = client
+        .call_if_running(&RpcRequest::ProxyStop(openpass::broker::ProxyStopRequest {
+            proxy_id: rpc_proxy_id,
+        }))
+        .unwrap();
+    match stop_rpc {
+        RpcResponse::ProxyStopped(r) => assert!(!r.stopped),
+        other => panic!("unexpected response: {other:?}"),
+    }
+    let _ = client.call_if_running(&RpcRequest::Shutdown);
+    daemon_handle.join().unwrap();
+
+    // 3. ControlMaster socket path changes when host_key or updated_at changes
+    let mut ssh_in = ssh_save_input("mux-ver", TEST_SSH_KEY, vec![]);
+    ssh_in.ssh.as_mut().unwrap().control_persist_secs = Some(120);
+    vault.save_credential(ssh_in).unwrap();
+    let mut e1 = vault.load().unwrap().credentials["mux-ver"].clone();
+    let mut e2 = e1.clone();
+    e2.ssh.as_mut().unwrap().host_key =
+        Some("185.32.162.110 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDifferentHostKey".into());
+    e1.updated_at = 1_700_000_000;
+
+    let mux_dir = tmp.path().join("mux-ver-dir");
+    let args1 = tmp.path().join("mux_args_1");
+    let args2 = tmp.path().join("mux_args_2");
+    let s1 = write_script(
+        tmp.path(),
+        "mux1.sh",
+        &format!(
+            "for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\n",
+            args1.display()
+        ),
+    );
+    let s2 = write_script(
+        tmp.path(),
+        "mux2.sh",
+        &format!(
+            "for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\n",
+            args2.display()
+        ),
+    );
+    for (script, entry) in [(&s1, &e1), (&s2, &e2)] {
+        execute_credential_ssh_with_options(
+            script.to_str().unwrap(),
+            entry,
+            &SshExecInput {
+                command: "id".into(),
+                sudo: false,
+                timeout_secs: Some(10),
+            },
+            None,
+            &[],
+            SshRuntimeOptions {
+                kinit_password: None,
+                kerberos: None,
+                control_dir: Some(&mux_dir),
+                askpass_bin: None,
+            },
+        )
+        .unwrap();
+    }
+    let cp1 = fs::read_to_string(&args1)
+        .unwrap()
+        .lines()
+        .find(|l| l.starts_with("ControlPath="))
+        .unwrap()
+        .to_string();
+    let cp2 = fs::read_to_string(&args2)
+        .unwrap()
+        .lines()
+        .find(|l| l.starts_with("ControlPath="))
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        cp1, cp2,
+        "ControlMaster socket path must vary with host_key/version"
+    );
+}
+
+#[test]
+fn proxy_enforces_identity_encoding_rejects_gzip_and_streams_sse_live() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+
+    use openpass::proxy::{ProxyConfig, RunningProxy};
+
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+    let real_api_key = "sk-sse-live-secret-55667788";
+
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "sse-llm".into(),
+            description: "Streaming LLM".into(),
+            preset: Some("custom".into()),
+            origins: vec!["https://llm.ai.e-infra.cz".into()],
+            headers: Some(BTreeMap::from([(
+                "Authorization".into(),
+                "Bearer {{secret}}".into(),
+            )])),
+            secret: Zeroizing::new(real_api_key.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let (sse_release_tx, sse_release_rx) = mpsc::channel::<()>();
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_handle = std::thread::spawn(move || {
+        for stream in upstream_listener.incoming().take(3) {
+            let mut stream = stream.unwrap();
+            let cloned = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(cloned);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let mut accept_encoding = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let t = line.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = t.split_once(':')
+                    && k.eq_ignore_ascii_case("accept-encoding")
+                {
+                    accept_encoding = v.trim().to_string();
+                }
+            }
+            if path == "/check-enc" {
+                let body = format!("{{\"accept_encoding\":\"{accept_encoding}\"}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            } else if path == "/gzip-resp" {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfake";
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            } else if path == "/sse" {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                let first_event = format!("data: token={real_api_key}\n\n");
+                stream.write_all(first_event.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                // Block until the client confirms it ALREADY received the first event live!
+                let _ = sse_release_rx.recv_timeout(Duration::from_secs(5));
+                stream.write_all(b"data: [DONE]\n\n").unwrap();
+                stream.flush().unwrap();
+            }
+        }
+    });
+
+    let entry = vault.load().unwrap().credentials["sse-llm"].clone();
+    let mut proxy = RunningProxy::start_with_test_origin(
+        &entry,
+        format!("http://127.0.0.1:{upstream_port}"),
+        vec![entry.secret.clone()],
+        &ProxyConfig {
+            port: 0,
+            origin: None,
+            idle_timeout_secs: Some(60),
+        },
+    )
+    .unwrap();
+
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    // 1. Client sends Accept-Encoding: gzip, br -> upstream must see `identity`
+    let mut enc_resp = agent
+        .get(&format!("{}/check-enc", proxy.base_url))
+        .header("Authorization", &format!("Bearer {}", proxy.token))
+        .header("Accept-Encoding", "gzip, br")
+        .call()
+        .unwrap();
+    assert_eq!(enc_resp.status().as_u16(), 200);
+    let enc_body = enc_resp.body_mut().read_to_string().unwrap();
+    assert!(
+        enc_body.contains("\"accept_encoding\":\"identity\""),
+        "proxy must override Accept-Encoding to identity, got: {enc_body}"
+    );
+
+    // 2. Upstream ignoring identity and sending Content-Encoding: gzip -> 502 Bad Gateway
+    let gzip_resp = agent
+        .get(&format!("{}/gzip-resp", proxy.base_url))
+        .header("Authorization", &format!("Bearer {}", proxy.token))
+        .call()
+        .unwrap();
+    assert_eq!(
+        gzip_resp.status().as_u16(),
+        502,
+        "proxy must reject compressed upstream responses that cannot be scrubbed"
+    );
+
+    // 3. SSE streams live chunk-by-chunk with per-line secret scrubbing
+    let addr = proxy.base_url.trim_start_matches("http://");
+    let mut client = TcpStream::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        client,
+        "GET /sse HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        proxy.token
+    )
+    .unwrap();
+    client.flush().unwrap();
+
+    let mut reader = BufReader::new(client);
+    // Read HTTP response headers
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).unwrap();
+    assert!(status_line.contains("200"), "status: {status_line}");
+    let mut saw_chunked = false;
+    loop {
+        let mut h = String::new();
+        reader.read_line(&mut h).unwrap();
+        if h.trim().is_empty() {
+            break;
+        }
+        if h.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            saw_chunked = true;
+        }
+    }
+    assert!(saw_chunked, "SSE response must stream chunked");
+
+    // Read first SSE event BEFORE releasing the upstream server!
+    let mut first_payload = String::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for live SSE chunk");
+        first_payload.push_str(&line);
+        if first_payload.contains("data: token=") {
+            break;
+        }
+    }
+    assert!(
+        !first_payload.contains(real_api_key),
+        "SSE stream must scrub secret live: {first_payload}"
+    );
+    assert!(
+        first_payload.contains("[REDACTED]"),
+        "SSE stream must redact secret: {first_payload}"
+    );
+
+    // Now release the upstream server to emit the second event and close
+    sse_release_tx.send(()).unwrap();
+    let mut rest = String::new();
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => rest.push_str(&line),
+            Err(e) => panic!("error reading rest of SSE stream: {e}"),
+        }
+    }
+    assert!(rest.contains("data: [DONE]"), "rest: {rest}");
+
+    proxy.stop();
+    upstream_handle.join().unwrap();
+}
+
+#[test]
+fn sse_scrubs_secrets_across_long_chunk_boundaries_and_bounds_headers() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    use openpass::proxy::{ProxyConfig, RunningProxy};
+
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+    let real_api_key = "sk-boundary-secret-998877665544332211";
+
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "boundary-llm".into(),
+            description: "Boundary SSE test".into(),
+            preset: Some("custom".into()),
+            origins: vec!["https://llm.ai.e-infra.cz".into()],
+            headers: Some(BTreeMap::from([(
+                "Authorization".into(),
+                "Bearer {{secret}}".into(),
+            )])),
+            secret: Zeroizing::new(real_api_key.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Upstream returns one giant >270 KiB single-line SSE event with the secret straddling 256 KiB!
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = upstream_listener.accept() {
+            let cloned = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(cloned);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            // Place secret right across the 256 KiB boundary AND a 16 KiB read boundary (no newlines!)
+            let mut big_line = String::with_capacity(280 * 1024);
+            big_line.push_str("data: ");
+            big_line.push_str(&"A".repeat(262_130));
+            big_line.push_str(real_api_key);
+            big_line.push_str(&"B".repeat(16_380));
+            big_line.push_str(real_api_key);
+            big_line.push_str("END\n\n");
+            stream.write_all(big_line.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let entry = vault.load().unwrap().credentials["boundary-llm"].clone();
+    let mut proxy = RunningProxy::start_with_test_origin(
+        &entry,
+        format!("http://127.0.0.1:{upstream_port}"),
+        vec![entry.secret.clone()],
+        &ProxyConfig {
+            port: 0,
+            origin: None,
+            idle_timeout_secs: Some(60),
+        },
+    )
+    .unwrap();
+
+    // 1. Oversized header line without newline (>64 KiB) is rejected with 431
+    let addr = proxy.base_url.trim_start_matches("http://");
+    {
+        let mut bad = TcpStream::connect(addr).unwrap();
+        bad.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let huge = format!(
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nX-Huge: {}\r\n\r\n",
+            "X".repeat(70 * 1024)
+        );
+        let _ = bad.write_all(huge.as_bytes());
+        let mut resp = String::new();
+        let _ = bad.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 431"),
+            "expected 431, got: {resp}"
+        );
+    }
+
+    // 2. Oversized chunk-size header line (>256 bytes) is rejected with 400
+    {
+        let mut bad = TcpStream::connect(addr).unwrap();
+        bad.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let huge_chunk = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nTransfer-Encoding: chunked\r\n\r\n{};{}\r\n",
+            proxy.token,
+            "0",
+            "Z".repeat(400)
+        );
+        let _ = bad.write_all(huge_chunk.as_bytes());
+        let mut resp = String::new();
+        let _ = bad.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "expected 400, got: {resp}"
+        );
+    }
+
+    // 3. Long SSE line straddling 256 KiB and 16 KiB boundaries scrubs BOTH secrets completely
+    let mut client = TcpStream::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        client,
+        "GET /sse HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        proxy.token
+    )
+    .unwrap();
+    client.flush().unwrap();
+    let mut raw_resp = String::new();
+    client.read_to_string(&mut raw_resp).unwrap();
+    // Reassemble chunked body to verify the secret cannot be reconstructed across chunks
+    let body_part = raw_resp.split_once("\r\n\r\n").unwrap().1;
+    let mut reconstructed = String::new();
+    let mut rest = body_part;
+    while let Some((hex_line, after_hex)) = rest.split_once("\r\n") {
+        let len = usize::from_str_radix(hex_line.trim(), 16).unwrap();
+        if len == 0 {
+            break;
+        }
+        reconstructed.push_str(&after_hex[..len]);
+        rest = &after_hex[len + 2..];
+    }
+    assert!(reconstructed.contains("END"), "stream must complete");
+    assert!(
+        !reconstructed.contains(real_api_key),
+        "SSE stream leaked secret across chunk boundary!"
+    );
+    assert!(
+        reconstructed.matches("[REDACTED]").count() >= 2,
+        "expected both boundary secrets redacted"
+    );
+
+    proxy.stop();
+    upstream_handle.join().unwrap();
+}
+
+#[test]
+fn kerberos_links_clear_on_overwrite_disclose_on_rotate_and_match_exact_principal() {
+    use std::sync::Mutex;
+
+    use openpass::auth::OwnerAuthenticator;
+    use openpass::ssh::{SshRuntimeOptions, execute_credential_ssh_with_options};
+    use openpass::vault::{KerberosConfig, SshAuthMode, UpdateCredentialInput};
+
+    struct RecordingAuth(Arc<Mutex<Vec<String>>>);
+    impl OwnerAuthenticator for RecordingAuth {
+        fn authenticate(&self, reason: &str) -> openpass::error::Result<()> {
+            self.0.lock().unwrap().push(reason.to_string());
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let reasons = Arc::new(Mutex::new(Vec::<String>::new()));
+    let vault = VaultManager::new(
+        tmp.path().to_path_buf(),
+        Box::new(FileKeyStore::new(tmp.path().join("test-master.key"))),
+        Box::new(RecordingAuth(Arc::clone(&reasons))),
+    )
+    .unwrap();
+
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "einfra cz".into(),
+            description: "e-INFRA login".into(),
+            secret: Zeroizing::new("initial_pw_1111".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "meta-skirit".into(),
+            description: "MetaCentrum key".into(),
+            preset: Some("ssh".into()),
+            ssh: Some(SshConfig {
+                host: "skirit.metacentrum.cz".into(),
+                port: 22,
+                user: "yoncz".into(),
+                auth: SshAuthMode::Key,
+                known_hosts: None,
+                host_key: Some(
+                    "skirit.metacentrum.cz ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+                ),
+                allowed_commands: vec![],
+                kerberos: Some(KerberosConfig {
+                    principal: "yoncz@META".into(),
+                    ccache: None,
+                    renewable: "7d".into(),
+                    password_credential: Some("einfra cz".into()),
+                }),
+                control_persist_secs: None,
+            }),
+            secret: Zeroizing::new(TEST_SSH_KEY.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // P0 #3a: In-place rotation via update_credential preserves link AND discloses affected SSH host
+    reasons.lock().unwrap().clear();
+    vault
+        .update_credential(UpdateCredentialInput {
+            name: "einfra cz".into(),
+            secret: Some(Zeroizing::new("rotated_pw_2222".into())),
+            ..Default::default()
+        })
+        .unwrap();
+    let rotate_prompt = reasons.lock().unwrap().pop().unwrap();
+    assert!(
+        rotate_prompt.contains("meta-skirit (yoncz@skirit.metacentrum.cz:22)"),
+        "rotation Touch ID must disclose linked SSH destination: {rotate_prompt}"
+    );
+    assert_eq!(
+        vault.load().unwrap().credentials["meta-skirit"]
+            .ssh
+            .as_ref()
+            .unwrap()
+            .kerberos
+            .as_ref()
+            .unwrap()
+            .password_credential
+            .as_deref(),
+        Some("einfra cz")
+    );
+
+    // P0 #3b: Full replacement via save_credential(overwrite: true) clears inbound Kerberos links!
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "einfra cz".into(),
+            description: "Replaced with unrelated API token".into(),
+            secret: Zeroizing::new("unrelated_secret_3333".into()),
+            overwrite: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        vault.load().unwrap().credentials["meta-skirit"]
+            .ssh
+            .as_ref()
+            .unwrap()
+            .kerberos
+            .as_ref()
+            .unwrap()
+            .password_credential,
+        None,
+        "full overwrite must clear inbound Kerberos links"
+    );
+
+    // P1 #7: klist output with substring-matching principal (`yoncz@METACENTRUM`) and a service
+    // ticket containing `yoncz@META` must NOT falsely match default principal `yoncz@META`!
+    let fake_bin = tmp.path().join("fake-krb-substr");
+    let state_dir = tmp.path().join("krb-substr-state");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    write_script(
+        &fake_bin,
+        "klist",
+        r#"if [ "${1:-}" = "-s" ]; then exit 0; fi
+printf 'Ticket cache: FILE:/tmp/krb5cc\nDefault principal: yoncz@METACENTRUM\n\nValid starting     Expires            Service principal\n01/01/26 00:00:00  01/02/26 00:00:00  host/yoncz@META\n'
+"#,
+    );
+    write_script(
+        &fake_bin,
+        "kinit",
+        &format!(
+            r#"if [ "$1" = "-R" ]; then exit 1; fi
+printf '%s\n' "$*" > "{0}/kinit_ran"
+cat > /dev/null
+"#,
+            state_dir.display()
+        ),
+    );
+    let mock_ssh = write_script(
+        tmp.path(),
+        "mock-ssh-exact-princ.sh",
+        &format!(
+            "for a in \"$@\"; do last=\"$a\"; done\nPATH=\"{}:$PATH\" sh -c \"$last\"\n",
+            fake_bin.display()
+        ),
+    );
+    let entry = vault.load().unwrap().credentials["meta-skirit"].clone();
+    let out = execute_credential_ssh_with_options(
+        mock_ssh.to_str().unwrap(),
+        &entry,
+        &SshExecInput {
+            command: "echo ok".into(),
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        SshRuntimeOptions {
+            kinit_password: Some("fresh_krb_pw"),
+            kerberos: None,
+            control_dir: None,
+            askpass_bin: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert!(
+        state_dir.join("kinit_ran").exists(),
+        "substring/service-ticket klist match must not skip kinit"
+    );
+}
+
+#[test]
+fn tar_sync_rejects_malformed_pax_bounds_and_composed_symlink_escapes() {
+    use openpass::ssh::{
+        SshRuntimeOptions, SshSyncDirection, SshSyncInput, execute_credential_ssh_sync_with_options,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let vault_home = tmp.path().join("vault-home");
+    let vault = make_vault(&vault_home, true);
+    vault
+        .save_credential(ssh_save_input("sync-tar-hard", TEST_SSH_KEY, vec![]))
+        .unwrap();
+    let entry = vault.load().unwrap().credentials["sync-tar-hard"].clone();
+
+    // 1. Malformed PAX header with rec_len <= sp_rel + 1 ("1 a=b\n") must fail cleanly, NEVER panic!
+    let bad_pax_tar = tmp.path().join("bad-pax.tar.gz");
+    let st1 = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            r#"import gzip, struct
+def make_hdr(name, size, typeflag):
+    hdr = bytearray(512)
+    hdr[0:len(name)] = name.encode()
+    hdr[100:108] = b'0000644\x00'
+    hdr[108:116] = b'0000000\x00'
+    hdr[116:124] = b'0000000\x00'
+    hdr[124:136] = f'{{size:011o}}\x00'.encode()
+    hdr[136:148] = b'00000000000\x00'
+    hdr[148:156] = b'        '
+    hdr[156:157] = typeflag
+    hdr[257:263] = b'ustar\x00'
+    hdr[263:265] = b'00'
+    chksum = sum(hdr)
+    hdr[148:156] = f'{{chksum:06o}}\x00 '.encode()
+    return bytes(hdr)
+pax = b'1 a=b\n'
+pad = pax + b'\x00' * (512 - len(pax))
+with gzip.open({:?}, 'wb') as f:
+    f.write(make_hdr('pax', len(pax), b'x'))
+    f.write(pad)
+    f.write(make_hdr('ok.txt', 0, b'0'))
+    f.write(b'\x00' * 1024)
+"#,
+            bad_pax_tar
+        ))
+        .status()
+        .unwrap();
+    assert!(st1.success());
+    let bad_pax_ssh = write_script(
+        tmp.path(),
+        "bad-pax-ssh.sh",
+        &format!("cat '{}'\n", bad_pax_tar.display()),
+    );
+    let err1 = execute_credential_ssh_sync_with_options(
+        bad_pax_ssh.to_str().unwrap(),
+        &entry,
+        &SshSyncInput {
+            direction: SshSyncDirection::Download,
+            local_dir: tmp.path().join("dst-pax").display().to_string(),
+            remote_dir: "/remote".into(),
+            excludes: vec![],
+            max_bytes: None,
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        Some(&vault_home),
+        SshRuntimeOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err1.to_string().contains("corrupt PAX"),
+        "expected corrupt PAX error, got: {err1}"
+    );
+
+    // 2. Composed symlink chain: `a/b/s1 -> ..` then `s2 -> a/b/s1/../..` (lexically depth 0, resolves to `..`!)
+    let chain_tar = tmp.path().join("chain-symlink.tar.gz");
+    let st2 = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            r#"import tarfile
+tf = tarfile.open({:?}, 'w:gz')
+t1 = tarfile.TarInfo('a/b/s1'); t1.type = tarfile.SYMTYPE; t1.linkname = '..'; tf.addfile(t1)
+t2 = tarfile.TarInfo('s2'); t2.type = tarfile.SYMTYPE; t2.linkname = 'a/b/s1/../..'; tf.addfile(t2)
+tf.close()
+"#,
+            chain_tar
+        ))
+        .status()
+        .unwrap();
+    assert!(st2.success());
+    let chain_ssh = write_script(
+        tmp.path(),
+        "chain-ssh.sh",
+        &format!("cat '{}'\n", chain_tar.display()),
+    );
+    let err2 = execute_credential_ssh_sync_with_options(
+        chain_ssh.to_str().unwrap(),
+        &entry,
+        &SshSyncInput {
+            direction: SshSyncDirection::Download,
+            local_dir: tmp.path().join("dst-chain").display().to_string(),
+            remote_dir: "/remote".into(),
+            excludes: vec![],
+            max_bytes: None,
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        Some(&vault_home),
+        SshRuntimeOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err2.to_string().contains("escaping destination"),
+        "expected composed symlink escape rejection, got: {err2}"
+    );
+
+    // 3. Entry traversing through a symlink ancestor (`a/b -> ..` then `a/b/escape.txt`) is rejected
+    let anc_tar = tmp.path().join("anc-symlink.tar.gz");
+    let st3 = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            r#"import tarfile, io
+tf = tarfile.open({:?}, 'w:gz')
+t1 = tarfile.TarInfo('a/b'); t1.type = tarfile.SYMTYPE; t1.linkname = '..'; tf.addfile(t1)
+t2 = tarfile.TarInfo('a/b/escape.txt'); data = b'pwn'; t2.size = len(data); tf.addfile(t2, io.BytesIO(data))
+tf.close()
+"#,
+            anc_tar
+        ))
+        .status()
+        .unwrap();
+    assert!(st3.success());
+    let anc_ssh = write_script(
+        tmp.path(),
+        "anc-ssh.sh",
+        &format!("cat '{}'\n", anc_tar.display()),
+    );
+    let err3 = execute_credential_ssh_sync_with_options(
+        anc_ssh.to_str().unwrap(),
+        &entry,
+        &SshSyncInput {
+            direction: SshSyncDirection::Download,
+            local_dir: tmp.path().join("dst-anc").display().to_string(),
+            remote_dir: "/remote".into(),
+            excludes: vec![],
+            max_bytes: None,
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        Some(&vault_home),
+        SshRuntimeOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err3.to_string().contains("traversing symlink ancestor"),
+        "expected symlink ancestor rejection, got: {err3}"
+    );
+
+    // 4. Tar symlink pointing through a pre-existing local filesystem symlink escaping root is rejected
+    let dst_local_sym = tmp.path().join("dst-local-sym");
+    fs::create_dir_all(&dst_local_sym).unwrap();
+    std::os::unix::fs::symlink("../../outside", dst_local_sym.join("existing_escape")).unwrap();
+    let local_sym_tar = tmp.path().join("local-sym-target.tar.gz");
+    let st4 = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            r#"import tarfile
+tf = tarfile.open({:?}, 'w:gz')
+t1 = tarfile.TarInfo('s'); t1.type = tarfile.SYMTYPE; t1.linkname = 'existing_escape/secret'; tf.addfile(t1)
+tf.close()
+"#,
+            local_sym_tar
+        ))
+        .status()
+        .unwrap();
+    assert!(st4.success());
+    let local_sym_ssh = write_script(
+        tmp.path(),
+        "local-sym-ssh.sh",
+        &format!("cat '{}'\n", local_sym_tar.display()),
+    );
+    let err4 = execute_credential_ssh_sync_with_options(
+        local_sym_ssh.to_str().unwrap(),
+        &entry,
+        &SshSyncInput {
+            direction: SshSyncDirection::Download,
+            local_dir: dst_local_sym.display().to_string(),
+            remote_dir: "/remote".into(),
+            excludes: vec![],
+            max_bytes: None,
+            sudo: false,
+            timeout_secs: Some(15),
+        },
+        None,
+        &[],
+        Some(&vault_home),
+        SshRuntimeOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err4.to_string().contains("escaping destination"),
+        "expected existing local symlink escape rejection, got: {err4}"
+    );
+}
+
+#[test]
+fn pinned_ssh_disables_global_known_hosts_and_same_second_fingerprint_changes() {
+    use openpass::ssh::{SshRuntimeOptions, execute_credential_ssh_with_options};
+    use openpass::vault::UpdateCredentialInput;
+
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+
+    // 1. Pinned SSH passes GlobalKnownHostsFile=/dev/null alongside UserKnownHostsFile
+    let mut pinned_in = ssh_save_input("pinned-ghk", TEST_SSH_KEY, vec![]);
+    pinned_in.ssh.as_mut().unwrap().host_key =
+        Some("[185.32.162.110]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into());
+    vault.save_credential(pinned_in).unwrap();
+    let entry = vault.load().unwrap().credentials["pinned-ghk"].clone();
+    let args_file = tmp.path().join("ssh_args_ghk");
+    let mock_ssh = write_script(
+        tmp.path(),
+        "mock-ghk-ssh.sh",
+        &format!(
+            "for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\n",
+            args_file.display()
+        ),
+    );
+    execute_credential_ssh_with_options(
+        mock_ssh.to_str().unwrap(),
+        &entry,
+        &SshExecInput {
+            command: "true".into(),
+            sudo: false,
+            timeout_secs: Some(10),
+        },
+        None,
+        &[],
+        SshRuntimeOptions::default(),
+    )
+    .unwrap();
+    let recorded = fs::read_to_string(&args_file).unwrap();
+    assert!(
+        recorded.contains("GlobalKnownHostsFile=/dev/null"),
+        "pinned SSH must disable global known_hosts: {recorded}"
+    );
+
+    // 2. Credential state fingerprint changes immediately on same-second rotation
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "fast-rot".into(),
+            description: "Fast rotation".into(),
+            preset: Some("custom".into()),
+            origins: vec!["https://api.example.com".into()],
+            secret: Zeroizing::new("secret_v1_aaaa".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let broker = Broker::new(make_vault(tmp.path(), true));
+    let fp1 = broker
+        .credential_state_fingerprint("fast-rot")
+        .unwrap()
+        .unwrap();
+    vault
+        .update_credential(UpdateCredentialInput {
+            name: "fast-rot".into(),
+            secret: Some(Zeroizing::new("secret_v2_bbbb".into())),
+            ..Default::default()
+        })
+        .unwrap();
+    let fp2 = broker
+        .credential_state_fingerprint("fast-rot")
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        fp1, fp2,
+        "same-second secret rotation must change state fingerprint"
+    );
+
+    // 3. Moving an identical key-value pair between headers and query_params changes fingerprint
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "hdr-vs-qp".into(),
+            description: "Header auth".into(),
+            preset: Some("custom".into()),
+            origins: vec!["https://api.example.com".into()],
+            headers: Some(BTreeMap::from([("key".into(), "{{secret}}".into())])),
+            query_params: Some(BTreeMap::new()),
+            secret: Zeroizing::new("secret_map_sep_1234".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let fp_hdr = broker
+        .credential_state_fingerprint("hdr-vs-qp")
+        .unwrap()
+        .unwrap();
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "hdr-vs-qp".into(),
+            description: "Query param auth".into(),
+            preset: Some("custom".into()),
+            origins: vec!["https://api.example.com".into()],
+            headers: Some(BTreeMap::new()),
+            query_params: Some(BTreeMap::from([("key".into(), "{{secret}}".into())])),
+            secret: Zeroizing::new("secret_map_sep_1234".into()),
+            overwrite: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let fp_qp = broker
+        .credential_state_fingerprint("hdr-vs-qp")
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        fp_hdr, fp_qp,
+        "moving key-value pair between headers and query_params must change fingerprint"
+    );
+}
+
+#[test]
+fn sse_scrubs_multiline_short_line_secret_split_across_reads() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    use openpass::proxy::{ProxyConfig, RunningProxy};
+
+    let tmp = TempDir::new().unwrap();
+    let vault = make_vault(tmp.path(), true);
+    let multiline_short = "alpha01\nbeta02\ngamma03";
+    let multiline_long_first = "LONG_FIRST_LINE_OVER_SIXTEEN_BYTES_9988\ns1\ns2";
+
+    // Store both a short-line multiline secret and a >=16-byte-first-line + short-tail secret
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "short-multiline".into(),
+            description: "Multiline secret with short lines".into(),
+            secret: Zeroizing::new(multiline_short.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "long-first-multiline".into(),
+            description: "Multiline secret with >=16 byte first line and short tail".into(),
+            secret: Zeroizing::new(multiline_long_first.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    vault
+        .save_credential(SaveCredentialInput {
+            name: "ml-llm".into(),
+            description: "Streaming LLM".into(),
+            preset: Some("custom".into()),
+            origins: vec!["https://llm.ai.e-infra.cz".into()],
+            headers: Some(BTreeMap::from([(
+                "Authorization".into(),
+                "Bearer {{secret}}".into(),
+            )])),
+            secret: Zeroizing::new("sk-ml-api-key-9999".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = upstream_listener.accept() {
+            let cloned = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(cloned);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            // 1. Short-line multiline secret split across reads
+            stream.write_all(b"data: prefix\nalpha01\n").unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            stream.write_all(b"beta02\ngamma03\nmid:").unwrap();
+            // 2. Long (>=16 byte) first line followed by short lines split across reads
+            stream
+                .write_all(b"LONG_FIRST_LINE_OVER_SIXTEEN_BYTES_9988\n")
+                .unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            stream.write_all(b"s1\ns2\ndata: done\n\n").unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let data = vault.load().unwrap();
+    let entry = data.credentials["ml-llm"].clone();
+    let all_secrets: Vec<Zeroizing<String>> = data
+        .credentials
+        .values()
+        .map(|e| e.secret.clone())
+        .collect();
+    let mut proxy = RunningProxy::start_with_test_origin(
+        &entry,
+        format!("http://127.0.0.1:{upstream_port}"),
+        all_secrets,
+        &ProxyConfig {
+            port: 0,
+            origin: None,
+            idle_timeout_secs: Some(60),
+        },
+    )
+    .unwrap();
+
+    let addr = proxy.base_url.trim_start_matches("http://");
+    let mut client = TcpStream::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        client,
+        "GET /sse HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        proxy.token
+    )
+    .unwrap();
+    client.flush().unwrap();
+
+    let mut raw_resp = String::new();
+    client.read_to_string(&mut raw_resp).unwrap();
+    let body_part = raw_resp.split_once("\r\n\r\n").unwrap().1;
+    let mut reconstructed = String::new();
+    let mut rest = body_part;
+    while let Some((hex_line, after_hex)) = rest.split_once("\r\n") {
+        let len = usize::from_str_radix(hex_line.trim(), 16).unwrap();
+        if len == 0 {
+            break;
+        }
+        reconstructed.push_str(&after_hex[..len]);
+        rest = &after_hex[len + 2..];
+    }
+
+    assert!(reconstructed.contains("data: prefix"));
+    assert!(reconstructed.contains("data: done"));
+    assert!(
+        reconstructed.matches("[REDACTED]").count() >= 2,
+        "expected both multiline secrets to be redacted: {reconstructed:?}"
+    );
+    assert!(
+        !reconstructed.contains("alpha01")
+            && !reconstructed.contains("beta02")
+            && !reconstructed.contains("gamma03")
+            && !reconstructed.contains("LONG_FIRST_LINE_OVER_SIXTEEN_BYTES_9988")
+            && !reconstructed.contains("\ns1\ns2"),
+        "multiline secret leaked across SSE read boundary: {reconstructed:?}"
+    );
+
+    proxy.stop();
+    upstream_handle.join().unwrap();
 }

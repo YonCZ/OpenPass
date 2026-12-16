@@ -5,6 +5,7 @@ pub mod error;
 pub mod http;
 pub mod mcp;
 pub mod presets;
+pub mod proxy;
 pub mod reveal;
 pub mod runner;
 pub mod scrub;

@@ -3,17 +3,19 @@ use std::io::{BufRead, Write};
 use serde_json::{Value, json};
 
 use crate::broker::{
-    Broker, CliProxyRequest, HttpProxyRequest, SaveFromFilesRequest, SshDownloadRequest,
-    SshExecRequest, SshUploadRequest, UpdateCredentialRequest,
+    Broker, CliProxyRequest, HttpProxyRequest, ProxyStartRequest, ProxyStopRequest,
+    SaveFromFilesRequest, SshBootstrapRequest, SshDownloadRequest, SshExecRequest, SshSyncRequest,
+    SshUploadRequest, UpdateCredentialRequest,
 };
 use crate::daemon::{DaemonClient, RpcRequest, RpcResponse};
+use crate::vault::RevealField;
 
 const SERVER_INSTRUCTIONS: &str = "\
-OpenPass is the user's local encrypted credential vault and API/CLI proxy. \
+OpenPass is the user's local encrypted credential vault and API/CLI/SSH proxy. \
 Agents NEVER see raw secrets — OpenPass injects them internally and scrubs all outputs.\n\
 Workflow:\n\
 1. Always call `openpass_list` first when a task needs external credentials or when the user asks to find/show one of their own passwords.\n\
-2. Use `openpass_http` for HTTPS API calls (supports header and query-string auth templates), `openpass_run` for allowlisted CLIs (supports one `credential` or multiple `credentials`), `openpass_ssh` for remote commands (pass `sudo: true` when `has_sudo_password: true`, or `one_time_sudo_file`), and `openpass_ssh_upload` / `openpass_ssh_download` to transfer files to/from a VPS (with optional `sudo: true` and `render_secrets: true` to substitute `{{cred:Name}}` placeholders into remote `.env`/config files without exposing secrets). File transfers require empty `allowed_commands`. Only deployment secrets whose `render_targets` include the exact SSH user@host:port can be rendered. Only `openpass_ssh*` tools can use SSH; `openpass_run` always blocks ssh, scp, and rsync.\n\
+2. Use `openpass_http` for HTTPS API calls (header and query-string auth templates), `openpass_proxy_start` / `openpass_proxy_stop` for a temporary `127.0.0.1` loopback HTTP auth proxy (so local Python/Node SDKs can call an API with a dummy token without seeing the real key), `openpass_run` for allowlisted CLIs (one `credential` or multiple `credentials`), `openpass_ssh` for remote commands (supports key or password auth, automatic Kerberos `kinit` ticket refresh for HPC clusters, `sudo: true`, and ControlMaster reuse), `openpass_ssh_upload` / `openpass_ssh_download` for single files (with `render_secrets: true` for `{{cred:Name}}` templating), `openpass_ssh_sync` for whole directory upload/download, and `openpass_ssh_bootstrap` to generate a vault-managed ed25519 key and install it onto a server using an existing saved login password (one Touch ID prompt). File/directory transfers require empty `allowed_commands`. Only `openpass_ssh*` tools can use SSH; `openpass_run` always blocks ssh, scp, and rsync.\n\
 3. If the user asks to find or see one of their passwords (e.g. 'find my Google password'):\n\
    - Call `openpass_list` with a `query`.\n\
    - If multiple entries match, list the options (name, description, username) and ask the user which one to show.\n\
@@ -26,11 +28,11 @@ Never ask for a sign-in page or URL field. \
 Then pass the returned file paths to `openpass_save_from_file` (with a matching `preset` for APIs/CLIs, or omit `preset`/`origins` for plain login passwords). \
 The user confirms with Touch ID and OpenPass deletes the temp files automatically.\n\
    - If using once: call `request_secret` with `delivery: \"file\"` for the token, then pass the returned path as `one_time_secret_file` to `openpass_http` or `openpass_run`.\n\
-5. Overwrite, rename, & delete protection (mandatory):\n\
-   - To rename an entry or edit its description, username, tags, or extra_env WITHOUT re-entering the secret, use `openpass_update`.\n\
+5. Updating, rotating passwords, & delete protection (mandatory):\n\
+   - To rename an entry, edit metadata/SSH/Kerberos/CLIs, OR rotate just the password/token on an existing entry without re-entering metadata, use `openpass_update` (for password rotation: confirm Yes/No first, collect only `secret` via `request_secret(delivery: \"file\")`, and pass `secret_file` to `openpass_update`).\n\
    - `openpass_save_from_file` refuses to overwrite an existing credential unless `overwrite: true` is set.\n\
-   - Before replacing an existing credential or calling `openpass_delete`, ALWAYS ask the user an explicit Yes/No question naming the exact entry (and email/username if present), e.g. \"An entry named 'X' (user@example.com) already exists. Are you sure you want to replace its password with a new one? (Yes / No)\".\n\
-   - Only pass `overwrite: true` (or call `openpass_delete`) after the user explicitly replies Yes.\n\
+   - Before replacing an existing credential's secret or calling `openpass_delete`, ALWAYS ask the user an explicit Yes/No question naming the exact entry (and email/username if present), e.g. \"An entry named 'X' (user@example.com) already exists. Are you sure you want to replace its password with a new one? (Yes / No)\".\n\
+   - Only pass `overwrite: true` / `secret_file` (or call `openpass_delete`) after the user explicitly replies Yes.\n\
    - If `openpass_save_from_file` returns a `retry_token` on a duplicate-name or validation error, retry within two minutes with only `retry_token` and corrected fields, including `overwrite: true` only after confirmation. Omitted metadata is retained. Do not resend deleted file paths.\n\
 Never ask the user to paste secrets into chat or `.env`.";
 
@@ -72,7 +74,7 @@ impl McpBackend for Broker {
             RpcRequest::SaveFromFiles(input) => {
                 crate::daemon::wrap(self.save_from_files(*input), RpcResponse::Saved)
             }
-            RpcRequest::Update(input) => match self.update(input) {
+            RpcRequest::Update(input) => match self.update(*input) {
                 Ok(s) => RpcResponse::Updated(s),
                 Err(crate::error::OpenPassError::AlreadyExists(msg)) => RpcResponse::Error {
                     code: "already_exists".into(),
@@ -97,13 +99,23 @@ impl McpBackend for Broker {
             RpcRequest::Reveal {
                 name,
                 sudo_password,
-            } => match self.reveal(&name, sudo_password) {
-                Ok(r) => RpcResponse::Revealed(r),
-                Err(e) => RpcResponse::Error {
-                    code: "reveal_failed".into(),
-                    message: e.to_string(),
-                },
-            },
+                kinit_password,
+            } => {
+                let field = if kinit_password {
+                    RevealField::KinitPassword
+                } else if sudo_password {
+                    RevealField::SudoPassword
+                } else {
+                    RevealField::Secret
+                };
+                match self.reveal(&name, field) {
+                    Ok(r) => RpcResponse::Revealed(r),
+                    Err(e) => RpcResponse::Error {
+                        code: "reveal_failed".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             RpcRequest::Http(input) => match self.http_request(input) {
                 Ok(r) => RpcResponse::Http(r),
                 Err(e) => RpcResponse::Error {
@@ -175,6 +187,74 @@ impl McpBackend for Broker {
                     message: e.to_string(),
                 },
             },
+            RpcRequest::SshSync(input) => match self.ssh_sync(input) {
+                Ok(r) => RpcResponse::SshSync(r),
+                Err(crate::error::OpenPassError::SshNotAllowed(msg)) => RpcResponse::Error {
+                    code: "ssh_not_allowed".into(),
+                    message: msg,
+                },
+                Err(crate::error::OpenPassError::HostKeyMismatch(msg)) => RpcResponse::Error {
+                    code: "host_key_mismatch".into(),
+                    message: msg,
+                },
+                Err(crate::error::OpenPassError::NotFound(msg)) => RpcResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("credential not found: {msg}"),
+                },
+                Err(e) => RpcResponse::Error {
+                    code: "ssh_sync_failed".into(),
+                    message: e.to_string(),
+                },
+            },
+            RpcRequest::SshBootstrap(input) => match self.ssh_bootstrap(*input) {
+                Ok(r) => RpcResponse::SshBootstrap(r),
+                Err(crate::error::OpenPassError::AlreadyExists(msg)) => RpcResponse::Error {
+                    code: "already_exists".into(),
+                    message: msg,
+                },
+                Err(crate::error::OpenPassError::AuthDenied) => RpcResponse::Error {
+                    code: "auth_denied".into(),
+                    message: "owner authentication denied or cancelled".into(),
+                },
+                Err(crate::error::OpenPassError::HostKeyMismatch(msg)) => RpcResponse::Error {
+                    code: "host_key_mismatch".into(),
+                    message: msg,
+                },
+                Err(crate::error::OpenPassError::NotFound(msg)) => RpcResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("credential not found: {msg}"),
+                },
+                Err(e) => RpcResponse::Error {
+                    code: "ssh_bootstrap_failed".into(),
+                    message: e.to_string(),
+                },
+            },
+            RpcRequest::ProxyStart(input) => match self.proxy_start(input) {
+                Ok(r) => RpcResponse::ProxyStarted(r),
+                Err(crate::error::OpenPassError::OriginNotAllowed(msg)) => RpcResponse::Error {
+                    code: "origin_not_allowed".into(),
+                    message: msg,
+                },
+                Err(crate::error::OpenPassError::NotFound(msg)) => RpcResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("credential not found: {msg}"),
+                },
+                Err(e) => RpcResponse::Error {
+                    code: "proxy_start_failed".into(),
+                    message: e.to_string(),
+                },
+            },
+            RpcRequest::ProxyStop(input) => match self.proxy_stop(input) {
+                Ok(r) => RpcResponse::ProxyStopped(r),
+                Err(e) => RpcResponse::Error {
+                    code: "proxy_stop_failed".into(),
+                    message: e.to_string(),
+                },
+            },
+            RpcRequest::Invalidate { name } => {
+                self.invalidate_sessions(name.as_deref());
+                RpcResponse::Invalidated
+            }
             RpcRequest::Shutdown => RpcResponse::Stopping,
         }
     }
@@ -448,6 +528,88 @@ impl<B: McpBackend> McpServer<B> {
                 },
                 Err(e) => tool_err(id, "invalid_params", &format!("invalid arguments: {e}")),
             },
+            "openpass_ssh_sync" => match serde_json::from_value::<SshSyncRequest>(args) {
+                Ok(req) => match self.backend.call(RpcRequest::SshSync(req)) {
+                    RpcResponse::SshSync(out) => {
+                        let structured = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                        let verb = match out.direction {
+                            crate::ssh::SshSyncDirection::Upload => "uploaded",
+                            crate::ssh::SshSyncDirection::Download => "downloaded",
+                        };
+                        let mut text = format!(
+                            "exit_code: {} ({verb} {} entries, {} archive bytes between {} and {})",
+                            out.exit_code,
+                            out.files_transferred,
+                            out.bytes_transferred,
+                            out.local_dir,
+                            out.remote_dir
+                        );
+                        if out.timed_out {
+                            text.push_str(" (TIMED OUT)");
+                        }
+                        if !out.stdout.is_empty() {
+                            text.push_str("\n--- stdout ---\n");
+                            text.push_str(&out.stdout);
+                        }
+                        if !out.stderr.is_empty() {
+                            text.push_str("\n--- stderr ---\n");
+                            text.push_str(&out.stderr);
+                        }
+                        ssh_result(id, text, structured, out.exit_code, out.timed_out)
+                    }
+                    RpcResponse::Error { code, message } => tool_err(id, &code, &message),
+                    _ => tool_err(id, "internal_error", "unexpected daemon reply"),
+                },
+                Err(e) => tool_err(id, "invalid_params", &format!("invalid arguments: {e}")),
+            },
+            "openpass_ssh_bootstrap" => match serde_json::from_value::<SshBootstrapRequest>(args) {
+                Ok(req) => match self.backend.call(RpcRequest::SshBootstrap(Box::new(req))) {
+                    RpcResponse::SshBootstrap(out) => {
+                        let structured = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                        let text = serde_json::to_string_pretty(&structured).unwrap_or_default();
+                        tool_ok(id, text, structured)
+                    }
+                    RpcResponse::Error { code, message } => tool_err(id, &code, &message),
+                    _ => tool_err(id, "internal_error", "unexpected daemon reply"),
+                },
+                Err(e) => tool_err(id, "invalid_params", &format!("invalid arguments: {e}")),
+            },
+            "openpass_proxy_start" => match serde_json::from_value::<ProxyStartRequest>(args) {
+                Ok(req) => match self.backend.call(RpcRequest::ProxyStart(req)) {
+                    RpcResponse::ProxyStarted(out) => {
+                        let structured = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                        let text = format!(
+                            "Started local loopback auth proxy '{}' for '{}' -> {}\nbase_url: {}\ntoken: {}\nidle_timeout_secs: {}",
+                            out.proxy_id,
+                            out.credential,
+                            out.origin,
+                            out.base_url,
+                            out.token,
+                            out.idle_timeout_secs
+                        );
+                        tool_ok(id, text, structured)
+                    }
+                    RpcResponse::Error { code, message } => tool_err(id, &code, &message),
+                    _ => tool_err(id, "internal_error", "unexpected daemon reply"),
+                },
+                Err(e) => tool_err(id, "invalid_params", &format!("invalid arguments: {e}")),
+            },
+            "openpass_proxy_stop" => match serde_json::from_value::<ProxyStopRequest>(args) {
+                Ok(req) => match self.backend.call(RpcRequest::ProxyStop(req)) {
+                    RpcResponse::ProxyStopped(out) => {
+                        let structured = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                        let text = if out.stopped {
+                            format!("Stopped loopback proxy '{}'.", out.proxy_id)
+                        } else {
+                            format!("Loopback proxy '{}' was not running.", out.proxy_id)
+                        };
+                        tool_ok(id, text, structured)
+                    }
+                    RpcResponse::Error { code, message } => tool_err(id, &code, &message),
+                    _ => tool_err(id, "internal_error", "unexpected daemon reply"),
+                },
+                Err(e) => tool_err(id, "invalid_params", &format!("invalid arguments: {e}")),
+            },
             "openpass_save_from_file" => {
                 match serde_json::from_value::<SaveFromFilesRequest>(args) {
                     Ok(req) => match self.backend.call(RpcRequest::SaveFromFiles(Box::new(req))) {
@@ -476,7 +638,7 @@ impl<B: McpBackend> McpServer<B> {
                 }
             }
             "openpass_update" => match serde_json::from_value::<UpdateCredentialRequest>(args) {
-                Ok(req) => match self.backend.call(RpcRequest::Update(req)) {
+                Ok(req) => match self.backend.call(RpcRequest::Update(Box::new(req))) {
                     RpcResponse::Updated(summary) => {
                         let structured = json!({ "updated": true, "credential": summary });
                         let text = serde_json::to_string_pretty(&structured).unwrap_or_default();
@@ -491,20 +653,27 @@ impl<B: McpBackend> McpServer<B> {
                 let Some(cred_name) = args.get("name").and_then(|v| v.as_str()) else {
                     return tool_err(id, "invalid_params", "missing required 'name' argument");
                 };
-                let sudo_password = match args.get("field").and_then(|v| v.as_str()) {
-                    None | Some("secret") => false,
-                    Some("sudo_password") => true,
+                let (sudo_password, kinit_password) = match args
+                    .get("field")
+                    .and_then(|v| v.as_str())
+                {
+                    None | Some("secret") => (false, false),
+                    Some("sudo_password") => (true, false),
+                    Some("kinit_password") => (false, true),
                     Some(other) => {
                         return tool_err(
                             id,
                             "invalid_params",
-                            &format!("unsupported reveal field '{other}'; use 'secret' or 'sudo_password'"),
+                            &format!(
+                                "unsupported reveal field '{other}'; use 'secret', 'sudo_password', or 'kinit_password'"
+                            ),
                         );
                     }
                 };
                 match self.backend.call(RpcRequest::Reveal {
                     name: cred_name.to_string(),
                     sudo_password,
+                    kinit_password,
                 }) {
                     RpcResponse::Revealed(out) => {
                         let structured = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
@@ -683,15 +852,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "openpass_ssh",
-            "description": "Run a command on a remote host (VPS, server) over SSH using a private key stored in the OpenPass vault, with optional `sudo` escalation using a saved or one-time sudo password. The key is written to a private temp file for the duration of the command, then wiped and deleted. When `sudo: true` is set (or `one_time_sudo_file` is passed), OpenPass pipes the sudo password directly to `sudo -S` and closes stdin before the command runs so neither the command nor the agent can see it. Host key verification is always strict. Requires a credential saved with an `ssh` config. ssh, scp, and rsync remain blocked in openpass_run.",
+            "description": "Run a command on a remote host (VPS, HPC cluster, server) over SSH using a vault-stored private key or password (`auth: \"password\"` via SSH_ASKPASS), with optional automatic Kerberos (`kinit`) ticket refresh, `sudo` escalation, and OpenSSH ControlMaster connection reuse. Host key verification is always strict. Requires a credential with an `ssh` config. ssh, scp, and rsync remain blocked in openpass_run.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "credential": { "type": "string", "description": "Saved credential name from openpass_list that has an ssh config." },
                     "name": { "type": "string", "description": "Alias for `credential`." },
-                    "command": { "type": "string", "description": "Remote shell command, e.g. 'uptime', 'docker ps', or (with sudo: true) 'nginx -t && systemctl reload nginx'. Must match one of allowed_commands when that allowlist is set." },
+                    "command": { "type": "string", "description": "Remote shell command, e.g. 'uptime', 'qstat -u $USER', or (with sudo: true) 'nginx -t && systemctl reload nginx'. Must match one of allowed_commands when that allowlist is set." },
                     "sudo": { "type": "boolean", "default": false, "description": "Run the remote command as root via `sudo -S` using the credential's saved sudo password (when `has_sudo_password: true` in openpass_list) or `one_time_sudo_file`." },
                     "one_time_sudo_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing a one-time sudo password (implies sudo: true; deleted immediately after use)." },
+                    "kerberos": { "type": "boolean", "description": "Optional override for Kerberos ticket auto-refresh (defaults to true whenever `ssh.kerberos` is configured on the credential; pass false to skip kinit for this call)." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 }
                 },
                 "required": ["command"],
@@ -735,6 +905,89 @@ fn tool_definitions() -> Value {
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 }
                 },
                 "required": ["remote_path", "local_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "openpass_ssh_sync",
+            "description": "Synchronize a whole directory tree between local disk and a remote SSH host via compressed tar streaming (default 50 MiB limit, max 100 MiB). Supports `direction: \"upload\"` or `\"download\"`, `excludes` patterns (e.g. [\".git\", \"__pycache__\", \"*.sif\"]), and `sudo: true`. Requires an SSH credential with empty `allowed_commands`. Strictly blocks path traversal, device nodes, and escaping symlinks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "credential": { "type": "string", "description": "Saved SSH credential name from openpass_list." },
+                    "name": { "type": "string", "description": "Alias for `credential`." },
+                    "direction": { "type": "string", "enum": ["upload", "download"], "description": "Whether to upload `local_dir` -> `remote_dir` or download `remote_dir` -> `local_dir`." },
+                    "local_dir": { "type": "string", "description": "Local directory path (must be outside the OpenPass vault directory)." },
+                    "remote_dir": { "type": "string", "description": "Remote directory path (supports leading `~/`)." },
+                    "excludes": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional tar exclude patterns, e.g. [\".git\", \"__pycache__\", \"*.sif\"]."
+                    },
+                    "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 104857600, "description": "Optional compressed archive byte cap (default 50 MiB, max 100 MiB)." },
+                    "sudo": { "type": "boolean", "default": false, "description": "Run remote tar extraction/archiving as root via sudo." },
+                    "one_time_sudo_file": { "type": "string", "description": "Optional temp file path containing a one-time sudo password." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 }
+                },
+                "required": ["direction", "local_dir", "remote_dir"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "openpass_ssh_bootstrap",
+            "description": "Generate a fresh ed25519 SSH keypair inside the OpenPass vault, install its public key onto a remote server via password SSH (using a saved login credential like `einfra cz` or a `one_time_password_file`), pin the server's host key, and save the resulting key-based SSH credential — all in one Touch ID-approved step with zero plaintext private keys left on disk. Optional `kerberos` config wires up automatic `kinit` ticket renewal on the new SSH credential.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Name for the new key-based SSH credential (e.g. 'metacentrum-skirit')." },
+                    "description": { "type": "string", "description": "Human-readable description of the server and access." },
+                    "host": { "type": "string", "description": "SSH hostname, IPv4, or IPv6 address." },
+                    "user": { "type": "string", "description": "SSH username." },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 22 },
+                    "password_credential": { "type": "string", "description": "Name of an existing saved login password credential in OpenPass to authenticate the one-time key installation (mutually exclusive with `one_time_password_file`)." },
+                    "one_time_password_file": { "type": "string", "description": "Temp file path from request_secret(delivery: 'file') for one-time bootstrap auth (deleted immediately)." },
+                    "known_hosts": { "type": "string", "description": "Optional known_hosts file path." },
+                    "host_key": { "type": "string", "description": "Optional pinned known_hosts line. When omitted and `known_hosts` is unset, OpenPass scans the host key and shows its SHA256 fingerprint in the Touch ID prompt." },
+                    "allowed_commands": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional command-prefix allowlist on the new SSH credential."
+                    },
+                    "kerberos": kerberos_config_schema(),
+                    "control_persist_secs": { "type": "integer", "minimum": 0, "maximum": 3600, "description": "Optional OpenSSH ControlPersist duration in seconds (0 disables multiplexing; default 300)." },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "overwrite": { "type": "boolean", "default": false, "description": "Only set true after explicit Yes/No confirmation if `name` already exists." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 }
+                },
+                "required": ["name", "description", "host", "user"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "openpass_proxy_start",
+            "description": "Start a temporary local `127.0.0.1` HTTP auth proxy for a saved API credential (e.g. OpenAI, Anthropic, e-INFRA LLM gateway). Returns a `base_url` and throwaway `token` so local Python/Node harnesses and SDKs (`OPENAI_BASE_URL`, `OPENAI_API_KEY`) can call the upstream API at full concurrency without ever reading or seeing the real API key. Upstream responses are scrubbed and redirects are blocked. Auto-stops after `idle_timeout_secs` (default 1800s).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "credential": { "type": "string", "description": "Saved API credential name from openpass_list (must have at least one HTTPS origin)." },
+                    "name": { "type": "string", "description": "Alias for `credential`." },
+                    "origin": { "type": "string", "description": "Required only if the credential has multiple allowed origins; must match one of them." },
+                    "port": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0, "description": "Local loopback port (0 = pick a free ephemeral port)." },
+                    "idle_timeout_secs": { "type": "integer", "minimum": 30, "maximum": 14400, "default": 1800, "description": "Seconds of inactivity before the proxy stops automatically." }
+                },
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "openpass_proxy_stop",
+            "description": "Stop a running local loopback HTTP auth proxy started with `openpass_proxy_start`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "proxy_id": { "type": "string", "description": "The `proxy_id` returned by `openpass_proxy_start`." }
+                },
+                "required": ["proxy_id"],
                 "additionalProperties": false
             }
         },
@@ -785,8 +1038,9 @@ fn tool_definitions() -> Value {
                         "description": "Optional allowlisted CLI binaries for openpass_run (overrides preset default)."
                     },
                     "render_targets": { "type": "array", "items": { "type": "string" }, "description": "Optional SSH destination policy for `{{cred:Name}}` upload rendering. Default (empty): API/service/CLI/env credentials render to any saved SSH server while personal login passwords stay excluded. Pass `[\"*\"]` to allow rendering to any saved SSH server, `[\"none\"]` to disable rendering, or exact `user@host:port` strings to pin specific servers. SSH keys can never be rendered." },
-                    "ssh": ssh_config_schema("Optional SSH config for openpass_ssh (host and user required). Secret becomes the PEM private key."),
+                    "ssh": ssh_config_schema("Optional SSH config for openpass_ssh (host and user required). Uses PEM private key when auth='key' (default) or single-line password when auth='password'."),
                     "sudo_password_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing the remote sudo password for an SSH credential (requires `ssh`; deleted immediately after save)." },
+                    "kinit_password_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') containing a dedicated Kerberos kinit password for an SSH credential (requires `ssh`; deleted immediately after save)." },
                     "overwrite": {
                         "type": "boolean",
                         "default": false,
@@ -798,7 +1052,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "openpass_update",
-            "description": "Rename an existing credential, edit its non-secret metadata (description, username/email, tags, extra_env, ssh), or set/clear the remote sudo password on an SSH credential WITHOUT re-entering or exposing the primary secret. Refuses to rename onto an already-existing name. Requires Touch ID / macOS password confirmation.",
+            "description": "Rename an existing credential, edit its metadata (description, username/email, tags, extra_env, allowed_clis, ssh/kerberos), rotate its primary secret via `secret_file` (without re-entering metadata!), or set/clear SSH sudo/Kerberos passwords. ALWAYS ask the user a clear Yes/No confirmation question before replacing a secret with `secret_file`. Requires Touch ID / macOS password confirmation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -816,10 +1070,19 @@ fn tool_definitions() -> Value {
                         "additionalProperties": { "type": "string" },
                         "description": "Optional replacement map of non-secret companion env vars (e.g. CLOUDFLARE_ACCOUNT_ID)."
                     },
+                    "allowed_clis": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional replacement list of allowlisted CLI binaries for openpass_run."
+                    },
                     "render_targets": { "type": "array", "items": { "type": "string" }, "description": "Optional SSH destination policy for `{{cred:Name}}` upload rendering. Default (empty): API/service/CLI/env credentials render to any saved SSH server while personal login passwords stay excluded. Pass `[\"*\"]` to allow rendering to any saved SSH server, `[\"none\"]` to disable rendering, or exact `user@host:port` strings to pin specific servers. SSH keys can never be rendered." },
-                    "ssh": ssh_config_schema("Optional replacement SSH config for openpass_ssh (host and user required)."),
+                    "ssh": ssh_config_schema("Optional replacement SSH config for openpass_ssh (host and user required). Can attach `auth: 'password'` to an existing login password credential or configure `kerberos` auto-refresh."),
+                    "clear_ssh": { "type": "boolean", "default": false, "description": "Set to true to remove the SSH config (and any companion sudo/kinit passwords) from this credential." },
+                    "secret_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') to rotate/replace ONLY the primary secret while keeping all existing metadata untouched (ask Yes/No confirmation first; deleted immediately after use)." },
                     "sudo_password_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') to save or replace the remote sudo password on an SSH credential (deleted immediately after use)." },
-                    "clear_sudo_password": { "type": "boolean", "default": false, "description": "Set to true to remove the saved remote sudo password from an SSH credential." }
+                    "clear_sudo_password": { "type": "boolean", "default": false, "description": "Set to true to remove the saved remote sudo password from an SSH credential." },
+                    "kinit_password_file": { "type": "string", "description": "Optional temp file path from request_secret(delivery: 'file') to save or replace the Kerberos kinit password on an SSH credential (deleted immediately after use)." },
+                    "clear_kinit_password": { "type": "boolean", "default": false, "description": "Set to true to remove the saved Kerberos kinit password from an SSH credential." }
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -827,12 +1090,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "openpass_reveal",
-            "description": "Display a saved credential's password (or saved SSH sudo password via `field: \"sudo_password\"`) directly to the user in a native macOS pop-up window (with Show/Hide and Copy + 30s auto-clear clipboard) after Touch ID confirmation. The password is NEVER returned to the agent. Always call `openpass_list` first; if multiple entries match what the user asked for, list the options and ask the user which one to show before calling this tool.",
+            "description": "Display a saved credential's password (or saved SSH sudo/kinit password via `field`) directly to the user in a native macOS pop-up window (with Show/Hide and Copy + 30s auto-clear clipboard) after Touch ID confirmation. The password is NEVER returned to the agent. Always call `openpass_list` first; if multiple entries match what the user asked for, list the options and ask the user which one to show before calling this tool.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Exact credential name from openpass_list to reveal on the user's screen." },
-                    "field": { "type": "string", "enum": ["secret", "sudo_password"], "default": "secret", "description": "Which secret field to reveal: 'secret' (default) or 'sudo_password' for an SSH credential's saved sudo password." }
+                    "field": { "type": "string", "enum": ["secret", "sudo_password", "kinit_password"], "default": "secret", "description": "Which secret field to reveal: 'secret' (default), 'sudo_password', or 'kinit_password'." }
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -861,15 +1124,33 @@ fn ssh_config_schema(description: &str) -> Value {
             "host": { "type": "string", "description": "SSH host: hostname, IPv4, or IPv6 address." },
             "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 22 },
             "user": { "type": "string", "description": "SSH username." },
+            "auth": { "type": "string", "enum": ["key", "password"], "default": "key", "description": "SSH authentication mode: 'key' (PEM private key, default) or 'password' (SSH_ASKPASS using the saved login password)." },
             "known_hosts": { "type": "string", "description": "Optional path to a known_hosts file." },
             "host_key": { "type": "string", "description": "Optional pinned known_hosts line." },
             "allowed_commands": {
                 "type": "array",
                 "items": { "type": "string" },
                 "description": "Optional command-prefix allowlist for openpass_ssh."
-            }
+            },
+            "kerberos": kerberos_config_schema(),
+            "control_persist_secs": { "type": "integer", "minimum": 0, "maximum": 3600, "description": "Optional OpenSSH ControlPersist seconds (0 disables multiplexing; default 300)." }
         },
         "required": ["host", "user"],
+        "additionalProperties": false
+    })
+}
+
+fn kerberos_config_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Optional remote Kerberos (kinit) auto-refresh config for HPC clusters (e.g. MetaCentrum). Exports KRB5CCNAME and refreshes expired tickets automatically.",
+        "properties": {
+            "principal": { "type": "string", "description": "Kerberos principal, e.g. 'yoncz@META'." },
+            "ccache": { "type": "string", "description": "Optional remote ticket cache path (defaults to '/tmp/krb5cc_openpass_<ssh_user>')." },
+            "renewable": { "type": "string", "default": "7d", "description": "Renewable ticket lifetime for `kinit -r`, e.g. '7d' or '24h'." },
+            "password_credential": { "type": "string", "description": "Optional name of another saved login credential in OpenPass (e.g. 'einfra cz') that supplies the Kerberos password." }
+        },
+        "required": ["principal"],
         "additionalProperties": false
     })
 }

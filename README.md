@@ -6,10 +6,10 @@ It runs as one Rust binary with two jobs. `openpass` manages the vault from the 
 
 ## Quick start
 
-Download `openpass-v1.3.2-aarch64-apple-darwin.tar.gz` from [Releases](../../releases/latest), then:
+Download `openpass-v1.4.0-aarch64-apple-darwin.tar.gz` from [Releases](../../releases/latest), then:
 
 ```sh
-tar -xzf openpass-v1.3.2-aarch64-apple-darwin.tar.gz
+tar -xzf openpass-v1.4.0-aarch64-apple-darwin.tar.gz
 install -m 755 openpass ~/.local/bin/openpass
 openpass init
 ```
@@ -62,7 +62,7 @@ Add a stdio MCP server named `openpass`:
 - Command: `openpass`
 - Arguments: `mcp`
 
-The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openpass_run`, `openpass_ssh`, `openpass_ssh_upload`, `openpass_ssh_download`, `openpass_save_from_file`, `openpass_update`, `openpass_reveal`, and `openpass_delete`.
+The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openpass_proxy_start`, `openpass_proxy_stop`, `openpass_run`, `openpass_ssh`, `openpass_ssh_upload`, `openpass_ssh_download`, `openpass_ssh_sync`, `openpass_ssh_bootstrap`, `openpass_save_from_file`, `openpass_update`, `openpass_reveal`, and `openpass_delete`.
 
 ## CLI
 
@@ -74,10 +74,13 @@ The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openp
 | `openpass list [--tag <tag>] [--query <text>]` | List credential metadata. Never prints secrets. |
 | `openpass presets` | Show built-in service presets. |
 | `openpass add <name> -d <description> [options]` | Add or update a credential. Prompts for the secret with echo off. |
-| `openpass ssh <credential> <command> [--sudo] [--timeout <secs>]` | Run a remote command with a saved SSH private key (and optional saved sudo password). |
+| `openpass ssh <credential> <command> [--sudo] [--no-kerberos] [--timeout <secs>]` | Run a remote command over SSH (key or password auth, automatic Kerberos `kinit` refresh, optional `sudo`, ControlMaster reuse). |
 | `openpass ssh-upload <credential> <local_path> <remote_path> [--render-secrets] [--mode <octal>] [--sudo]` | Upload a file over SSH (optionally rendering `{{cred:Name}}` placeholders and installing with `sudo`). |
 | `openpass ssh-download <credential> <remote_path> <local_path> [--sudo] [--overwrite]` | Download a remote file over SSH (optionally reading as root with `sudo`). |
-| `openpass update <name> [--new-name <name>] [-d <text>] [-u <email>] [--tag <tag>] [--render-target <user@host:port> \| --clear-render-targets] [--sudo-password \| --sudo-password-file <path> \| --clear-sudo-password]` | Rename a credential, edit its metadata, or set/clear an SSH credential's sudo password without re-entering the primary secret. |
+| `openpass ssh-sync <credential> <upload\|download> <local_dir> <remote_dir> [--exclude <pat>...] [--sudo]` | Synchronize a whole directory tree over SSH via compressed tar streaming (up to 100 MiB). |
+| `openpass ssh-bootstrap <name> -d <desc> --host <host> --user <user> [--password-cred <name>] [--kerberos-principal <p>]` | Generate a vault-managed ed25519 keypair, install its public key over password SSH, pin the host key, and save the SSH credential. |
+| `openpass proxy <credential> [--origin <url>] [--port <port>] [--idle-timeout <secs>] [--json]` | Run a local `127.0.0.1` HTTP auth proxy so local scripts/SDKs can call an API using a throwaway dummy token without seeing the real key. |
+| `openpass update <name> [--new-name <name>] [-d <text>] [-u <email>] [--tag <tag>] [--cli <bin>] [--secret \| --secret-file <path>] [--sudo-password \| --clear-sudo-password] [--kinit-password \| --clear-kinit-password]` | Rename a credential, edit metadata/CLIs, rotate only the secret, or manage SSH sudo/Kerberos passwords. |
 | `openpass reveal <name>` | Show a saved password to you in a native macOS window. |
 | `openpass delete <name>` | Delete a credential. |
 | `openpass export-backup <path>` | Write a passphrase-encrypted portable backup. |
@@ -102,11 +105,16 @@ The agent then gets `openpass_list`, `openpass_presets`, `openpass_http`, `openp
 | `--ssh-host <host>` | SSH host for `openpass_ssh`. Switches to the `ssh` preset. |
 | `--ssh-user <user>` | SSH username. Required with `--ssh-host`. |
 | `--ssh-port <port>` | SSH port. Defaults to 22. |
+| `--ssh-auth <key\|password>` | SSH authentication mode: `key` (default) or `password` (via `SSH_ASKPASS`). |
 | `--ssh-known-hosts <path>` | known_hosts file used to verify the host key. |
 | `--ssh-host-key <line>` | Pinned known_hosts line for the host. |
 | `--ssh-allowed-cmd <prefix>` | Allowed remote command prefix. Repeatable. Empty allows any command. |
+| `--ssh-kerberos-principal <user@REALM>` | Enable automatic remote Kerberos (`kinit`) ticket refresh on `openpass_ssh`. |
+| `--ssh-kerberos-password-cred <name>` | Existing saved login credential in OpenPass supplying the Kerberos password. |
+| `--ssh-control-persist <secs>` | OpenSSH `ControlPersist` reuse duration (`0` disables multiplexing; default `300`). |
 | `--sudo-password` | Prompt interactively for a remote sudo password (requires `--ssh-host`). |
 | `--sudo-password-file <path>` | Read a remote sudo password from a file without deleting it (requires `--ssh-host`). |
+| `--kinit-password` / `--kinit-password-file <path>` | Set a dedicated Kerberos `kinit` password on the SSH credential (requires `--ssh-host`). |
 
 ```sh
 openpass add cloudflare-personal \

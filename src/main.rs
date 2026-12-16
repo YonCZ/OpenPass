@@ -8,11 +8,15 @@ use clap::{Parser, Subcommand};
 use zeroize::Zeroizing;
 
 use openpass::auth::{default_authenticator, default_home_dir, default_key_store};
-use openpass::broker::{Broker, SshDownloadRequest, SshExecRequest, SshUploadRequest};
+use openpass::broker::{
+    Broker, ProxyStartRequest, SshBootstrapRequest, SshDownloadRequest, SshExecRequest,
+    SshSyncRequest, SshUploadRequest,
+};
 use openpass::daemon::{DaemonClient, RpcRequest, RpcResponse, run_daemon};
 use openpass::mcp::McpServer;
 use openpass::presets::builtin_presets;
-use openpass::vault::{SaveCredentialInput, SshConfig, VaultManager};
+use openpass::ssh::SshSyncDirection;
+use openpass::vault::{KerberosConfig, SaveCredentialInput, SshAuthMode, SshConfig, VaultManager};
 
 #[derive(Parser)]
 #[command(
@@ -103,6 +107,9 @@ enum Commands {
         /// SSH port for `openpass_ssh` (default 22)
         #[arg(long)]
         ssh_port: Option<u16>,
+        /// SSH authentication mode: 'key' (default) or 'password'
+        #[arg(long, default_value = "key")]
+        ssh_auth: String,
         /// Path to a known_hosts file used for SSH host key verification
         #[arg(long)]
         ssh_known_hosts: Option<String>,
@@ -112,25 +119,49 @@ enum Commands {
         /// Allowed remote command prefix for `openpass_ssh` (repeatable; empty allows any command)
         #[arg(long = "ssh-allowed-cmd")]
         ssh_allowed_cmd: Vec<String>,
+        /// Optional Kerberos principal for automatic remote `kinit` refresh (e.g. yoncz@META)
+        #[arg(long)]
+        ssh_kerberos_principal: Option<String>,
+        /// Optional remote Kerberos ticket cache path (defaults to /tmp/krb5cc_openpass_<user>)
+        #[arg(long)]
+        ssh_kerberos_ccache: Option<String>,
+        /// Optional Kerberos renewable lifetime passed to `kinit -r` (default 7d)
+        #[arg(long)]
+        ssh_kerberos_renewable: Option<String>,
+        /// Optional existing OpenPass credential name supplying the Kerberos password
+        #[arg(long)]
+        ssh_kerberos_password_cred: Option<String>,
+        /// Optional OpenSSH ControlPersist seconds (0 disables multiplexing; default 300)
+        #[arg(long)]
+        ssh_control_persist: Option<u64>,
         /// Prompt interactively for a remote sudo password (requires --ssh-host)
         #[arg(long)]
         sudo_password: bool,
         /// Read a remote sudo password from a file without deleting it (requires --ssh-host)
         #[arg(long)]
         sudo_password_file: Option<PathBuf>,
+        /// Prompt interactively for a dedicated remote Kerberos kinit password (requires --ssh-host)
+        #[arg(long)]
+        kinit_password: bool,
+        /// Read a remote Kerberos kinit password from a file without deleting it (requires --ssh-host)
+        #[arg(long)]
+        kinit_password_file: Option<PathBuf>,
         /// Replace an existing credential with the same name without prompting
         #[arg(long)]
         overwrite: bool,
     },
-    /// Run a remote command over SSH using a vault-stored private key
+    /// Run a remote command over SSH using a vault-stored key or password (with optional Kerberos and sudo)
     Ssh {
         /// Credential name that has an ssh config
         credential: String,
-        /// Remote shell command (e.g. 'uptime' or 'docker ps')
+        /// Remote shell command (e.g. 'uptime' or 'qstat -u $USER')
         command: String,
         /// Run the remote command with `sudo` using the credential's saved sudo password
         #[arg(long)]
         sudo: bool,
+        /// Skip automatic Kerberos ticket refresh for this command even if configured
+        #[arg(long)]
+        no_kerberos: bool,
         /// Timeout in seconds (1-300, default 30)
         #[arg(long)]
         timeout: Option<u64>,
@@ -173,14 +204,104 @@ enum Commands {
         #[arg(long)]
         timeout: Option<u64>,
     },
+    /// Synchronize a directory tree between local disk and a remote SSH host via tar streaming
+    SshSync {
+        /// Credential name that has an ssh config
+        credential: String,
+        /// Direction: 'upload' (local -> remote) or 'download' (remote -> local)
+        direction: String,
+        /// Local directory path
+        local_dir: String,
+        /// Remote directory path (supports leading `~/`)
+        remote_dir: String,
+        /// Exclude glob/name pattern (repeatable, e.g. --exclude .git --exclude '*.sif')
+        #[arg(long = "exclude")]
+        excludes: Vec<String>,
+        /// Optional compressed archive limit in bytes (default 50 MiB, max 100 MiB)
+        #[arg(long)]
+        max_bytes: Option<usize>,
+        /// Run remote tar as root using the credential's saved sudo password
+        #[arg(long)]
+        sudo: bool,
+        /// Timeout in seconds (1-300, default 120)
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+    /// Generate a vault-managed ed25519 SSH key and install it on a host using a saved or prompted login password
+    SshBootstrap {
+        /// Name for the new key-based SSH credential (e.g. metacentrum-skirit)
+        name: String,
+        /// Human-readable description shown to agents
+        #[arg(short, long)]
+        description: String,
+        /// SSH host (hostname, IPv4, or IPv6)
+        #[arg(long)]
+        host: String,
+        /// SSH username
+        #[arg(long)]
+        user: String,
+        /// SSH port (default 22)
+        #[arg(long, default_value_t = 22)]
+        port: u16,
+        /// Existing saved login password credential in OpenPass (omit to prompt interactively)
+        #[arg(long)]
+        password_cred: Option<String>,
+        /// Optional pinned known_hosts line (scans and displays fingerprint in Touch ID when omitted)
+        #[arg(long)]
+        host_key: Option<String>,
+        /// Optional known_hosts file path
+        #[arg(long)]
+        known_hosts: Option<String>,
+        /// Optional Kerberos principal for automatic remote `kinit` refresh (e.g. yoncz@META)
+        #[arg(long)]
+        kerberos_principal: Option<String>,
+        /// Optional remote Kerberos ccache path
+        #[arg(long)]
+        kerberos_ccache: Option<String>,
+        /// Optional Kerberos renewable lifetime (default 7d)
+        #[arg(long)]
+        kerberos_renewable: Option<String>,
+        /// Optional saved credential name supplying the Kerberos password (defaults to --password-cred if set)
+        #[arg(long)]
+        kerberos_password_cred: Option<String>,
+        /// Project/scope tag (repeatable)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Replace an existing credential with the same name
+        #[arg(long)]
+        overwrite: bool,
+        /// Timeout in seconds (1-300, default 30)
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+    /// Run a local 127.0.0.1 HTTP auth proxy for an API credential so scripts/SDKs never see the real key
+    Proxy {
+        /// Credential name from `openpass list`
+        credential: String,
+        /// Allowed HTTPS origin (only required when the credential has multiple origins)
+        #[arg(long)]
+        origin: Option<String>,
+        /// Loopback port to bind (0 = ephemeral free port)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Stop automatically after this many idle seconds (0 = run until Ctrl-C)
+        #[arg(long, default_value_t = 0)]
+        idle_timeout: u64,
+        /// Print startup info as a single JSON object
+        #[arg(long)]
+        json: bool,
+    },
     /// Reveal a saved password in a native macOS pop-up window (requires Touch ID)
     Reveal {
         name: String,
         /// Reveal the saved SSH sudo password instead of the primary secret
         #[arg(long)]
         sudo_password: bool,
+        /// Reveal the saved SSH Kerberos kinit password instead of the primary secret
+        #[arg(long)]
+        kinit_password: bool,
     },
-    /// Rename a credential or edit its metadata without re-entering the secret (requires Touch ID)
+    /// Rename a credential, edit metadata/CLIs/SSH, or rotate its secret (requires Touch ID)
     Update {
         /// Current credential name
         name: String,
@@ -208,6 +329,15 @@ enum Commands {
         /// Replacement project/scope tag (repeatable)
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// Replacement allowlisted CLI binary name (repeatable)
+        #[arg(long = "cli")]
+        clis: Vec<String>,
+        /// Prompt interactively to replace ONLY the primary secret while keeping metadata
+        #[arg(long)]
+        secret: bool,
+        /// Replace ONLY the primary secret from a file without deleting it
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
         /// Prompt interactively to set or replace the remote sudo password on an SSH credential
         #[arg(long)]
         sudo_password: bool,
@@ -217,10 +347,61 @@ enum Commands {
         /// Remove the saved remote sudo password from an SSH credential
         #[arg(long)]
         clear_sudo_password: bool,
+        /// Prompt interactively to set or replace the remote Kerberos kinit password on an SSH credential
+        #[arg(long)]
+        kinit_password: bool,
+        /// Read a remote Kerberos kinit password from a file without deleting it
+        #[arg(long)]
+        kinit_password_file: Option<PathBuf>,
+        /// Remove the saved remote Kerberos kinit password from an SSH credential
+        #[arg(long)]
+        clear_kinit_password: bool,
+        /// Replace or attach an SSH host (requires --ssh-user)
+        #[arg(long)]
+        ssh_host: Option<String>,
+        /// SSH username (required with --ssh-host)
+        #[arg(long)]
+        ssh_user: Option<String>,
+        /// SSH port (default 22)
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        /// SSH authentication mode: 'key' (default) or 'password'
+        #[arg(long, default_value = "key")]
+        ssh_auth: String,
+        /// Path to a known_hosts file used for SSH host key verification
+        #[arg(long)]
+        ssh_known_hosts: Option<String>,
+        /// Pinned known_hosts line for SSH host key verification
+        #[arg(long)]
+        ssh_host_key: Option<String>,
+        /// Allowed remote command prefix (repeatable; empty allows any command)
+        #[arg(long = "ssh-allowed-cmd")]
+        ssh_allowed_cmd: Vec<String>,
+        /// Optional Kerberos principal for automatic remote `kinit` refresh (e.g. yoncz@META)
+        #[arg(long)]
+        ssh_kerberos_principal: Option<String>,
+        /// Optional remote Kerberos ticket cache path
+        #[arg(long)]
+        ssh_kerberos_ccache: Option<String>,
+        /// Optional Kerberos renewable lifetime (default 7d)
+        #[arg(long)]
+        ssh_kerberos_renewable: Option<String>,
+        /// Optional existing OpenPass credential name supplying the Kerberos password
+        #[arg(long)]
+        ssh_kerberos_password_cred: Option<String>,
+        /// Optional OpenSSH ControlPersist seconds (0 disables multiplexing; default 300)
+        #[arg(long)]
+        ssh_control_persist: Option<u64>,
+        /// Remove the SSH config (and companion sudo/kinit passwords) from this credential
+        #[arg(long)]
+        clear_ssh: bool,
     },
     /// Internal helper process for displaying the native macOS reveal window
     #[command(hide = true)]
     RevealUi,
+    /// Internal SSH_ASKPASS helper invoked by OpenSSH (reads password over private Unix socket)
+    #[command(name = "__askpass", hide = true)]
+    Askpass,
     /// Delete a saved credential (requires Touch ID)
     Delete { name: String },
     /// Export a passphrase-encrypted portable backup to move to another PC
@@ -356,14 +537,26 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                                 );
                             }
                             if let Some(ref ssh) = item.ssh {
-                                let sudo_tag = if item.has_sudo_password {
-                                    " (sudo enabled)"
+                                let mut flags = Vec::new();
+                                if ssh.auth == SshAuthMode::Password {
+                                    flags.push("password auth".to_string());
+                                }
+                                if item.has_sudo_password {
+                                    flags.push("sudo enabled".to_string());
+                                }
+                                if let Some(ref krb) = ssh.kerberos {
+                                    flags.push(format!("kerberos: {}", krb.principal));
+                                } else if item.has_kinit_password {
+                                    flags.push("kinit password saved".to_string());
+                                }
+                                let suffix = if flags.is_empty() {
+                                    String::new()
                                 } else {
-                                    ""
+                                    format!(" ({})", flags.join(", "))
                                 };
                                 println!(
                                     "    ssh: {}@{}:{}{}",
-                                    ssh.user, ssh.host, ssh.port, sudo_tag
+                                    ssh.user, ssh.host, ssh.port, suffix
                                 );
                                 if !ssh.allowed_commands.is_empty() {
                                     println!(
@@ -388,6 +581,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             credential,
             command,
             sudo,
+            no_kerberos,
             timeout,
         } => {
             let client = DaemonClient::new(home_dir);
@@ -396,6 +590,7 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 command,
                 sudo,
                 one_time_sudo_file: None,
+                kerberos: if no_kerberos { Some(false) } else { None },
                 timeout_secs: timeout,
             }))? {
                 RpcResponse::Ssh(out) => {
@@ -496,6 +691,208 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 )),
             }
         }
+        Commands::SshSync {
+            credential,
+            direction,
+            local_dir,
+            remote_dir,
+            excludes,
+            max_bytes,
+            sudo,
+            timeout,
+        } => {
+            let dir = match direction.trim().to_ascii_lowercase().as_str() {
+                "upload" => SshSyncDirection::Upload,
+                "download" => SshSyncDirection::Download,
+                other => {
+                    return Err(openpass::error::OpenPassError::InvalidArgument(format!(
+                        "direction must be 'upload' or 'download', got '{other}'"
+                    )));
+                }
+            };
+            let client = DaemonClient::new(home_dir);
+            match client.call(&RpcRequest::SshSync(SshSyncRequest {
+                credential,
+                direction: dir,
+                local_dir,
+                remote_dir,
+                excludes,
+                max_bytes,
+                sudo,
+                one_time_sudo_file: None,
+                timeout_secs: timeout,
+            }))? {
+                RpcResponse::SshSync(out) => {
+                    let verb = match out.direction {
+                        SshSyncDirection::Upload => "uploaded",
+                        SshSyncDirection::Download => "downloaded",
+                    };
+                    println!(
+                        "exit_code: {} ({verb} {} entries, {} bytes between {} and {})",
+                        out.exit_code,
+                        out.files_transferred,
+                        out.bytes_transferred,
+                        out.local_dir,
+                        out.remote_dir
+                    );
+                    if !out.stderr.is_empty() {
+                        println!("--- stderr ---\n{}", out.stderr.trim_end_matches('\n'));
+                    }
+                    ssh_status(out.exit_code, out.timed_out)
+                }
+                RpcResponse::Error { code, message } => Err(
+                    openpass::error::OpenPassError::Daemon(format!("{code}: {message}")),
+                ),
+                _ => Err(openpass::error::OpenPassError::Daemon(
+                    "unexpected response".into(),
+                )),
+            }
+        }
+        Commands::SshBootstrap {
+            name,
+            description,
+            host,
+            user,
+            port,
+            password_cred,
+            host_key,
+            known_hosts,
+            kerberos_principal,
+            kerberos_ccache,
+            kerberos_renewable,
+            kerberos_password_cred,
+            tags,
+            overwrite,
+            timeout,
+        } => {
+            let one_time_password_file = if password_cred.is_none() {
+                let pw = read_secret_from_tty(&format!(
+                    "Enter one-time SSH login password for {user}@{host}: "
+                ))?;
+                let mut tmp = tempfile::NamedTempFile::new().map_err(|e| {
+                    openpass::error::OpenPassError::Storage(format!("cannot create temp file: {e}"))
+                })?;
+                tmp.write_all(pw.as_bytes()).map_err(|e| {
+                    openpass::error::OpenPassError::Storage(format!("cannot write temp file: {e}"))
+                })?;
+                tmp.as_file().sync_all().ok();
+                let (_, path) = tmp.keep().map_err(|e| {
+                    openpass::error::OpenPassError::Storage(format!(
+                        "cannot persist temp file: {e}"
+                    ))
+                })?;
+                Some(path.display().to_string())
+            } else {
+                None
+            };
+            let kerberos = kerberos_principal.map(|principal| KerberosConfig {
+                principal,
+                ccache: kerberos_ccache,
+                renewable: kerberos_renewable.unwrap_or_else(|| "7d".into()),
+                password_credential: kerberos_password_cred.or_else(|| password_cred.clone()),
+            });
+            let client = DaemonClient::new(home_dir);
+            match client.call(&RpcRequest::SshBootstrap(Box::new(SshBootstrapRequest {
+                name,
+                description,
+                host,
+                user,
+                port,
+                password_credential: password_cred,
+                one_time_password_file,
+                known_hosts,
+                host_key,
+                allowed_commands: vec![],
+                kerberos,
+                control_persist_secs: None,
+                tags,
+                overwrite,
+                timeout_secs: timeout,
+            })))? {
+                RpcResponse::SshBootstrap(out) => {
+                    println!(
+                        "Bootstrapped and saved SSH key credential '{}'.",
+                        out.credential.name
+                    );
+                    if let Some(ref fp) = out.host_key_fingerprint {
+                        println!("host_key_fingerprint: {fp}");
+                    }
+                    println!("public_key: {}", out.public_key);
+                    Ok(())
+                }
+                RpcResponse::Error { code, message } => Err(
+                    openpass::error::OpenPassError::Daemon(format!("{code}: {message}")),
+                ),
+                _ => Err(openpass::error::OpenPassError::Daemon(
+                    "unexpected response".into(),
+                )),
+            }
+        }
+        Commands::Proxy {
+            credential,
+            origin,
+            port,
+            idle_timeout,
+            json: as_json,
+        } => {
+            use std::os::unix::fs::MetadataExt;
+            let vault = make_vault(home_dir)?;
+            let vault_file = vault.vault_path();
+            let broker = Broker::new(vault);
+            let initial_fp = broker.credential_state_fingerprint(&credential)?;
+            let mut last_file_sig = std::fs::metadata(&vault_file)
+                .ok()
+                .map(|m| (m.ino(), m.modified().ok(), m.len()));
+            let mut proxy = broker.start_foreground_proxy(ProxyStartRequest {
+                credential: credential.clone(),
+                origin,
+                port,
+                idle_timeout_secs: Some(idle_timeout),
+            })?;
+            let info = proxy.info();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&info).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "OpenPass loopback proxy listening for '{}' -> {}",
+                    info.credential, info.origin
+                );
+                println!("  base_url: {}", info.base_url);
+                println!("  token:    {}", info.token);
+                println!("Example:");
+                println!(
+                    "  OPENAI_BASE_URL={}/v1 OPENAI_API_KEY={} <your-command>",
+                    info.base_url, info.token
+                );
+                println!("Press Ctrl-C to stop.");
+            }
+            let _ = io::stdout().flush();
+            while proxy.is_running() {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let cur_sig = std::fs::metadata(&vault_file)
+                    .ok()
+                    .map(|m| (m.ino(), m.modified().ok(), m.len()));
+                if cur_sig != last_file_sig {
+                    last_file_sig = cur_sig;
+                    match broker.credential_state_fingerprint(&credential) {
+                        Ok(fp) if fp == initial_fp => {}
+                        _ => {
+                            eprintln!(
+                                "OpenPass credential '{}' changed or was removed; stopping proxy.",
+                                credential
+                            );
+                            proxy.stop();
+                            break;
+                        }
+                    }
+                }
+            }
+            proxy.wait_until_stopped();
+            Ok(())
+        }
         Commands::Presets => {
             for p in builtin_presets() {
                 println!("{:<18} {}", p.id, p.description);
@@ -527,11 +924,19 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             ssh_host,
             ssh_user,
             ssh_port,
+            ssh_auth,
             ssh_known_hosts,
             ssh_host_key,
             ssh_allowed_cmd,
+            ssh_kerberos_principal,
+            ssh_kerberos_ccache,
+            ssh_kerberos_renewable,
+            ssh_kerberos_password_cred,
+            ssh_control_persist,
             sudo_password,
             sudo_password_file,
+            kinit_password,
+            kinit_password_file,
             overwrite,
         } => {
             let mut parsed_extra = BTreeMap::new();
@@ -558,6 +963,22 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 Some(map)
             };
 
+            let parsed_ssh_auth = match ssh_auth.trim().to_ascii_lowercase().as_str() {
+                "key" => SshAuthMode::Key,
+                "password" => SshAuthMode::Password,
+                other => {
+                    return Err(openpass::error::OpenPassError::InvalidArgument(format!(
+                        "--ssh-auth must be 'key' or 'password', got '{other}'"
+                    )));
+                }
+            };
+            let kerberos = ssh_kerberos_principal.map(|principal| KerberosConfig {
+                principal,
+                ccache: ssh_kerberos_ccache,
+                renewable: ssh_kerberos_renewable.unwrap_or_else(|| "7d".into()),
+                password_credential: ssh_kerberos_password_cred,
+            });
+
             let ssh = match ssh_host {
                 Some(host) => {
                     let user = ssh_user.ok_or_else(|| {
@@ -569,9 +990,12 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                         host,
                         port: ssh_port.unwrap_or(22),
                         user,
+                        auth: parsed_ssh_auth,
                         known_hosts: ssh_known_hosts,
                         host_key: ssh_host_key,
                         allowed_commands: ssh_allowed_cmd,
+                        kerberos,
+                        control_persist_secs: ssh_control_persist,
                     })
                 }
                 None => {
@@ -580,11 +1004,15 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                         || ssh_known_hosts.is_some()
                         || ssh_host_key.is_some()
                         || !ssh_allowed_cmd.is_empty()
+                        || kerberos.is_some()
+                        || ssh_control_persist.is_some()
                         || sudo_password
                         || sudo_password_file.is_some()
+                        || kinit_password
+                        || kinit_password_file.is_some()
                     {
                         return Err(openpass::error::OpenPassError::InvalidArgument(
-                            "--ssh-user, --ssh-port, --ssh-known-hosts, --ssh-host-key, --ssh-allowed-cmd, --sudo-password, and --sudo-password-file require --ssh-host".into(),
+                            "SSH, Kerberos, and sudo flags require --ssh-host".into(),
                         ));
                     }
                     None
@@ -595,14 +1023,21 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                     "specify either --sudo-password or --sudo-password-file, not both".into(),
                 ));
             }
-            let preset = if preset.is_none() && ssh.is_some() {
-                Some("ssh".to_string())
-            } else {
-                preset
-            };
-            let is_ssh_add = ssh.is_some() || preset.as_deref() == Some("ssh");
+            if kinit_password && kinit_password_file.is_some() {
+                return Err(openpass::error::OpenPassError::InvalidArgument(
+                    "specify either --kinit-password or --kinit-password-file, not both".into(),
+                ));
+            }
+            let preset =
+                if preset.is_none() && ssh.as_ref().is_some_and(|s| s.auth == SshAuthMode::Key) {
+                    Some("ssh".to_string())
+                } else {
+                    preset
+                };
+            let is_ssh_key_add = ssh.as_ref().is_some_and(|s| s.auth == SshAuthMode::Key)
+                || (ssh.is_none() && preset.as_deref() == Some("ssh"));
 
-            let vault = make_vault(home_dir)?;
+            let vault = make_vault(home_dir.clone())?;
             let normalized_name = openpass::presets::validate_credential_name(&name)?;
             let existing = vault
                 .list(None, None)?
@@ -639,9 +1074,9 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
 
             let secret = match secret_file {
                 Some(path) => read_secret_from_file(&path)?,
-                None if is_ssh_add => {
+                None if is_ssh_key_add => {
                     return Err(openpass::error::OpenPassError::InvalidArgument(
-                        "SSH private key adds require --secret-file <path>; openpass add cannot read a multi-line key from the terminal".into(),
+                        "SSH private key adds require --secret-file <path>; openpass add cannot read a multi-line key from the terminal (use --ssh-auth password for password login)".into(),
                     ));
                 }
                 None => read_secret_from_tty(&format!("Enter secret for '{normalized_name}': "))?,
@@ -650,6 +1085,13 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 Some(path) => Some(read_secret_from_file(&path)?),
                 None if sudo_password => Some(read_secret_from_tty(&format!(
                     "Enter remote sudo password for '{normalized_name}': "
+                ))?),
+                None => None,
+            };
+            let kinit_pw = match kinit_password_file {
+                Some(path) => Some(read_secret_from_file(&path)?),
+                None if kinit_password => Some(read_secret_from_tty(&format!(
+                    "Enter remote Kerberos kinit password for '{normalized_name}': "
                 ))?),
                 None => None,
             };
@@ -669,9 +1111,11 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 allowed_clis: if clis.is_empty() { None } else { Some(clis) },
                 ssh,
                 sudo_password: sudo_pw,
+                kinit_password: kinit_pw,
                 secret,
                 overwrite: confirmed_overwrite,
             })?;
+            notify_daemon_invalidate(&home_dir, Some(summary.name.clone()));
             println!("Saved '{}' to OpenPass vault.", summary.name);
             Ok(())
         }
@@ -683,10 +1127,34 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             description,
             username,
             tags,
+            clis,
+            secret,
+            secret_file,
             sudo_password,
             sudo_password_file,
             clear_sudo_password,
+            kinit_password,
+            kinit_password_file,
+            clear_kinit_password,
+            ssh_host,
+            ssh_user,
+            ssh_port,
+            ssh_auth,
+            ssh_known_hosts,
+            ssh_host_key,
+            ssh_allowed_cmd,
+            ssh_kerberos_principal,
+            ssh_kerberos_ccache,
+            ssh_kerberos_renewable,
+            ssh_kerberos_password_cred,
+            ssh_control_persist,
+            clear_ssh,
         } => {
+            if secret && secret_file.is_some() {
+                return Err(openpass::error::OpenPassError::InvalidArgument(
+                    "specify either --secret or --secret-file, not both".into(),
+                ));
+            }
             let sudo_modes = usize::from(sudo_password)
                 + usize::from(sudo_password_file.is_some())
                 + usize::from(clear_sudo_password);
@@ -695,6 +1163,73 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                     "specify at most one of --sudo-password, --sudo-password-file, or --clear-sudo-password".into(),
                 ));
             }
+            let kinit_modes = usize::from(kinit_password)
+                + usize::from(kinit_password_file.is_some())
+                + usize::from(clear_kinit_password);
+            if kinit_modes > 1 {
+                return Err(openpass::error::OpenPassError::InvalidArgument(
+                    "specify at most one of --kinit-password, --kinit-password-file, or --clear-kinit-password".into(),
+                ));
+            }
+            let parsed_ssh_auth = match ssh_auth.trim().to_ascii_lowercase().as_str() {
+                "key" => SshAuthMode::Key,
+                "password" => SshAuthMode::Password,
+                other => {
+                    return Err(openpass::error::OpenPassError::InvalidArgument(format!(
+                        "--ssh-auth must be 'key' or 'password', got '{other}'"
+                    )));
+                }
+            };
+            let kerberos = ssh_kerberos_principal.map(|principal| KerberosConfig {
+                principal,
+                ccache: ssh_kerberos_ccache,
+                renewable: ssh_kerberos_renewable.unwrap_or_else(|| "7d".into()),
+                password_credential: ssh_kerberos_password_cred,
+            });
+            let ssh = match ssh_host {
+                Some(host) => {
+                    let user = ssh_user.ok_or_else(|| {
+                        openpass::error::OpenPassError::InvalidArgument(
+                            "--ssh-host requires --ssh-user".into(),
+                        )
+                    })?;
+                    Some(SshConfig {
+                        host,
+                        port: ssh_port.unwrap_or(22),
+                        user,
+                        auth: parsed_ssh_auth,
+                        known_hosts: ssh_known_hosts,
+                        host_key: ssh_host_key,
+                        allowed_commands: ssh_allowed_cmd,
+                        kerberos,
+                        control_persist_secs: ssh_control_persist,
+                    })
+                }
+                None => {
+                    if ssh_user.is_some()
+                        || ssh_port.is_some()
+                        || ssh_known_hosts.is_some()
+                        || ssh_host_key.is_some()
+                        || !ssh_allowed_cmd.is_empty()
+                        || kerberos.is_some()
+                        || ssh_control_persist.is_some()
+                    {
+                        return Err(openpass::error::OpenPassError::InvalidArgument(
+                            "SSH and Kerberos flags require --ssh-host".into(),
+                        ));
+                    }
+                    None
+                }
+            };
+            let secret_opt = if let Some(path) = secret_file {
+                Some(read_secret_from_file(&path)?)
+            } else if secret {
+                Some(read_secret_from_tty(&format!(
+                    "Enter new secret for '{name}': "
+                ))?)
+            } else {
+                None
+            };
             let sudo_opt = if let Some(path) = sudo_password_file {
                 Some(Some(read_secret_from_file(&path)?))
             } else if sudo_password {
@@ -706,7 +1241,19 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             } else {
                 None
             };
-            let vault = make_vault(home_dir)?;
+            let kinit_opt = if let Some(path) = kinit_password_file {
+                Some(Some(read_secret_from_file(&path)?))
+            } else if kinit_password {
+                Some(Some(read_secret_from_tty(&format!(
+                    "Enter remote Kerberos kinit password for '{name}': "
+                ))?))
+            } else if clear_kinit_password {
+                Some(None)
+            } else {
+                None
+            };
+            let old_name = name.clone();
+            let vault = make_vault(home_dir.clone())?;
             let summary = vault.update_credential(openpass::vault::UpdateCredentialInput {
                 name,
                 new_name,
@@ -714,22 +1261,29 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
                 username,
                 tags: if tags.is_empty() { None } else { Some(tags) },
                 extra_env: None,
-                ssh: None,
+                allowed_clis: if clis.is_empty() { None } else { Some(clis) },
+                ssh,
+                clear_ssh,
+                secret: secret_opt,
                 sudo_password: sudo_opt,
+                kinit_password: kinit_opt,
                 render_targets: (clear_render_targets || !render_targets.is_empty())
                     .then_some(render_targets),
             })?;
+            notify_daemon_invalidate(&home_dir, Some(old_name));
             println!("Updated '{}' in OpenPass vault.", summary.name);
             Ok(())
         }
         Commands::Reveal {
             name,
             sudo_password,
+            kinit_password,
         } => {
             let client = DaemonClient::new(home_dir);
             match client.call(&RpcRequest::Reveal {
                 name,
                 sudo_password,
+                kinit_password,
             })? {
                 RpcResponse::Revealed(out) => {
                     println!("Opened OpenPass window for '{}'.", out.name);
@@ -744,9 +1298,11 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
             }
         }
         Commands::RevealUi => openpass::reveal::run_reveal_ui_from_stdin(),
+        Commands::Askpass => openpass::ssh::run_askpass_client(),
         Commands::Delete { name } => {
-            let vault = make_vault(home_dir)?;
+            let vault = make_vault(home_dir.clone())?;
             vault.delete_credential(&name)?;
+            notify_daemon_invalidate(&home_dir, Some(name.clone()));
             println!("Deleted '{name}' from OpenPass vault.");
             Ok(())
         }
@@ -765,10 +1321,36 @@ fn run(command: Commands, home_dir: PathBuf) -> openpass::error::Result<()> {
         }
         Commands::ImportBackup { path } => {
             let pass = read_secret_from_tty("Backup passphrase: ")?;
-            let vault = make_vault(home_dir)?;
+            let vault = make_vault(home_dir.clone())?;
             let count = vault.import_backup(&path, &pass)?;
+            notify_daemon_invalidate(&home_dir, None);
             println!("Imported {count} credential(s) into OpenPass vault.");
             Ok(())
+        }
+    }
+}
+
+/// Closes local SSH ControlMaster sockets and notifies any running OpenPass daemon
+/// to revoke active loopback HTTP proxies for `name` (or all proxies when `None`).
+fn notify_daemon_invalidate(home_dir: &std::path::Path, name: Option<String>) {
+    openpass::ssh::close_control_masters(&home_dir.join("mux"));
+    let sock = openpass::daemon::socket_path(home_dir);
+    if !sock.exists() {
+        return;
+    }
+    match DaemonClient::new(home_dir.to_path_buf())
+        .call_if_running(&RpcRequest::Invalidate { name })
+    {
+        Ok(RpcResponse::Invalidated) => {}
+        Ok(other) => {
+            eprintln!(
+                "warning: OpenPass daemon returned unexpected response during session invalidation: {other:?}"
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: failed to notify running OpenPass daemon to invalidate active sessions: {e}"
+            );
         }
     }
 }

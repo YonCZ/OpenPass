@@ -12,16 +12,18 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::broker::{
-    Broker, CliProxyRequest, HttpProxyRequest, SaveFromFilesRequest, SshDownloadRequest,
-    SshExecRequest, SshUploadRequest, StatusOutput, UpdateCredentialRequest,
+    Broker, CliProxyRequest, HttpProxyRequest, ProxyStartRequest, ProxyStopRequest,
+    SaveFromFilesRequest, SshBootstrapOutput, SshBootstrapRequest, SshDownloadRequest,
+    SshExecRequest, SshSyncRequest, SshUploadRequest, StatusOutput, UpdateCredentialRequest,
 };
 use crate::error::{OpenPassError, Result};
 use crate::http::HttpResponseOutput;
 use crate::presets::ServicePreset;
+use crate::proxy::{ProxyStartOutput, ProxyStopOutput};
 use crate::reveal::RevealOutput;
 use crate::runner::RunCliOutput;
-use crate::ssh::SshTransferOutput;
-use crate::vault::{CredentialSummary, ensure_private_dir};
+use crate::ssh::{SshSyncOutput, SshTransferOutput};
+use crate::vault::{CredentialSummary, RevealField, ensure_private_dir};
 
 const MAX_RPC_LINE_BYTES: usize = 24 * 1024 * 1024;
 const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,7 +39,7 @@ pub enum RpcRequest {
         query: Option<String>,
     },
     SaveFromFiles(Box<SaveFromFilesRequest>),
-    Update(UpdateCredentialRequest),
+    Update(Box<UpdateCredentialRequest>),
     Delete {
         name: String,
     },
@@ -45,12 +47,22 @@ pub enum RpcRequest {
         name: String,
         #[serde(default)]
         sudo_password: bool,
+        #[serde(default)]
+        kinit_password: bool,
     },
     Http(HttpProxyRequest),
     RunCli(CliProxyRequest),
     Ssh(SshExecRequest),
     SshUpload(SshUploadRequest),
     SshDownload(SshDownloadRequest),
+    SshSync(SshSyncRequest),
+    SshBootstrap(Box<SshBootstrapRequest>),
+    ProxyStart(ProxyStartRequest),
+    ProxyStop(ProxyStopRequest),
+    Invalidate {
+        #[serde(default)]
+        name: Option<String>,
+    },
     Shutdown,
 }
 
@@ -69,6 +81,11 @@ pub enum RpcResponse {
     Cli(RunCliOutput),
     Ssh(RunCliOutput),
     SshTransfer(SshTransferOutput),
+    SshSync(SshSyncOutput),
+    SshBootstrap(SshBootstrapOutput),
+    ProxyStarted(ProxyStartOutput),
+    ProxyStopped(ProxyStopOutput),
+    Invalidated,
     Stopping,
     SaveRetry {
         code: String,
@@ -147,6 +164,7 @@ pub fn run_daemon(home_dir: &Path, broker: Arc<Broker>) -> Result<()> {
         }
     }
 
+    broker.shutdown_cleanup();
     let _ = fs::remove_file(&sock);
     let _ = fs::remove_file(pid_path(home_dir));
     drop(lock_file);
@@ -199,12 +217,22 @@ fn dispatch(req: RpcRequest, broker: &Broker, shutdown: &AtomicBool) -> RpcRespo
         RpcRequest::SaveFromFiles(input) => {
             wrap(broker.save_from_files(*input), RpcResponse::Saved)
         }
-        RpcRequest::Update(input) => wrap(broker.update(input), RpcResponse::Updated),
+        RpcRequest::Update(input) => wrap(broker.update(*input), RpcResponse::Updated),
         RpcRequest::Delete { name } => wrap(broker.delete(&name), |()| RpcResponse::Deleted),
         RpcRequest::Reveal {
             name,
             sudo_password,
-        } => wrap(broker.reveal(&name, sudo_password), RpcResponse::Revealed),
+            kinit_password,
+        } => {
+            let field = if kinit_password {
+                RevealField::KinitPassword
+            } else if sudo_password {
+                RevealField::SudoPassword
+            } else {
+                RevealField::Secret
+            };
+            wrap(broker.reveal(&name, field), RpcResponse::Revealed)
+        }
         RpcRequest::Http(input) => wrap(broker.http_request(input), RpcResponse::Http),
         RpcRequest::RunCli(input) => wrap(broker.run_cli(input), RpcResponse::Cli),
         RpcRequest::Ssh(input) => wrap(broker.ssh_exec(input), RpcResponse::Ssh),
@@ -212,7 +240,18 @@ fn dispatch(req: RpcRequest, broker: &Broker, shutdown: &AtomicBool) -> RpcRespo
         RpcRequest::SshDownload(input) => {
             wrap(broker.ssh_download(input), RpcResponse::SshTransfer)
         }
+        RpcRequest::SshSync(input) => wrap(broker.ssh_sync(input), RpcResponse::SshSync),
+        RpcRequest::SshBootstrap(input) => {
+            wrap(broker.ssh_bootstrap(*input), RpcResponse::SshBootstrap)
+        }
+        RpcRequest::ProxyStart(input) => wrap(broker.proxy_start(input), RpcResponse::ProxyStarted),
+        RpcRequest::ProxyStop(input) => wrap(broker.proxy_stop(input), RpcResponse::ProxyStopped),
+        RpcRequest::Invalidate { name } => {
+            broker.invalidate_sessions(name.as_deref());
+            RpcResponse::Invalidated
+        }
         RpcRequest::Shutdown => {
+            broker.shutdown_cleanup();
             shutdown.store(true, Ordering::Release);
             RpcResponse::Stopping
         }
@@ -319,6 +358,13 @@ impl DaemonClient {
                 resolved = RpcRequest::SshUpload(SshUploadRequest {
                     local_path: upload.local_path.as_deref().map(absolute).transpose()?,
                     ..upload.clone()
+                });
+                &resolved
+            }
+            RpcRequest::SshSync(sync) => {
+                resolved = RpcRequest::SshSync(SshSyncRequest {
+                    local_dir: absolute(&sync.local_dir)?,
+                    ..sync.clone()
                 });
                 &resolved
             }
